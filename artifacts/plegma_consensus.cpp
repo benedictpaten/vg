@@ -168,54 +168,56 @@ PlegmaDiploidResult plegma_phased_consensus_vg(const vector<string>& reads,
         return empty;
     }
 
-    vector<size_t> h0, h1, hu;
-    for (size_t i = 0; i < reads.size(); ++i) {
-        if (reads[i].empty()) {
-            continue;
-        }
-        if (haplotypes[i] == 0) {
-            h0.push_back(i);
-        } else if (haplotypes[i] == 1) {
-            h1.push_back(i);
-        } else {
-            hu.push_back(i);
-        }
-    }
-    const size_t cap_total = max_per_hap * 2;
-    vector<size_t> chosen;
-    for (size_t idx : pick_evenly(h0, max_per_hap)) {
-        chosen.push_back(idx);
-    }
-    for (size_t idx : pick_evenly(h1, max_per_hap)) {
-        chosen.push_back(idx);
-    }
-    if (chosen.size() < cap_total && !hu.empty()) {
-        for (size_t idx : pick_evenly(hu, cap_total - chosen.size())) {
-            chosen.push_back(idx);
-        }
-    }
-    std::ranges::sort(chosen);
-    if (chosen.empty()) {
-        return empty;
-    }
-
-    vector<int32_t> haps;
-    vector<int32_t> strands;
-    haps.reserve(chosen.size());
-    strands.reserve(chosen.size());
-    const bool use_strands = (model != nullptr && is_reverse.size() == reads.size());
-    for (size_t idx : chosen) {
-        haps.push_back((haplotypes[idx] == 0 || haplotypes[idx] == 1) ? haplotypes[idx] : -1);
-        if (use_strands) {
-            strands.push_back(is_reverse[idx] ? PLEGMA_READ_STRAND_REVERSE
-                                              : PLEGMA_READ_STRAND_FORWARD);
-        }
-    }
-    const int32_t* strand_data = use_strands ? strands.data() : nullptr;
     const plegma_model* model_handle = model != nullptr ? model->handle : nullptr;
     plegma_options options = make_vg_plegma_options();
+    // Match plegma/region.mojo PHASED_TWO_LENGTHS_DB.
+    options.two_lengths_db = 5.0f;
 
     auto run_once = [&](bool padded, bool& ok) -> PlegmaDiploidResult {
+        ok = false;
+        vector<size_t> h0, h1, hu;
+        for (size_t i = 0; i < reads.size(); ++i) {
+            if (!padded && reads[i].empty()) {
+                continue;
+            }
+            if (haplotypes[i] == 0) {
+                h0.push_back(i);
+            } else if (haplotypes[i] == 1) {
+                h1.push_back(i);
+            } else {
+                hu.push_back(i);
+            }
+        }
+        const size_t cap_total = max_per_hap * 2;
+        vector<size_t> chosen;
+        for (size_t idx : pick_evenly(h0, max_per_hap)) {
+            chosen.push_back(idx);
+        }
+        for (size_t idx : pick_evenly(h1, max_per_hap)) {
+            chosen.push_back(idx);
+        }
+        if (chosen.size() < cap_total && !hu.empty()) {
+            for (size_t idx : pick_evenly(hu, cap_total - chosen.size())) {
+                chosen.push_back(idx);
+            }
+        }
+        std::ranges::sort(chosen);
+        if (chosen.empty()) {
+            return empty;
+        }
+        vector<int32_t> haps;
+        vector<int32_t> strands;
+        haps.reserve(chosen.size());
+        strands.reserve(chosen.size());
+        const bool use_strands = (model != nullptr && is_reverse.size() == reads.size());
+        for (size_t idx : chosen) {
+            haps.push_back((haplotypes[idx] == 0 || haplotypes[idx] == 1) ? haplotypes[idx] : -1);
+            if (use_strands) {
+                strands.push_back(is_reverse[idx] ? PLEGMA_READ_STRAND_REVERSE
+                                                  : PLEGMA_READ_STRAND_FORWARD);
+            }
+        }
+        const int32_t* strand_data = use_strands ? strands.data() : nullptr;
         vector<string> buf;
         vector<const uint8_t*> ptrs;
         vector<size_t> lens;
@@ -274,33 +276,35 @@ PlegmaDiploidResult plegma_clustered_consensus_vg(const vector<string>& reads,
     if (reads.empty() || max_per_hap == 0 || max_clusters < 1) {
         return empty;
     }
-    vector<size_t> all;
-    all.reserve(reads.size());
-    for (size_t i = 0; i < reads.size(); ++i) {
-        if (!reads[i].empty()) {
-            all.push_back(i);
-        }
-    }
-    const size_t cap = max_per_hap * (size_t)std::max(1, max_clusters);
-    vector<size_t> chosen = pick_evenly(all, cap);
-    if (chosen.empty()) {
-        return empty;
-    }
-
-    vector<int32_t> strands;
-    const bool use_strands = (model != nullptr && is_reverse.size() == reads.size());
-    if (use_strands) {
-        strands.reserve(chosen.size());
-        for (size_t idx : chosen) {
-            strands.push_back(is_reverse[idx] ? PLEGMA_READ_STRAND_REVERSE
-                                              : PLEGMA_READ_STRAND_FORWARD);
-        }
-    }
-    const int32_t* strand_data = use_strands ? strands.data() : nullptr;
     const plegma_model* model_handle = model != nullptr ? model->handle : nullptr;
     plegma_options options = make_vg_plegma_options();
+    // Match plegma/region.mojo CLUSTERED_TWO_LENGTHS_DB.
+    options.two_lengths_db = 18.0f;
 
     auto run_once = [&](bool padded, bool& ok) -> PlegmaDiploidResult {
+        ok = false;
+        vector<size_t> all;
+        all.reserve(reads.size());
+        for (size_t i = 0; i < reads.size(); ++i) {
+            if (padded || !reads[i].empty()) {
+                all.push_back(i);
+            }
+        }
+        const size_t cap = max_per_hap * (size_t)std::max(1, max_clusters);
+        vector<size_t> chosen = pick_evenly(all, cap);
+        if (chosen.empty()) {
+            return empty;
+        }
+        vector<int32_t> strands;
+        const bool use_strands = (model != nullptr && is_reverse.size() == reads.size());
+        if (use_strands) {
+            strands.reserve(chosen.size());
+            for (size_t idx : chosen) {
+                strands.push_back(is_reverse[idx] ? PLEGMA_READ_STRAND_REVERSE
+                                                  : PLEGMA_READ_STRAND_FORWARD);
+            }
+        }
+        const int32_t* strand_data = use_strands ? strands.data() : nullptr;
         vector<string> buf;
         vector<const uint8_t*> ptrs;
         vector<size_t> lens;

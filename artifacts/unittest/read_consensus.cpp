@@ -413,5 +413,41 @@ TEST_CASE("Diploid plegma phased and clustered wrappers separate a het STR", "[r
     REQUIRE(clustered.read_cluster.size() == reads.size());
 }
 
+TEST_CASE("plegma diploid consensus preserves empty deletion reads when padded",
+          "[read_consensus]") {
+    if (!have_plegma()) {
+        return;
+    }
+    const string left = "ACGTACGTACGTACGTACGTACGT";
+    const string right = "TGCATGCATGCATGCATGCATGCA";
+    const string h0 = "ACGTACGT";
+    const string h1 = "";
+    vector<string> reads;
+    vector<int> haps;
+    vector<bool> rev;
+    for (int i = 0; i < 8; ++i) {
+        reads.push_back(h0);
+        haps.push_back(0);
+        rev.push_back(false);
+        reads.push_back(h1);
+        haps.push_back(1);
+        rev.push_back(false);
+    }
+    PlegmaDiploidResult phased =
+        plegma_phased_consensus_vg(reads, haps, rev, left, right, 32, nullptr);
+    REQUIRE(phased.strand[0].has_value());
+    REQUIRE(phased.strand[1].has_value());
+    REQUIRE(*phased.strand[0] == h0);
+    REQUIRE(*phased.strand[1] == h1);
+
+    PlegmaDiploidResult clustered =
+        plegma_clustered_consensus_vg(reads, rev, left, right, 32, nullptr, 2, 0.25f);
+    REQUIRE(clustered.strand[0].has_value());
+    REQUIRE(clustered.strand[1].has_value());
+    const bool ok = (*clustered.strand[0] == h0 && *clustered.strand[1] == h1)
+                    || (*clustered.strand[0] == h1 && *clustered.strand[1] == h0);
+    REQUIRE(ok);
+}
+
 }
 }
