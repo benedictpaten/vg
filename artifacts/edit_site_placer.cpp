@@ -216,6 +216,285 @@ static bool hp_indel_touches_branch(const HandleGraph& graph, const EditCandidat
     return false;
 }
 
+/// Return the smallest primitive repeat period in [2, 6] if `seq` is a pure tandem repeat of
+/// a motif of that length (all A/C/G/T, case-insensitive), or 0 otherwise.
+static size_t primitive_str_period(const string& seq) {
+    if (seq.size() < 2) {
+        return 0;
+    }
+    for (char ch : seq) {
+        const char u = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        if (u != 'A' && u != 'C' && u != 'G' && u != 'T') {
+            return 0;
+        }
+    }
+    // Exclude pure homopolymers (period 1); those are handled by `hp_indel_touches_branch`.
+    bool all_same = true;
+    const char f = static_cast<char>(std::toupper(static_cast<unsigned char>(seq[0])));
+    for (size_t i = 1; i < seq.size(); ++i) {
+        if (static_cast<char>(std::toupper(static_cast<unsigned char>(seq[i]))) != f) {
+            all_same = false;
+            break;
+        }
+    }
+    if (all_same) {
+        return 0;
+    }
+    const size_t max_p = std::min<size_t>(6, seq.size());
+    for (size_t p = 2; p <= max_p; ++p) {
+        if (seq.size() % p != 0) {
+            continue;
+        }
+        bool ok = true;
+        for (size_t i = p; i < seq.size(); ++i) {
+            const char a = static_cast<char>(std::toupper(static_cast<unsigned char>(seq[i])));
+            const char b = static_cast<char>(std::toupper(static_cast<unsigned char>(seq[i % p])));
+            if (a != b) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            return p;
+        }
+    }
+    return 0;
+}
+
+/// Return whether `c` is a pure STR indel (primitive motif length 2..6) whose repeat tract
+/// straddles a node boundary into a branching repeat snarl continuing the same cyclic motif.
+static bool str_indel_touches_branch(const HandleGraph& graph, const EditCandidate& c) {
+    if (!c.is_indel() || c.sequence.empty() || c.walk.empty()) {
+        return false;
+    }
+    const size_t p = primitive_str_period(c.sequence);
+    if (p == 0) {
+        return false;
+    }
+    string motif;
+    motif.reserve(p);
+    for (size_t i = 0; i < p; ++i) {
+        motif.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c.sequence[i]))));
+    }
+    const handle_t front_h = graph.get_handle(c.walk.front());
+    if (c.offset >= graph.get_length(front_h)) {
+        return false;
+    }
+    const auto upper = [](char ch) {
+        return static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    };
+    const auto prefix_matches = [&](const string& s, size_t phase) {
+        if (s.empty()) {
+            return false;
+        }
+        const size_t k = std::min(p, s.size());
+        for (size_t i = 0; i < k; ++i) {
+            if (upper(s[i]) != motif[(phase + i) % p]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const auto suffix_matches = [&](const string& s, size_t end_phase) {
+        if (s.empty()) {
+            return false;
+        }
+        const size_t k = std::min(p, s.size());
+        for (size_t i = 0; i < k; ++i) {
+            const size_t m_idx = (end_phase + p - 1 - i) % p;
+            if (upper(s[s.size() - 1 - i]) != motif[m_idx]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const auto all_motif_fwd = [&](const string& s, size_t phase) {
+        if (s.empty()) {
+            return false;
+        }
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (upper(s[i]) != motif[(phase + i) % p]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const auto all_motif_bwd = [&](const string& s, size_t end_phase) {
+        if (s.empty()) {
+            return false;
+        }
+        for (size_t i = 0; i < s.size(); ++i) {
+            const size_t m_idx = (end_phase + p - 1 - i) % p;
+            if (upper(s[s.size() - 1 - i]) != motif[m_idx]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const auto has_out_str_branch = [&](handle_t u, size_t phase_after_u) {
+        if (graph.get_degree(u, false) <= 1) {
+            return false;
+        }
+        size_t matching = 0;
+        bool has_multi_base = false;
+        graph.follow_edges(u, false, [&](const handle_t& nxt) {
+            const string ns = graph.get_sequence(nxt);
+            if (prefix_matches(ns, phase_after_u)) {
+                ++matching;
+                if (ns.size() >= 2) {
+                    has_multi_base = true;
+                }
+            }
+            return true;
+        });
+        return matching >= 2 && has_multi_base;
+    };
+    const auto has_in_str_branch = [&](handle_t v, size_t phase_before_v) {
+        if (graph.get_degree(v, true) <= 1) {
+            return false;
+        }
+        size_t in_match = 0;
+        bool has_skip_match = false;
+        bool has_multi_base = false;
+        graph.follow_edges(v, true, [&](const handle_t& prv) {
+            const string ps = graph.get_sequence(prv);
+            if (suffix_matches(ps, phase_before_v)) {
+                ++in_match;
+                if (ps.size() >= 2) {
+                    has_multi_base = true;
+                }
+            } else if (graph.get_degree(prv, false) > 1) {
+                graph.follow_edges(prv, false, [&](const handle_t& alt) {
+                    if (alt != v) {
+                        const string as = graph.get_sequence(alt);
+                        if (prefix_matches(as, phase_before_v)) {
+                            has_skip_match = true;
+                            if (as.size() >= 2) {
+                                has_multi_base = true;
+                            }
+                            return false;
+                        }
+                    }
+                    return true;
+                });
+            }
+            return true;
+        });
+        return has_multi_base && (in_match >= 2 || (in_match >= 1 && has_skip_match));
+    };
+
+    string walk_seq;
+    vector<int64_t> node_end;
+    node_end.reserve(c.walk.size());
+    for (nid_t nid : c.walk) {
+        walk_seq += graph.get_sequence(graph.get_handle(nid));
+        node_end.push_back(static_cast<int64_t>(walk_seq.size()));
+    }
+
+    // For deletions, `c.sequence` sits at walk_seq[offset + 1 .. offset + seq.size()].
+    // For insertions, `c.sequence` is inserted after `offset` (so phase 0 begins at offset + 1).
+    const int64_t phase_origin = static_cast<int64_t>(c.offset) + 1;
+    const auto phase_at = [&](int64_t pos) -> size_t {
+        const int64_t diff = (pos - phase_origin) % static_cast<int64_t>(p);
+        return static_cast<size_t>(diff < 0 ? diff + static_cast<int64_t>(p) : diff);
+    };
+
+    int64_t l = static_cast<int64_t>(c.offset);
+    while (l >= 0 && upper(walk_seq[l]) == motif[phase_at(l)]) {
+        --l;
+    }
+    int64_t r = static_cast<int64_t>(c.offset) + 1
+                + (c.kind == 'D' ? static_cast<int64_t>(c.sequence.size()) : 0);
+    while (r < static_cast<int64_t>(walk_seq.size()) && upper(walk_seq[r]) == motif[phase_at(r)]) {
+        ++r;
+    }
+
+    // Check internal node boundaries inside `c.walk` overlapped by the repeat tract `[l + 1, r]`.
+    for (size_t k = 0; k + 1 < c.walk.size(); ++k) {
+        if (l + 1 <= node_end[k] && node_end[k] <= r) {
+            const size_t boundary_phase = phase_at(node_end[k]);
+            const handle_t u = graph.get_handle(c.walk[k]);
+            const handle_t v = graph.get_handle(c.walk[k + 1]);
+            if (has_out_str_branch(u, boundary_phase) || has_in_str_branch(v, boundary_phase)) {
+                return true;
+            }
+        }
+    }
+
+    static constexpr size_t kMaxLinearHops = 16;
+
+    // Walk forward if the repeat tract reached the right end of `c.walk.back()`.
+    if (r == static_cast<int64_t>(walk_seq.size())) {
+        handle_t cur = graph.get_handle(c.walk.back());
+        size_t phase = phase_at(static_cast<int64_t>(walk_seq.size()));
+        for (size_t hop = 0; hop < kMaxLinearHops; ++hop) {
+            const size_t out_deg = graph.get_degree(cur, false);
+            if (out_deg == 0) {
+                break;
+            }
+            if (out_deg > 1) {
+                if (has_out_str_branch(cur, phase)) {
+                    return true;
+                }
+                break;
+            }
+            handle_t nxt;
+            graph.follow_edges(cur, false, [&](const handle_t& h) {
+                nxt = h;
+                return false;
+            });
+            const string ns = graph.get_sequence(nxt);
+            if (graph.get_degree(nxt, true) > 1) {
+                if (prefix_matches(ns, phase) && has_in_str_branch(nxt, phase)) {
+                    return true;
+                }
+                break;
+            }
+            if (!all_motif_fwd(ns, phase)) {
+                break;
+            }
+            phase = (phase + ns.size()) % p;
+            cur = nxt;
+        }
+    }
+
+    // Walk backward if the repeat tract reached the left end of `c.walk.front()`.
+    if (l < 0) {
+        handle_t cur = graph.get_handle(c.walk.front());
+        size_t phase = phase_at(0);
+        for (size_t hop = 0; hop < kMaxLinearHops; ++hop) {
+            const size_t in_deg = graph.get_degree(cur, true);
+            if (in_deg == 0) {
+                break;
+            }
+            if (in_deg > 1) {
+                if (has_in_str_branch(cur, phase)) {
+                    return true;
+                }
+                break;
+            }
+            handle_t prv;
+            graph.follow_edges(cur, true, [&](const handle_t& h) {
+                prv = h;
+                return false;
+            });
+            if (graph.get_degree(prv, false) > 1) {
+                if (has_out_str_branch(prv, phase)) {
+                    return true;
+                }
+                break;
+            }
+            const string ps = graph.get_sequence(prv);
+            if (!all_motif_bwd(ps, phase)) {
+                break;
+            }
+            phase = (phase + p - (ps.size() % p)) % p;
+            cur = prv;
+        }
+    }
+    return false;
+}
+
 /// Count the bases that each ALT of an edit candidate replaces.
 static size_t replaced_length(const EditCandidate& c) {
     switch (c.kind) {
@@ -377,6 +656,12 @@ vector<HeldEdit> EditSitePlacer::held_by(const net_handle_t& site,
             }
             continue;
         }
+        if (parts.suppress_branch_hp_edits && str_indel_touches_branch(graph, c)) {
+            if (parts.edit_outcomes != nullptr) {
+                parts.edit_outcomes->add(unplaced_outcome(c, "str_touches_branch"));
+            }
+            continue;
+        }
         EditSite site;
         if (!edit_site_of(c, read_as_in_walks(graph, walks, ref_trav_idx, c.node), where, site)) {
             parts.edit_outcomes->add(unplaced_outcome(c, "walk_leaves_site"));
@@ -468,6 +753,12 @@ void EditSitePlacer::place_free_edits(vector<EditCandidate> candidates,
         if (parts.suppress_branch_hp_edits && hp_indel_touches_branch(graph, c)) {
             if (parts.edit_outcomes != nullptr) {
                 parts.edit_outcomes->add(unplaced_outcome(c, "hp_touches_branch"));
+            }
+            continue;
+        }
+        if (parts.suppress_branch_hp_edits && str_indel_touches_branch(graph, c)) {
+            if (parts.edit_outcomes != nullptr) {
+                parts.edit_outcomes->add(unplaced_outcome(c, "str_touches_branch"));
             }
             continue;
         }

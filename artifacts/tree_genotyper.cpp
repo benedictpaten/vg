@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 #include "limit_counts.hpp"
@@ -507,9 +508,26 @@ void TreeGenotyper::genotype_edit_site(const HeldEdit& edit,
     const bool carries_alt =
         std::any_of(genotype.begin(), genotype.end(), [](int a) { return a > 0; });
     const double max_dr = options.edit_bar.max_depth_ratio;
+    bool foreign_copy_gated = false;
+    if (score != nullptr && options.edit_bar.collapsed_depth_ratio > 0.0
+        && score->depth_ratio > options.edit_bar.collapsed_depth_ratio
+        && score->allele_support.size() >= 2) {
+        const int ref_reads = static_cast<int>(std::llround(score->allele_support[0]));
+        double alt_sum = 0.0;
+        for (size_t a = 1; a < score->allele_support.size(); ++a) {
+            alt_sum += score->allele_support[a];
+        }
+        const int alt_reads = static_cast<int>(std::llround(alt_sum));
+        const double expected_depth =
+            score->depth_ratio > 0.0 ? static_cast<double>(score->n_reads) / score->depth_ratio
+                                     : 0.0;
+        foreign_copy_gated = options.edit_bar.fails_foreign_copy_depth_gate(
+            score->depth_ratio, ref_reads, alt_reads, expected_depth);
+    }
     if (score == nullptr || genotype.size() != (size_t)ploidy || !carries_alt
         || score->gq < options.edit_bar.min_gq
-        || (max_dr > 0.0 && score->depth_ratio > max_dr)) {
+        || (max_dr > 0.0 && score->depth_ratio > max_dr)
+        || foreign_copy_gated) {
         // Stage nothing for a call without its ALT, a call without confidence, or a call from
         // more reads than the called genotype accounts for.
         parts.edit_outcomes->add(std::move(outcome));

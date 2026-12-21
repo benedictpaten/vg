@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
@@ -22,6 +23,140 @@ using namespace std;
 double EditCandidate::fraction() const {
     const uint32_t covering = alt_fragments + ref_fragments + other_fragments;
     return covering == 0 ? 0.0 : (double)alt_fragments / (double)covering;
+}
+
+double poisson_upper_tail(int k, double mean) {
+    if (k <= 0) {
+        return 1.0;
+    }
+    if (mean <= 0.0) {
+        return 0.0;
+    }
+    if (mean < 700.0) {
+        double below = 0.0;
+        double term = std::exp(-mean);
+        for (int i = 0; i < k; ++i) {
+            below += term;
+            term *= mean / static_cast<double>(i + 1);
+        }
+        return std::max(0.0, 1.0 - below);
+    }
+    const double log_m = std::log(mean);
+    if (static_cast<double>(k) <= mean) {
+        double top = -mean + static_cast<double>(k - 1) * log_m
+                     - std::lgamma(static_cast<double>(k));
+        vector<double> terms;
+        terms.reserve(static_cast<size_t>(k));
+        for (int i = 0; i < k; ++i) {
+            const double lt = -mean + static_cast<double>(i) * log_m
+                              - std::lgamma(static_cast<double>(i + 1));
+            top = std::max(top, lt);
+            terms.push_back(lt);
+        }
+        double sum = 0.0;
+        for (double lt : terms) {
+            sum += std::exp(lt - top);
+        }
+        return std::max(0.0, 1.0 - std::min(1.0, std::exp(top) * sum));
+    }
+    const double top = -mean + static_cast<double>(k) * log_m
+                       - std::lgamma(static_cast<double>(k + 1));
+    double term = 1.0;
+    double total = 1.0;
+    int i = k;
+    while (term > 1e-16 * total) {
+        term *= mean / static_cast<double>(i + 1);
+        total += term;
+        ++i;
+    }
+    return std::min(1.0, std::exp(top) * total);
+}
+
+double binomial_upper_tail(int k, int n, double p) {
+    if (k <= 0) {
+        return 1.0;
+    }
+    if (n <= 0 || k > n || p <= 0.0) {
+        return 0.0;
+    }
+    if (p >= 1.0) {
+        return 1.0;
+    }
+    const double log_q = std::log(1.0 - p);
+    if (static_cast<double>(n) * log_q > -700.0) {
+        double below = 0.0;
+        double term = std::pow(1.0 - p, static_cast<double>(n));
+        for (int i = 0; i < k; ++i) {
+            below += term;
+            term *= static_cast<double>(n - i) / static_cast<double>(i + 1) * p / (1.0 - p);
+        }
+        return std::max(0.0, 1.0 - below);
+    }
+    const double log_p = std::log(p);
+    const double log_n1 = std::lgamma(static_cast<double>(n + 1));
+    if (static_cast<double>(k) >= static_cast<double>(n) * p) {
+        double top = log_n1 - std::lgamma(static_cast<double>(k + 1))
+                     - std::lgamma(static_cast<double>(n - k + 1))
+                     + static_cast<double>(k) * log_p
+                     + static_cast<double>(n - k) * log_q;
+        vector<double> terms;
+        terms.reserve(static_cast<size_t>(n - k + 1));
+        for (int i = k; i <= n; ++i) {
+            const double lt = log_n1 - std::lgamma(static_cast<double>(i + 1))
+                              - std::lgamma(static_cast<double>(n - i + 1))
+                              + static_cast<double>(i) * log_p
+                              + static_cast<double>(n - i) * log_q;
+            top = std::max(top, lt);
+            terms.push_back(lt);
+        }
+        double sum = 0.0;
+        for (double lt : terms) {
+            sum += std::exp(lt - top);
+        }
+        return std::min(1.0, std::exp(top) * sum);
+    }
+    double top = log_n1 - std::lgamma(static_cast<double>(k))
+                 - std::lgamma(static_cast<double>(n - k + 2))
+                 + static_cast<double>(k - 1) * log_p
+                 + static_cast<double>(n - k + 1) * log_q;
+    vector<double> terms;
+    terms.reserve(static_cast<size_t>(k));
+    for (int i = 0; i < k; ++i) {
+        const double lt = log_n1 - std::lgamma(static_cast<double>(i + 1))
+                          - std::lgamma(static_cast<double>(n - i + 1))
+                          + static_cast<double>(i) * log_p
+                          + static_cast<double>(n - i) * log_q;
+        top = std::max(top, lt);
+        terms.push_back(lt);
+    }
+    double sum = 0.0;
+    for (double lt : terms) {
+        sum += std::exp(lt - top);
+    }
+    return std::max(0.0, 1.0 - std::min(1.0, std::exp(top) * sum));
+}
+
+bool is_foreign_copy_counts(int n_big, int n_small, double median) {
+    if (median <= 0.0 || n_big < 0 || n_small < 0) {
+        return false;
+    }
+    return poisson_upper_tail(n_big, median / 2.0) < kForeignCopyAlpha
+           && 1.0 - binomial_upper_tail(n_small + 1, n_big + n_small, 0.5) < kForeignCopyAlpha;
+}
+
+bool EditCallBar::fails_foreign_copy_depth_gate(double depth_ratio, int ref_reads, int alt_reads,
+                                                double expected_depth) const {
+    if (collapsed_depth_ratio <= 0.0 || !(depth_ratio > collapsed_depth_ratio)) {
+        return false;
+    }
+    if (ref_reads <= 0 || alt_reads <= 0 || expected_depth <= 0.0) {
+        return false;
+    }
+    const double alt_frac = static_cast<double>(alt_reads) / static_cast<double>(ref_reads + alt_reads);
+    if (alt_frac >= foreign_copy_max_alt_fraction) {
+        return false;
+    }
+    return is_foreign_copy_counts(ref_reads, alt_reads, expected_depth);
 }
 
 namespace {

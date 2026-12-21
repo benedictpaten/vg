@@ -188,5 +188,67 @@ TEST_CASE("Multi-node walk HP indel crossing a branching HP snarl is suppressed"
     REQUIRE(run_free_edits(g2, {single_multi}, true, &outcomes).size() == 1);
 }
 
+TEST_CASE("STR indel touching a branching STR snarl is suppressed when gated",
+          "[edit_site_placer]") {
+    // Pattern of chr20:10746473 CCTTT>C across a branching CTTT repeat snarl:
+    //   1 ("ATGCCCTTTCTTT") -> [2 ("CTTT") / skip] -> 4 ("CTTT") -> 5 ("CTTTGTCG")
+    bdsg::HashGraph g;
+    g.create_handle("ATGCCCTTTCTTT", 1);
+    g.create_handle("CTTT", 2);
+    g.create_handle("CTTT", 4);
+    g.create_handle("CTTTGTCG", 5);
+    g.create_edge(g.get_handle(1), g.get_handle(2));
+    g.create_edge(g.get_handle(1), g.get_handle(4));
+    g.create_edge(g.get_handle(2), g.get_handle(4));
+    g.create_edge(g.get_handle(4), g.get_handle(5));
+
+    const EditCandidate str_del = make_indel(1, 4, 'D', "CTTT", {1, 4, 5});
+    vector<EditOutcome> outcomes;
+    REQUIRE(run_free_edits(g, {str_del}, false, &outcomes).size() == 1);
+    REQUIRE(run_free_edits(g, {str_del}, true, &outcomes).empty());
+    REQUIRE(outcomes.size() == 1);
+    REQUIRE(outcomes[0].placed == "str_touches_branch");
+}
+
+TEST_CASE("STR insertion with repeated motif reaching branching motif snarl is suppressed",
+          "[edit_site_placer]") {
+    // ACACAC has primitive period 2 (motif "AC"). Single-node walk reaches branching node 1.
+    //   1 ("GTCACACAC") -> [2 ("AC") / 3 ("ACAC")] -> 4 ("GTCG")
+    bdsg::HashGraph g;
+    g.create_handle("GTCACACAC", 1);
+    g.create_handle("AC", 2);
+    g.create_handle("ACAC", 3);
+    g.create_handle("GTCG", 4);
+    g.create_edge(g.get_handle(1), g.get_handle(2));
+    g.create_edge(g.get_handle(1), g.get_handle(3));
+    g.create_edge(g.get_handle(2), g.get_handle(4));
+    g.create_edge(g.get_handle(3), g.get_handle(4));
+
+    const EditCandidate str_ins = make_indel(1, 2, 'I', "ACACAC", {1});
+    vector<EditOutcome> outcomes;
+    REQUIRE(run_free_edits(g, {str_ins}, false, &outcomes).size() == 1);
+    REQUIRE(run_free_edits(g, {str_ins}, true, &outcomes).empty());
+    REQUIRE(outcomes.size() == 1);
+    REQUIRE(outcomes[0].placed == "str_touches_branch");
+}
+
+TEST_CASE("STR insertion touching an unrelated SNP bubble is preserved",
+          "[edit_site_placer]") {
+    // Single-bp SNP bubble ("A" vs "G") after an AC repeat is not a branching STR snarl.
+    bdsg::HashGraph g;
+    g.create_handle("GTCACAC", 1);
+    g.create_handle("A", 2);
+    g.create_handle("G", 3);
+    g.create_handle("CGTCG", 4);
+    g.create_edge(g.get_handle(1), g.get_handle(2));
+    g.create_edge(g.get_handle(1), g.get_handle(3));
+    g.create_edge(g.get_handle(2), g.get_handle(4));
+    g.create_edge(g.get_handle(3), g.get_handle(4));
+
+    const EditCandidate str_ins = make_indel(1, 2, 'I', "AC", {1});
+    vector<EditOutcome> outcomes;
+    REQUIRE(run_free_edits(g, {str_ins}, true, &outcomes).size() == 1);
+}
+
 }  // namespace unittest
 }  // namespace vg

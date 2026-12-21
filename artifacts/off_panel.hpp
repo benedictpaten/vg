@@ -146,6 +146,12 @@ struct EditCallBar {
     /// collapsed repeat piles the reads of several copies onto one walk, and the edits that tell
     /// the copies apart then look like variants.
     double max_depth_ratio = 3.0;
+    /// Elevated depth ratio above which the foreign-copy depth-anomaly gate activates (ported from
+    /// pgphase union_gates.mojo). Only low-AF candidates failing the Poisson/binomial foreign-copy
+    /// test are suppressed, so true high-AF variants in collapsed regions are preserved. 0 disables.
+    double collapsed_depth_ratio = 1.8;
+    /// Maximum ALT read fraction for a candidate to be suppressed by the foreign-copy depth gate.
+    double foreign_copy_max_alt_fraction = 0.30;
     /// The fewest fragments carrying the ALT of an indel.
     size_t indel_min_alt_fragments = 7;
     /// The smallest ALT fraction of an indel.
@@ -189,7 +195,26 @@ struct EditCallBar {
         return candidate.alt_fragments >= min_alt_fragments
                && candidate.fraction() >= min_fraction;
     }
+
+    /// Return true if a genotyped off-panel edit site looks like a low-AF foreign-copy / paralog
+    /// pileup in a collapsed duplication (elevated depth ratio AND low ALT fraction AND passing
+    /// pgphase's Poisson/binomial foreign-copy count test).
+    bool fails_foreign_copy_depth_gate(double depth_ratio, int ref_reads, int alt_reads,
+                                       double expected_depth) const;
 };
+
+/// Significance threshold for Poisson/binomial foreign-copy tests (pgphase union_gates.mojo).
+inline constexpr double kForeignCopyAlpha = 1e-3;
+
+/// Upper tail P(X >= k) for X ~ Poisson(mean), switching to log-space above mean 700.
+double poisson_upper_tail(int k, double mean);
+
+/// Upper tail P(X >= k) for X ~ Binomial(n, p), switching to log-space when (1 - p)^n underflows.
+double binomial_upper_tail(int k, int n, double p);
+
+/// Return true if `n_big` exceeds a single haplotype share of `median` (Poisson, alpha = 1e-3)
+/// while `n_small` falls below half of `n_big + n_small` (binomial, alpha = 1e-3).
+bool is_foreign_copy_counts(int n_big, int n_small, double median);
 
 /// What became of one candidate that passed the call bar.
 struct EditOutcome {

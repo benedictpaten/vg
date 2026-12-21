@@ -431,5 +431,47 @@ TEST_CASE("The sample's coverage lowers the call bar's fragment floors to what i
     }
 }
 
+TEST_CASE("Foreign-copy Poisson/binomial counts and depth-anomaly gate", "[off_panel]") {
+    SECTION("Tail helpers agree on small and log-space regimes") {
+        REQUIRE(poisson_upper_tail(0, 10.0) == 1.0);
+        REQUIRE(poisson_upper_tail(80, 25.0) < kForeignCopyAlpha);
+        REQUIRE(poisson_upper_tail(25, 25.0) > 0.4);
+        REQUIRE(poisson_upper_tail(800, 750.0) < 0.05);
+        REQUIRE(poisson_upper_tail(700, 750.0) > 0.9);
+
+        REQUIRE(binomial_upper_tail(0, 10, 0.5) == 1.0);
+        REQUIRE(binomial_upper_tail(11, 10, 0.5) == 0.0);
+        REQUIRE(1.0 - binomial_upper_tail(21, 100, 0.5) < kForeignCopyAlpha);
+        REQUIRE(1.0 - binomial_upper_tail(45, 100, 0.5) > 0.1);
+        // Large n log-space path: n * log(0.5) < -700 (n > 1010)
+        REQUIRE(binomial_upper_tail(550, 1200, 0.5) > 0.99);
+        REQUIRE(binomial_upper_tail(650, 1200, 0.5) < 0.01);
+    }
+
+    SECTION("is_foreign_copy_counts matches union_gates.mojo semantics") {
+        // Two real haplotypes plus a foreign copy (median=50 -> single hap=25).
+        REQUIRE(is_foreign_copy_counts(80, 20, 50.0));
+        // Balanced diploid het is not a foreign copy.
+        REQUIRE(!is_foreign_copy_counts(26, 24, 50.0));
+        // Zero/negative median never triggers.
+        REQUIRE(!is_foreign_copy_counts(80, 20, 0.0));
+    }
+
+    SECTION("EditCallBar::fails_foreign_copy_depth_gate preserves high-AF and normal-depth sites") {
+        EditCallBar bar;
+        // Elevated DR and low AF foreign-copy pileup -> suppressed.
+        REQUIRE(bar.fails_foreign_copy_depth_gate(2.0, 80, 20, 50.0));
+        // True high-AF het in the same collapsed region -> preserved.
+        REQUIRE(!bar.fails_foreign_copy_depth_gate(2.0, 50, 50, 50.0));
+        // True hom ALT in collapsed region -> preserved.
+        REQUIRE(!bar.fails_foreign_copy_depth_gate(2.0, 5, 95, 50.0));
+        // Normal-depth skewed site -> preserved.
+        REQUIRE(!bar.fails_foreign_copy_depth_gate(1.1, 44, 11, 50.0));
+        // Disabled gate (0.0) -> preserved.
+        bar.collapsed_depth_ratio = 0.0;
+        REQUIRE(!bar.fails_foreign_copy_depth_gate(2.0, 80, 20, 50.0));
+    }
+}
+
 }
 }
