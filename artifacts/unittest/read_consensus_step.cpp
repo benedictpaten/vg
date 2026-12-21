@@ -2059,5 +2059,155 @@ TEST_CASE("detect_leading_repeat_span tolerates a single 1-bp mismatch in p >= 2
     REQUIRE(r6.second == 0);
 }
 
+TEST_CASE("Oversized HiFi runs split at clean non-repeat boundaries while compound repeats and ONT stay intact",
+          "[read_consensus][read_consensus_step]") {
+    auto unique_seq = [](size_t len, uint32_t seed) {
+        std::mt19937 rng(seed);
+        string s;
+        s.reserve(len);
+        while (s.size() < len) {
+            char c = "ACGT"[rng() % 4];
+            // Avoid homopolymers >= 4 and obvious edge repeats.
+            if (s.size() >= 2 && s[s.size() - 1] == c && s[s.size() - 2] == c) {
+                continue;
+            }
+            s.push_back(c);
+        }
+        return s;
+    };
+    auto repeat_seq = [](size_t len) {
+        string s;
+        s.reserve(len);
+        while (s.size() < len) {
+            s += (s.size() % 2 == 0) ? 'C' : 'A';
+        }
+        return s;
+    };
+    // Build a linear chain of `n_snarls` bubbles with bound length `jlen`.
+    // Each bubble's inner allele nodes are 2 bp ("AG" / "TC"), and strand-1 reads carry a 10-bp
+    // insertion strictly inside each inner node so every snarl seeds with zero boundary gaps.
+    auto make_chain_case = [&](size_t n_snarls, size_t jlen, bool repeat_junctions,
+                               vector<vector<nid_t>>& panel_out,
+                               vector<Alignment>& reads_out) {
+        auto builder = [=](bdsg::HashGraph& g) {
+            for (size_t i = 0; i <= n_snarls; ++i) {
+                const string bseq = repeat_junctions && i > 0 && i < n_snarls
+                                        ? repeat_seq(jlen)
+                                        : unique_seq(jlen, 100 + (uint32_t)i);
+                g.create_handle(bseq, (nid_t)(3 * i + 1));
+            }
+            for (size_t i = 0; i < n_snarls; ++i) {
+                const nid_t b0 = (nid_t)(3 * i + 1);
+                const nid_t a0 = (nid_t)(3 * i + 2);
+                const nid_t a1 = (nid_t)(3 * i + 3);
+                const nid_t b1 = (nid_t)(3 * (i + 1) + 1);
+                g.create_handle("AG", a0);
+                g.create_handle("TC", a1);
+                g.create_edge(g.get_handle(b0), g.get_handle(a0));
+                g.create_edge(g.get_handle(b0), g.get_handle(a1));
+                g.create_edge(g.get_handle(a0), g.get_handle(b1));
+                g.create_edge(g.get_handle(a1), g.get_handle(b1));
+            }
+        };
+        bdsg::HashGraph g;
+        builder(g);
+        vector<nid_t> w0, w1;
+        map<nid_t, pair<size_t, string>> inner_ins;
+        for (size_t i = 0; i < n_snarls; ++i) {
+            w0.push_back((nid_t)(3 * i + 1));
+            w0.push_back((nid_t)(3 * i + 2));
+            w1.push_back((nid_t)(3 * i + 1));
+            w1.push_back((nid_t)(3 * i + 3));
+            inner_ins[(nid_t)(3 * i + 3)] = {1, "TTGACCATGC"};
+        }
+        w0.push_back((nid_t)(3 * n_snarls + 1));
+        w1.push_back((nid_t)(3 * n_snarls + 1));
+        panel_out = {w0, w1, w0, w1};
+        reads_out.clear();
+        for (size_t r = 0; r < 12; ++r) {
+            reads_out.push_back(read_with(g, "x" + std::to_string(r), w0, {}));
+            reads_out.push_back(read_with(g, "y" + std::to_string(r), w1, {}, {}, inner_ins));
+        }
+        return builder;
+    };
+
+    auto hifi_opts = []() {
+        ReadConsensusOptions opts;
+        opts.enabled = true;
+        opts.consensus.method = ConsensusMethod::plegma;
+        opts.consensus.keep_homopolymer_lengths = false;
+        opts.consensus.homopolymer_min_run = 0;
+        return opts;
+    };
+    auto ont_opts = []() {
+        ReadConsensusOptions opts;
+        opts.enabled = true;
+        opts.consensus.method = ConsensusMethod::plegma;
+        opts.consensus.keep_homopolymer_lengths = true;
+        opts.consensus.homopolymer_min_run = 9;
+        return opts;
+    };
+
+    SECTION("HiFi splits a 12-snarl run (> 10 snarls) at the balanced clean interior boundary") {
+        vector<vector<nid_t>> panel;
+        vector<Alignment> reads;
+        auto builder = make_chain_case(12, 50, false, panel, reads);
+
+        const Called hifi = call_graph(builder, panel, reads, hifi_opts());
+        CAPTURE(hifi.report, hifi.records);
+        REQUIRE(hifi.committed.runs_merged == 2);
+        // Balanced split at k=6: snarls [0..5] -> >1>19, snarls [6..11] -> >19>37.
+        REQUIRE(!record_of(hifi.records, ">1>19").empty());
+        REQUIRE(!record_of(hifi.records, ">19>37").empty());
+
+        const Called ont = call_graph(builder, panel, reads, ont_opts());
+        CAPTURE(ont.report, ont.records);
+        REQUIRE(ont.committed.runs_merged == 1);
+        REQUIRE(!record_of(ont.records, ">1>37").empty());
+    }
+
+    SECTION("HiFi splits an oversized > 950 bp run with <= 10 snarls at the balanced boundary") {
+        vector<vector<nid_t>> panel;
+        vector<Alignment> reads;
+        // 6 snarls, 5 interior junctions of 220 bp each -> 6*2 + 5*220 = 1112 bp > 950 bp.
+        auto builder = make_chain_case(6, 220, false, panel, reads);
+
+        const Called hifi = call_graph(builder, panel, reads, hifi_opts());
+        CAPTURE(hifi.report, hifi.records);
+        REQUIRE(hifi.committed.runs_merged == 2);
+        REQUIRE(!record_of(hifi.records, ">1>10").empty());
+        REQUIRE(!record_of(hifi.records, ">10>19").empty());
+
+        const Called ont = call_graph(builder, panel, reads, ont_opts());
+        CAPTURE(ont.report, ont.records);
+        REQUIRE(ont.committed.runs_merged == 1);
+        REQUIRE(!record_of(ont.records, ">1>19").empty());
+    }
+
+    SECTION("HiFi keeps 500-800 bp runs intact even with >= 40 bp unique spacers") {
+        vector<vector<nid_t>> panel;
+        vector<Alignment> reads;
+        // 8 snarls, 7 interior junctions of 90 bp each -> 8*2 + 7*90 = 646 bp (in 500-800 bp).
+        auto builder = make_chain_case(8, 90, false, panel, reads);
+
+        const Called hifi = call_graph(builder, panel, reads, hifi_opts());
+        CAPTURE(hifi.report, hifi.records);
+        REQUIRE(hifi.committed.runs_merged == 1);
+        REQUIRE(!record_of(hifi.records, ">1>25").empty());
+    }
+
+    SECTION("HiFi does not split an oversized run across pure repeat interior junctions") {
+        vector<vector<nid_t>> panel;
+        vector<Alignment> reads;
+        // 12 snarls (> 10), but all interior junctions are pure (CA)* repeat -> no clean split.
+        auto builder = make_chain_case(12, 50, true, panel, reads);
+
+        const Called hifi = call_graph(builder, panel, reads, hifi_opts());
+        CAPTURE(hifi.report, hifi.records);
+        REQUIRE(hifi.committed.runs_merged == 1);
+        REQUIRE(!record_of(hifi.records, ">1>37").empty());
+    }
+}
+
 }
 }

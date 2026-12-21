@@ -270,6 +270,61 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
         }
         const bool hifi_plegma = options.consensus.method == ConsensusMethod::plegma
                                  && !options.consensus.keep_homopolymer_lengths;
+        const bool hifi_split = !options.consensus.keep_homopolymer_lengths;
+        constexpr size_t kCleanJunctionMinBases = 40;
+        constexpr size_t kOversizedRunMaxBases = 950;
+        constexpr size_t kOversizedRunMaxSnarls = 10;
+        auto has_edge_repeat = [](const string& s) -> bool {
+            const size_t floor_len = (s.size() > 100) ? 10 : 6;
+            for (size_t p = 1; p <= 6; ++p) {
+                const size_t need = std::max<size_t>(2 * p, floor_len);
+                if (s.size() < need) {
+                    continue;
+                }
+                bool ok = true;
+                for (size_t k = p; k < need; ++k) {
+                    if (toupper((unsigned char)s[k]) != toupper((unsigned char)s[k - p])) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto is_low_complexity_repeat = [](const string& s) -> bool {
+            if (s.size() < 8) {
+                return false;
+            }
+            vector<uint8_t> covered(s.size(), 0);
+            for (size_t p = 1; p <= 6; ++p) {
+                const size_t min_run = std::max<size_t>(2 * p, 6);
+                if (s.size() < min_run) {
+                    continue;
+                }
+                size_t i = 0;
+                while (i + p < s.size()) {
+                    size_t j = i + p;
+                    while (j < s.size()
+                           && toupper((unsigned char)s[j])
+                                  == toupper((unsigned char)s[j - p])) {
+                        ++j;
+                    }
+                    if (j - i >= min_run) {
+                        for (size_t k = i; k < j; ++k) {
+                            covered[k] = 1;
+                        }
+                        i = j;
+                    } else {
+                        ++i;
+                    }
+                }
+            }
+            const size_t cov = (size_t)std::count(covered.begin(), covered.end(), (uint8_t)1);
+            return cov * 5 >= s.size() * 4;
+        };
         auto repeat_junction_kind = [&](const vector<handle_t>& junction_nodes) -> int {
             string jseq;
             for (const handle_t& h : junction_nodes) {
@@ -481,9 +536,100 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
             // seed: theirs, and those of the junctions.
             vector<size_t> skipped;
             size_t between = 0;
+            auto is_clean_non_repeat_junction = [&](size_t left, size_t right) -> bool {
+                if (bases_after[left] < kCleanJunctionMinBases) {
+                    return false;
+                }
+                if (alone[left].end_gap != 0 || alone[right].start_gap != 0
+                    || alone[left].run_end_gap != 0 || alone[right].run_start_gap != 0) {
+                    return false;
+                }
+                if (repeat_junction_kind(nodes_after[left]) != 0) {
+                    return false;
+                }
+                string jseq;
+                for (const handle_t& h : nodes_after[left]) {
+                    jseq += graph.get_sequence(h);
+                }
+                if (jseq.size() < kCleanJunctionMinBases) {
+                    return false;
+                }
+                if (jseq.size() > 200) {
+                    const string head = jseq.substr(0, 100);
+                    const string tail = jseq.substr(jseq.size() - 100);
+                    if (is_low_complexity_repeat(head) || is_low_complexity_repeat(tail)
+                        || has_edge_repeat(head) || has_edge_repeat(tail)) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            // Recursively split oversized HiFi runs (>950 bp interior span or >10 snarls) at the
+            // most balanced clean non-repeat interior boundary (>=40 bp, zero boundary gaps).
+            // Runs <=950 bp and <=10 snarls stay intact so 500-800 bp compound repeats do not
+            // regress. Zero extra fetch_spanning calls and zero Pass-2 retry loop.
+            function<void(Run)> emit_run = [&](Run candidate) {
+                if (candidate.members.size() <= 1) {
+                    return;
+                }
+                if (!hifi_split) {
+                    out.push_back(std::move(candidate));
+                    return;
+                }
+                const size_t n = candidate.members.size();
+                size_t total_span = 0;
+                vector<size_t> left_spans(n, 0);
+                for (size_t idx = 0; idx < n; ++idx) {
+                    total_span += alone[candidate.members[idx]].longest;
+                    left_spans[idx] = total_span;
+                    if (idx + 1 < n) {
+                        total_span += bases_after[candidate.members[idx]];
+                    }
+                }
+                if (total_span <= kOversizedRunMaxBases && n <= kOversizedRunMaxSnarls) {
+                    out.push_back(std::move(candidate));
+                    return;
+                }
+                size_t best_k = none;
+                size_t best_diff = std::numeric_limits<size_t>::max();
+                size_t best_jlen = 0;
+                for (size_t k = 1; k < n; ++k) {
+                    const size_t ml = candidate.members[k - 1];
+                    const size_t mr = candidate.members[k];
+                    if (!is_clean_non_repeat_junction(ml, mr)) {
+                        continue;
+                    }
+                    const size_t lspan = left_spans[k - 1];
+                    const size_t jlen = bases_after[ml];
+                    const size_t rspan = total_span > lspan + jlen ? total_span - lspan - jlen : 0;
+                    const size_t diff = lspan > rspan ? lspan - rspan : rspan - lspan;
+                    if (best_k == none || diff < best_diff
+                        || (diff == best_diff && jlen > best_jlen)) {
+                        best_k = k;
+                        best_diff = diff;
+                        best_jlen = jlen;
+                    }
+                }
+                if (best_k == none) {
+                    out.push_back(std::move(candidate));
+                    return;
+                }
+                Run left_run;
+                left_run.members.assign(candidate.members.begin(),
+                                        candidate.members.begin() + best_k);
+                left_run.junctions.assign(candidate.junctions.begin(),
+                                          candidate.junctions.begin() + (best_k - 1));
+                Run right_run;
+                right_run.members.assign(candidate.members.begin() + best_k,
+                                         candidate.members.end());
+                right_run.junctions.assign(candidate.junctions.begin() + best_k,
+                                           candidate.junctions.end());
+                emit_run(std::move(left_run));
+                emit_run(std::move(right_run));
+            };
             auto close = [&]() {
                 if (run.members.size() > 1) {
-                    out.push_back(std::move(run));
+                    emit_run(std::move(run));
                 }
                 run = Run();
                 bases = 0;
