@@ -226,6 +226,15 @@ public:
     /// start bound and its last member's end bound: none on a side that is not widened.
     static vector<nid_t> widened_outer_bounds(const HandleGraph& graph, const SiteRun& run);
 
+    /// Detect a leading exact, 1-bp-interrupted (period >= 2 with >= 10 bp continuation), or
+    /// compound tandem repeat at the start of `s`. Returns `{period, run_len}`.
+    static std::pair<size_t, size_t> detect_leading_repeat_span(const string& s,
+                                                                bool* used_offset = nullptr);
+
+    /// Return whether an unphased het consensus cluster with `cluster_reads` out of
+    /// `total_reads` spanning reads falls below the min-AF floor (total >= 12 and AF < 15%).
+    static bool suppress_unphased_het_cluster(size_t cluster_reads, size_t total_reads);
+
     using BuildSite = function<void(SiteProposals&)>;
 
     /// What the step knows of one site on its own.

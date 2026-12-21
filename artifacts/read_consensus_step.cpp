@@ -642,6 +642,38 @@ std::pair<size_t, size_t> detect_leading_repeat(const string& s, bool* used_offs
            && toupper((unsigned char)s[run_len]) == toupper((unsigned char)s[run_len - p])) {
         ++run_len;
     }
+    // For period >= 2 repeats, tolerate a single 1-bp mismatch or interruption when >= 10 bp
+    // of the same period-p repeat continues immediately after (matching pgphaseMojo's
+    // low-complexity widening). Keep initial period detection unchanged so `for_trigger`
+    // stays selective.
+    if (p >= 2 && run_len >= start_off + 2 * p
+        && run_len < std::min(s.size(), kMaxRepeatExtBases)) {
+        const size_t mm = run_len;
+        // Case A: 1-bp substitution at `mm` (phase preserved; at `mm + p` compare to `mm - p`).
+        size_t cont = mm + 1;
+        while (cont < s.size()) {
+            const size_t ref_idx = (cont == mm + p) ? (cont - 2 * p) : (cont - p);
+            if (toupper((unsigned char)s[cont]) != toupper((unsigned char)s[ref_idx])) {
+                break;
+            }
+            ++cont;
+        }
+        // Case B: 1-bp insertion/interruption at `mm` (period-p repeat resumes at `mm + 1`).
+        if (cont < mm + 1 + 10 && mm + 1 + p < s.size()) {
+            size_t cont_b = mm + 1 + p;
+            while (cont_b < s.size()
+                   && toupper((unsigned char)s[cont_b])
+                          == toupper((unsigned char)s[cont_b - p])) {
+                ++cont_b;
+            }
+            if (cont_b >= mm + 1 + std::max<size_t>(10, 2 * p)) {
+                cont = cont_b;
+            }
+        }
+        if (cont >= mm + 1 + 10) {
+            run_len = cont;
+        }
+    }
     // Continue across up to 3 additional chained tandem-repeat tracts (e.g. (TC)*(CCCT)*).
     for (int tract = 1; tract < 4 && run_len < std::min(s.size(), kMaxRepeatExtBases); ++tract) {
         size_t best_end = run_len;
@@ -1312,45 +1344,77 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
     bool handled_direct_hp = false;
 
     const HomopolymerModel* hp_model = parts.genotyper->calculator().hp_model();
-    if (run.members.size() == 1 && !options.consensus.keep_homopolymer_lengths
+    const bool single_site_hp = (run.members.size() == 1 && first_site.alleles.walks.size() >= 2);
+    if (!options.consensus.keep_homopolymer_lengths
         && hp_model != nullptr && crosses[0] && crosses[1]
-        && orig_start != orig_end && first_site.alleles.walks.size() >= 2) {
+        && orig_start != orig_end && (single_site_hp || run.members.size() > 1)) {
         const size_t before_len = parts.graph->get_length(orig_start);
         const size_t after_len = parts.graph->get_length(orig_end);
         vector<string> interiors;
-        interiors.reserve(first_site.alleles.walks.size());
         bool walks_ok = true;
-        for (size_t a = 0; a < first_site.alleles.walks.size(); ++a) {
-            const Traversal& walk = first_site.alleles.walks[a];
-            const string spelled = first_site.alleles.sequence(*parts.graph, a);
-            if (walk.size() < 2 || walk.front() != orig_start || walk.back() != orig_end
-                || spelled.size() < before_len + after_len) {
-                walks_ok = false;
-                break;
+        if (single_site_hp) {
+            interiors.reserve(first_site.alleles.walks.size());
+            for (size_t a = 0; a < first_site.alleles.walks.size(); ++a) {
+                const Traversal& walk = first_site.alleles.walks[a];
+                const string spelled = first_site.alleles.sequence(*parts.graph, a);
+                if (walk.size() < 2 || walk.front() != orig_start || walk.back() != orig_end
+                    || spelled.size() < before_len + after_len) {
+                    walks_ok = false;
+                    break;
+                }
+                interiors.push_back(
+                    spelled.substr(before_len, spelled.size() - before_len - after_len));
             }
-            interiors.push_back(spelled.substr(before_len, spelled.size() - before_len - after_len));
+        } else {
+            interiors.push_back(called[0]);
+            if (called[1] != called[0]) {
+                interiors.push_back(called[1]);
+            }
+            const optional<Traversal> ref_walk =
+                join_walks(snarls, run, [](const StagedSite& member) {
+                    return optional<int>(std::max(member.alleles.ref_allele, 0));
+                });
+            if (!ref_walk || ref_walk->size() < 2 || ref_walk->front() != orig_start
+                || ref_walk->back() != orig_end) {
+                walks_ok = false;
+            } else {
+                string ref_bases;
+                for (const handle_t& node : *ref_walk) {
+                    ref_bases += parts.graph->get_sequence(node);
+                }
+                const optional<string> ref_int =
+                    bases_between(ref_bases, before_len, after_len);
+                if (!ref_int) {
+                    walks_ok = false;
+                } else if (std::ranges::find(interiors, *ref_int) == interiors.end()) {
+                    interiors.push_back(*ref_int);
+                }
+            }
+            if (interiors.size() < 2) {
+                // Multi-site runs must have distinct called/ref interiors to qualify as a
+                // pure-HP site here; otherwise let the regular path handle them.
+                walks_ok = false;
+            }
         }
         if (walks_ok) {
             const GraphHomopolymerSite hp_site =
                 detect_graph_homopolymer_site(*parts.graph, orig_start, orig_end, interiors,
                                               *hp_model);
-            if (hp_site.active()) {
+            if (hp_site.active() && (single_site_hp || !hp_site.extended())) {
                 const optional<int> called_n0 =
                     measure_pure_homopolymer_read(hp_site.hp, called[0]);
                 const optional<int> called_n1 =
                     measure_pure_homopolymer_read(hp_site.hp, called[1]);
                 if (called_n0.has_value() && called_n1.has_value()) {
-                    const MaterializedSite view{orig_start, before_len, orig_end, 0,
-                                                first_site.alleles};
-                    const auto obs =
-                        parts.genotyper->calculator().homopolymer_observations(view, hp_site);
-                    if (obs.size() >= options.reads_needed(clamp)) {
-                        const int called_n[2] = {*called_n0, *called_n1};
-                        // The run length chosen for each strand: what it is called as, until
-                        // its reads gain enough by another.
-                        int chosen_n[2] = {called_n[0], called_n[1]};
-                        // Assign read strands using `parts.read_strands` on `first_site`.
-                        vector<int> strand_of(obs.size(), -1);
+                    vector<AlleleLikelihoodCalculator::HpReadObs> obs;
+                    vector<int> strand_of;
+                    bool phased_ok = false;
+                    if (single_site_hp) {
+                        const MaterializedSite view{orig_start, before_len, orig_end, 0,
+                                                    first_site.alleles};
+                        obs = parts.genotyper->calculator().homopolymer_observations(view,
+                                                                                     hp_site);
+                        strand_of.assign(obs.size(), -1);
                         size_t told = 0;
                         const size_t key = first_site.record_key;
                         unordered_map<uint64_t, double> own;
@@ -1364,7 +1428,38 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                                 ++told;
                             }
                         }
-                        const bool phased_ok = (2 * told >= obs.size());
+                        phased_ok = (2 * told >= obs.size());
+                    } else {
+                        const vector<AlleleLikelihoodCalculator::SpanningRead> span_reads =
+                            fetch_spanning(parts, snarls, run);
+                        const vector<int> all_strands =
+                            strands_of(parts, snarls, run, span_reads, crosses, &phased_ok);
+                        obs.reserve(span_reads.size());
+                        strand_of.reserve(span_reads.size());
+                        size_t told = 0;
+                        for (size_t r = 0; r < span_reads.size(); ++r) {
+                            const optional<int> m =
+                                measure_pure_homopolymer_read(hp_site.hp, span_reads[r].bases);
+                            if (!m.has_value()) {
+                                continue;
+                            }
+                            AlleleLikelihoodCalculator::HpReadObs o;
+                            o.name = span_reads[r].name;
+                            o.obs_m = *m;
+                            o.strand = span_reads[r].is_reverse ? HP_STRAND_REV : HP_STRAND_FWD;
+                            obs.push_back(std::move(o));
+                            strand_of.push_back(all_strands[r]);
+                            if (all_strands[r] == 0 || all_strands[r] == 1) {
+                                ++told;
+                            }
+                        }
+                        phased_ok = phased_ok && !obs.empty() && (2 * told >= obs.size());
+                    }
+                    if (obs.size() >= options.reads_needed(clamp)) {
+                        const int called_n[2] = {*called_n0, *called_n1};
+                        // The run length chosen for each strand: what it is called as, until
+                        // its reads gain enough by another.
+                        int chosen_n[2] = {called_n[0], called_n[1]};
                         const int min_interior_n =
                             (int)(hp_site.hp.prefix_b + hp_site.hp.suffix_b);
                         static constexpr char kBaseChars[4] = {'A', 'C', 'G', 'T'};
@@ -1530,7 +1625,8 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                             handled_direct_hp = true;
                             found.fetched = true;
                             read_count = obs.size();
-                            if (found.strands[0].candidate || found.strands[1].candidate) {
+                            if (single_site_hp
+                                && (found.strands[0].candidate || found.strands[1].candidate)) {
                                 // Alleles the site has may already spell the chosen lengths.
                                 // `drop_spelled` then leaves the site without a new allele, and
                                 // the genotype the linkage model chose from the panel would
@@ -1593,9 +1689,10 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
             candidate_run.left_nodes = ext.left_nodes;
             candidate_run.right_nodes = ext.right_nodes;
             vector<size_t> tmp_edits;
+            const bool blocked_by_edits = edits_between(*parts.graph, *parts.phase_table,
+                                                        edit_sites_on, candidate_run, tmp_edits);
             if (placed_alike(snarls, candidate_run)
-                && !edits_between(*parts.graph, *parts.phase_table, edit_sites_on, candidate_run,
-                                  tmp_edits)) {
+                && (!blocked_by_edits || candidate_run.extended())) {
                 reads = fetch_spanning_with_ext(parts, snarls, run, ext);
                 if (reads.size() >= options.reads_needed(clamp)) {
                     use_ext = true;
@@ -1642,15 +1739,34 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
 
         const AlleleLikelihoodCalculator& calculator = parts.genotyper->calculator();
         if (!read_bases.empty()) {
-            const PlegmaDiploidResult res =
+            const float min_freq = options.consensus.keep_homopolymer_lengths ? 0.25f : 0.18f;
+            PlegmaDiploidResult res =
                 phased_ok
                     ? plegma_phased_consensus_vg(read_bases, read_hap, read_rev, flank_l, flank_r,
                                                  options.consensus.max_reads,
                                                  options.consensus.hp_model.get())
                     : plegma_clustered_consensus_vg(
                           read_bases, read_rev, flank_l, flank_r, options.consensus.max_reads,
-                          options.consensus.hp_model.get(), 2,
-                          options.consensus.keep_homopolymer_lengths ? 0.25f : 0.18f);
+                          options.consensus.hp_model.get(), 2, min_freq);
+            // Port of pgphaseMojo's msa.mojo:_uneven: when unphased clustering returns 2
+            // clusters with P(Bin(a+b, 0.5) >= max(a, b)) < 0.01, re-run with max_clusters=1
+            // so spurious minor error clusters cannot produce false hets.
+            if (!phased_ok && res.strand[0] && res.strand[1]) {
+                size_t c0 = 0;
+                size_t c1 = 0;
+                for (int c : res.read_cluster) {
+                    if (c == 0) {
+                        ++c0;
+                    } else if (c == 1) {
+                        ++c1;
+                    }
+                }
+                if (uneven_cluster_split(c0, c1)) {
+                    res = plegma_clustered_consensus_vg(
+                        read_bases, read_rev, flank_l, flank_r, options.consensus.max_reads,
+                        options.consensus.hp_model.get(), 1, min_freq);
+                }
+            }
             // Match returned consensus part(s) to strands 0 and 1.
             optional<string> cand[2];
             int part_for_strand[2] = {-1, -1};
@@ -1692,6 +1808,12 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                     }
                 }
                 found.strands[strand].reads = s_bases.size();
+                // Port of pgphaseMojo's msa_genotypes.mojo min-AF floor: suppress an unphased
+                // het consensus allele supported by < 15% of total spanning reads when depth >= 12.
+                if (!phased_ok && res.strand[1]
+                    && suppress_unphased_het_cluster(s_bases.size(), read_bases.size())) {
+                    continue;
+                }
                 if (cand[strand] && options.consensus.keep_homopolymer_lengths
                     && options.consensus.homopolymer_min_run > 0) {
                     cand[strand] = apply_keep_hp(*cand[strand], win_called[strand],
@@ -1816,9 +1938,9 @@ bool ReadConsensusStep::can_merge(const Parts& parts, const vector<StagedSite*>&
     // allele where every member has one. An edit site inside a node between two members is no
     // member, and what is called at it is not in the strands' called sequences. The run is left
     // as it is where one has a change called.
-    return placed_alike(snarls, run)
-           && !edits_between(*parts.graph, *parts.phase_table, edit_sites_on, run,
-                             found.edits_between);
+    const bool blocked = edits_between(*parts.graph, *parts.phase_table, edit_sites_on, run,
+                                       found.edits_between);
+    return placed_alike(snarls, run) && (!blocked || run.extended());
 }
 
 void ReadConsensusStep::index_edit_sites(const Parts& parts) {
@@ -1862,6 +1984,15 @@ vector<ReadConsensusStep::Work> ReadConsensusStep::order_work(
     }
     std::ranges::sort(work, {}, [](const Work& w) { return std::tie(w.at, w.alone, w.index); });
     return work;
+}
+
+std::pair<size_t, size_t> ReadConsensusStep::detect_leading_repeat_span(const string& s,
+                                                                      bool* used_offset) {
+    return detect_leading_repeat(s, used_offset);
+}
+
+bool ReadConsensusStep::suppress_unphased_het_cluster(size_t cluster_reads, size_t total_reads) {
+    return total_reads >= 12 && cluster_reads * 20 < total_reads * 3;
 }
 
 vector<nid_t> ReadConsensusStep::widened_outer_bounds(const HandleGraph& graph, const Run& run) {

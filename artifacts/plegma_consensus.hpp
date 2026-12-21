@@ -37,6 +37,14 @@ struct PlegmaDiploidResult {
 /// Return whether vg was built with plegma.
 bool have_plegma();
 
+/// Exact upper tail probability P(Bin(a + b, 0.5) >= max(a, b)).
+/// Returns 1.0 when a + b == 0.
+double binomial_upper_tail_half(size_t a, size_t b);
+
+/// Whether two unphased cluster counts `a` and `b` are too uneven to represent two haplotypes
+/// (P(Bin(a + b, 0.5) >= max(a, b)) < 0.01, matching pgphaseMojo's `msa.mojo:_uneven`).
+bool uneven_cluster_split(size_t a, size_t b);
+
 /**
  * Load a shasta2-format CSV homopolymer error model for plegma.
  *

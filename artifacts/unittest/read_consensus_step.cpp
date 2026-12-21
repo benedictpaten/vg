@@ -1983,5 +1983,81 @@ TEST_CASE("read consensus allows bounded STR stop at adjacent snarl bound", "[re
     REQUIRE(found_cr);
 }
 
+TEST_CASE("binomial_upper_tail_half and uneven_cluster_split match msa.mojo:_uneven",
+          "[read_consensus][read_consensus_step]") {
+    REQUIRE(binomial_upper_tail_half(0, 0) == 1.0);
+    // 43 vs 7 (pgphaseMojo docstring example): P(Bin(50, 0.5) >= 43) < 0.01.
+    REQUIRE(binomial_upper_tail_half(43, 7) < 1e-6);
+    REQUIRE(uneven_cluster_split(43, 7));
+    REQUIRE(uneven_cluster_split(7, 43));
+
+    // Even split is never uneven.
+    REQUIRE(binomial_upper_tail_half(25, 25) > 0.5);
+    REQUIRE_FALSE(uneven_cluster_split(25, 25));
+
+    // Boundary checks around n = 20 and n = 12.
+    REQUIRE(binomial_upper_tail_half(15, 5) == Approx(0.0206947).margin(1e-5));
+    REQUIRE_FALSE(uneven_cluster_split(15, 5));
+    REQUIRE(binomial_upper_tail_half(16, 4) == Approx(0.00590897).margin(1e-5));
+    REQUIRE(uneven_cluster_split(16, 4));
+    REQUIRE(binomial_upper_tail_half(10, 2) == Approx(0.0192871).margin(1e-5));
+    REQUIRE_FALSE(uneven_cluster_split(10, 2));
+    REQUIRE(binomial_upper_tail_half(11, 1) == Approx(0.00317383).margin(1e-5));
+    REQUIRE(uneven_cluster_split(11, 1));
+}
+
+TEST_CASE("suppress_unphased_het_cluster enforces 15% floor when total_reads >= 12",
+          "[read_consensus][read_consensus_step]") {
+    // Below depth 12, never suppress.
+    REQUIRE_FALSE(ReadConsensusStep::suppress_unphased_het_cluster(1, 11));
+    // At depth 12, 1/12 = 8.3% < 15% -> suppress; 2/12 = 16.7% >= 15% -> keep.
+    REQUIRE(ReadConsensusStep::suppress_unphased_het_cluster(1, 12));
+    REQUIRE_FALSE(ReadConsensusStep::suppress_unphased_het_cluster(2, 12));
+    // At depth 20, 2/20 = 10% < 15% -> suppress; 3/20 = 15% >= 15% -> keep.
+    REQUIRE(ReadConsensusStep::suppress_unphased_het_cluster(2, 20));
+    REQUIRE_FALSE(ReadConsensusStep::suppress_unphased_het_cluster(3, 20));
+}
+
+TEST_CASE("detect_leading_repeat_span tolerates a single 1-bp mismatch in p >= 2 repeats",
+          "[read_consensus][read_consensus_step]") {
+    // Exact period-2 repeat stops at non-repeat tail.
+    const string exact = "CACACACACATGATCGTTAG";
+    auto r0 = ReadConsensusStep::detect_leading_repeat_span(exact);
+    REQUIRE(r0.first == 2);
+    REQUIRE(r0.second == 10);
+
+    // Single 1-bp substitution ('G' for 'C') followed by 12 bp of (CA)* -> widened whole.
+    const string sub_long = "CACACACACAGACACACACACATGATCG";
+    auto r1 = ReadConsensusStep::detect_leading_repeat_span(sub_long);
+    REQUIRE(r1.first == 2);
+    REQUIRE(r1.second == 22);
+
+    // Single 1-bp substitution followed by only 8 bp (< 10 bp) -> does not bridge.
+    const string sub_short = "CACACACACAGACACACATGATCG";
+    auto r2 = ReadConsensusStep::detect_leading_repeat_span(sub_short);
+    REQUIRE(r2.first == 2);
+    REQUIRE(r2.second == 10);
+
+    // Single 1-bp insertion ('T') interrupting (CA)* followed by 12 bp of (CA)* -> widened whole.
+    const string ins_long = "CACACACACATCACACACACACATGATC";
+    auto r3 = ReadConsensusStep::detect_leading_repeat_span(ins_long);
+    REQUIRE(r3.first == 2);
+    REQUIRE(r3.second == 23);
+
+    // Period-1 homopolymer does not use the p >= 2 mismatch bridge (chained-tract loop still
+    // requires >= 8 bp of exact repeat).
+    const string hp_mm = "AAAAAAAAAAGAAAAAAATGATC";
+    auto r4 = ReadConsensusStep::detect_leading_repeat_span(hp_mm);
+    REQUIRE(r4.first == 1);
+    REQUIRE(r4.second == 10);
+
+    // Non-repeat sequence returns {0, 0}.
+    auto r5 = ReadConsensusStep::detect_leading_repeat_span("ACGTACGTACGTTAGCTA");
+    REQUIRE(r5.first == 4);
+    auto r6 = ReadConsensusStep::detect_leading_repeat_span("ACGTTAGCTGCA");
+    REQUIRE(r6.first == 0);
+    REQUIRE(r6.second == 0);
+}
+
 }
 }

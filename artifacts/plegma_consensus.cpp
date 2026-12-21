@@ -1,6 +1,8 @@
 #include "plegma_consensus.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <memory>
 
 #ifdef VG_PLEGMA
@@ -8,6 +10,39 @@
 #endif
 
 namespace vg {
+
+double binomial_upper_tail_half(size_t a, size_t b) {
+    const size_t n = a + b;
+    if (n == 0) {
+        return 1.0;
+    }
+    const size_t k = std::max(a, b);
+    static constexpr double kLn2 = 0.693147180559945309417232121458176568;
+    const double lgamma_n1 = std::lgamma((double)n + 1.0);
+    const double n_ln2 = (double)n * kLn2;
+    // Log-sum-exp over i in [k, n] for numerical stability across any n.
+    double max_lp = -std::numeric_limits<double>::infinity();
+    for (size_t i = k; i <= n; ++i) {
+        const double lp = lgamma_n1 - std::lgamma((double)i + 1.0)
+                          - std::lgamma((double)(n - i) + 1.0) - n_ln2;
+        if (lp > max_lp) {
+            max_lp = lp;
+        }
+    }
+    double sum = 0.0;
+    for (size_t i = k; i <= n; ++i) {
+        const double lp = lgamma_n1 - std::lgamma((double)i + 1.0)
+                          - std::lgamma((double)(n - i) + 1.0) - n_ln2;
+        sum += std::exp(lp - max_lp);
+    }
+    const double prob = std::exp(max_lp) * sum;
+    return std::clamp(prob, 0.0, 1.0);
+}
+
+bool uneven_cluster_split(size_t a, size_t b) {
+    static constexpr double kUnevenP = 0.01;
+    return binomial_upper_tail_half(a, b) < kUnevenP;
+}
 
 using namespace std;
 
