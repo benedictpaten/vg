@@ -157,9 +157,15 @@ struct GraphHomopolymerSite {
     /// Empty when the right anchor lies inside the allele interior (`hp.suffix > 0`).
     vector<handle_t> right_chain;
     /// 0-based offset of the non-`base` anchor inside `left_chain.front()` (in handle order).
+    /// When `left_anchor_boundary` is true, `left_chain.front()` starts with `base` and the
+    /// anchor lies in the branching predecessors immediately before offset 0.
     size_t left_anchor_off = 0;
     /// 0-based offset of the non-`base` anchor inside `right_chain.back()` (in handle order).
+    /// When `right_anchor_boundary` is true, `right_chain.back()` ends with `base` and the
+    /// anchor lies in the branching successors immediately after the node sequence.
     size_t right_anchor_off = 0;
+    bool left_anchor_boundary = false;
+    bool right_anchor_boundary = false;
 
     bool active() const { return hp.active(); }
     bool extended() const { return !left_chain.empty() || !right_chain.empty(); }
@@ -169,8 +175,11 @@ struct GraphHomopolymerSite {
  * Detect a pure homopolymer snarl, walking unique linear (`in=1, out=1`) node chains past
  * `start` and `end` until reaching non-homopolymer anchor bases (max 32 hops per side).
  *
- * Returns inactive if a branch or hop cap is encountered before finding both anchor bases,
- * so a partial run is never mis-scored as a shorter homopolymer.
+ * If a branch is encountered right after a pure-`base` node and every neighboring branch
+ * starts (right walk) or ends (left walk) with a non-`base` character, commits the site at
+ * the node boundary (setting `left_anchor_boundary`/`right_anchor_boundary`, using the shared
+ * flank base when all branches agree or `HP_FLANK_UNKNOWN` when they differ). Returns inactive
+ * if any branch continues with `base`, a dead end, or the hop cap is hit.
  */
 GraphHomopolymerSite detect_graph_homopolymer_site(const HandleGraph& graph, handle_t start,
                                                    handle_t end, const vector<string>& interiors,
@@ -217,6 +226,25 @@ double hp_alignment_nats_delta(const string& allele, const string& read,
                                const HomopolymerModel& model, double log_base,
                                int32_t match_score, const StringAlignerParams& aligner,
                                double insertion_gap_nats);
+
+/**
+ * Polish embedded homopolymer runs (`run_len >= min_run_len`, default 8 bp) inside a candidate
+ * haplotype sequence using per-strand `HomopolymerModel` maximum-likelihood run-length scoring.
+ *
+ * For each run fully contained in `candidate`, anchors reads against `before_flank + candidate +
+ * after_flank` using up to `anchor_len` bases on each side, scores candidate lengths by summing
+ * per-strand `ln P(m | n, base, left, right, strand)`, and replaces the run when the ML length
+ * beats the current length by at least `min_gain_nats`.
+ *
+ * Returns the polished sequence (unchanged if no run passes `min_gain_nats`).
+ */
+string polish_embedded_homopolymers(const string& candidate, const string& before_flank,
+                                    const string& after_flank, const vector<string>& read_seqs,
+                                    const vector<bool>& read_is_reverse,
+                                    const HomopolymerModel& model,
+                                    double min_gain_nats = 2.5,
+                                    size_t min_run_len = 8,
+                                    size_t anchor_len = 4);
 
 }  // namespace vg
 

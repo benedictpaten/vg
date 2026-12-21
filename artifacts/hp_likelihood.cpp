@@ -473,6 +473,14 @@ size_t mapping_read_len(const Mapping& m) {
     return len;
 }
 
+bool mapping_reaches_end(const Mapping& m, size_t node_len) {
+    size_t cur_node = (size_t)m.position().offset();
+    for (int e = 0; e < m.edit_size(); ++e) {
+        cur_node += (size_t)m.edit(e).from_length();
+    }
+    return cur_node == node_len;
+}
+
 int64_t read_offset_within_mapping(const Mapping& target, size_t mapping_read_off,
                                    size_t node_off) {
     int64_t read_pos = (int64_t)mapping_read_off;
@@ -574,6 +582,7 @@ GraphHomopolymerSite detect_graph_homopolymer_site(const HandleGraph& graph, han
     int left_flank = HP_FLANK_UNKNOWN;
     vector<handle_t> left_chain;
     size_t left_anchor_off = 0;
+    bool left_anchor_boundary = false;
     if (p > 0) {
         left_flank = hp_flank_code(interiors[0][p - 1]);
     } else {
@@ -599,8 +608,44 @@ GraphHomopolymerSite detect_graph_homopolymer_site(const HandleGraph& graph, han
             if (found) {
                 break;
             }
-            if (graph.get_degree(cur, true) != 1) {
+            const size_t in_deg = graph.get_degree(cur, true);
+            if (in_deg == 0) {
                 return out;
+            }
+            if (in_deg > 1) {
+                bool all_non_bc = true;
+                int shared_flank = -1;
+                size_t seen = 0;
+                graph.follow_edges(cur, true, [&](const handle_t& h) {
+                    ++seen;
+                    if (!all_non_bc) {
+                        return;
+                    }
+                    const string pseq = graph.get_sequence(h);
+                    if (pseq.empty()) {
+                        all_non_bc = false;
+                        return;
+                    }
+                    const char pch = upper_char(pseq.back());
+                    if (pch == bc) {
+                        all_non_bc = false;
+                        return;
+                    }
+                    const int fc = hp_flank_code(pch);
+                    if (shared_flank < 0) {
+                        shared_flank = fc;
+                    } else if (fc != shared_flank) {
+                        shared_flank = HP_FLANK_UNKNOWN;
+                    }
+                });
+                if (seen < 2 || !all_non_bc || shared_flank < 0) {
+                    return out;
+                }
+                left_flank = shared_flank;
+                left_anchor_off = 0;
+                left_anchor_boundary = true;
+                found = true;
+                break;
             }
             handle_t prev;
             size_t seen = 0;
@@ -608,8 +653,19 @@ GraphHomopolymerSite detect_graph_homopolymer_site(const HandleGraph& graph, han
                 prev = h;
                 ++seen;
             });
-            if (seen != 1 || graph.get_degree(prev, false) != 1) {
+            if (seen != 1) {
                 return out;
+            }
+            if (graph.get_degree(prev, false) != 1) {
+                const string pseq = graph.get_sequence(prev);
+                if (pseq.empty() || upper_char(pseq.back()) == bc) {
+                    return out;
+                }
+                left_flank = hp_flank_code(upper_char(pseq.back()));
+                left_anchor_off = 0;
+                left_anchor_boundary = true;
+                found = true;
+                break;
             }
             cur = prev;
         }
@@ -624,6 +680,7 @@ GraphHomopolymerSite detect_graph_homopolymer_site(const HandleGraph& graph, han
     int right_flank = HP_FLANK_UNKNOWN;
     vector<handle_t> right_chain;
     size_t right_anchor_off = 0;
+    bool right_anchor_boundary = false;
     const size_t suf_start = interiors[0].size() - s;
     if (s > 0) {
         right_flank = hp_flank_code(interiors[0][suf_start]);
@@ -650,8 +707,44 @@ GraphHomopolymerSite detect_graph_homopolymer_site(const HandleGraph& graph, han
             if (found) {
                 break;
             }
-            if (graph.get_degree(cur, false) != 1) {
+            const size_t out_deg = graph.get_degree(cur, false);
+            if (out_deg == 0) {
                 return out;
+            }
+            if (out_deg > 1) {
+                bool all_non_bc = true;
+                int shared_flank = -1;
+                size_t seen = 0;
+                graph.follow_edges(cur, false, [&](const handle_t& h) {
+                    ++seen;
+                    if (!all_non_bc) {
+                        return;
+                    }
+                    const string nseq = graph.get_sequence(h);
+                    if (nseq.empty()) {
+                        all_non_bc = false;
+                        return;
+                    }
+                    const char nch = upper_char(nseq.front());
+                    if (nch == bc) {
+                        all_non_bc = false;
+                        return;
+                    }
+                    const int fc = hp_flank_code(nch);
+                    if (shared_flank < 0) {
+                        shared_flank = fc;
+                    } else if (fc != shared_flank) {
+                        shared_flank = HP_FLANK_UNKNOWN;
+                    }
+                });
+                if (seen < 2 || !all_non_bc || shared_flank < 0) {
+                    return out;
+                }
+                right_flank = shared_flank;
+                right_anchor_off = seq.size();
+                right_anchor_boundary = true;
+                found = true;
+                break;
             }
             handle_t next;
             size_t seen = 0;
@@ -659,8 +752,19 @@ GraphHomopolymerSite detect_graph_homopolymer_site(const HandleGraph& graph, han
                 next = h;
                 ++seen;
             });
-            if (seen != 1 || graph.get_degree(next, true) != 1) {
+            if (seen != 1) {
                 return out;
+            }
+            if (graph.get_degree(next, true) != 1) {
+                const string nseq = graph.get_sequence(next);
+                if (nseq.empty() || upper_char(nseq.front()) == bc) {
+                    return out;
+                }
+                right_flank = hp_flank_code(upper_char(nseq.front()));
+                right_anchor_off = seq.size();
+                right_anchor_boundary = true;
+                found = true;
+                break;
             }
             cur = next;
         }
@@ -707,6 +811,8 @@ GraphHomopolymerSite detect_graph_homopolymer_site(const HandleGraph& graph, han
     out.right_chain = std::move(right_chain);
     out.left_anchor_off = left_anchor_off;
     out.right_anchor_off = right_anchor_off;
+    out.left_anchor_boundary = left_anchor_boundary;
+    out.right_anchor_boundary = right_anchor_boundary;
     return out;
 }
 
@@ -749,8 +855,18 @@ optional<int> measure_graph_homopolymer_read(const HandleGraph& graph,
             }
             left_mapping_off -= mlen;
         }
-        r_left = read_offset_within_mapping(path.mapping((int)left_idx), left_mapping_off,
-                                            site.left_anchor_off);
+        const Mapping& left_m = path.mapping((int)left_idx);
+        if (site.left_anchor_boundary) {
+            static constexpr char kBaseChars[4] = {'A', 'C', 'G', 'T'};
+            const char bc = kBaseChars[site.hp.base];
+            if (left_m.position().offset() == 0 && left_mapping_off > 0
+                && left_mapping_off <= seq.size()
+                && upper_char(seq[left_mapping_off - 1]) != bc) {
+                r_left = (int64_t)(left_mapping_off - 1);
+            }
+        } else {
+            r_left = read_offset_within_mapping(left_m, left_mapping_off, site.left_anchor_off);
+        }
     } else {
         if (site.hp.prefix == 0 || span_from + site.hp.prefix > seq.size()) {
             return std::nullopt;
@@ -780,8 +896,19 @@ optional<int> measure_graph_homopolymer_read(const HandleGraph& graph,
         for (int64_t i = last_idx; i < right_idx; ++i) {
             right_mapping_off += mapping_read_len(path.mapping((int)i));
         }
-        r_right = read_offset_within_mapping(path.mapping((int)right_idx), right_mapping_off,
-                                             site.right_anchor_off);
+        const Mapping& right_m = path.mapping((int)right_idx);
+        const size_t right_node_len = graph.get_length(site.right_chain.back());
+        if (site.right_anchor_boundary || site.right_anchor_off == right_node_len) {
+            static constexpr char kBaseChars[4] = {'A', 'C', 'G', 'T'};
+            const char bc = kBaseChars[site.hp.base];
+            const size_t r_end = right_mapping_off + mapping_read_len(right_m);
+            if (mapping_reaches_end(right_m, right_node_len) && r_end < seq.size()
+                && upper_char(seq[r_end]) != bc) {
+                r_right = (int64_t)r_end;
+            }
+        } else {
+            r_right = read_offset_within_mapping(right_m, right_mapping_off, site.right_anchor_off);
+        }
     } else {
         if (site.hp.suffix == 0 || span_to < site.hp.suffix || span_to > seq.size()) {
             return std::nullopt;
@@ -1075,6 +1202,163 @@ double hp_alignment_nats_delta(const string& allele, const string& read,
         f_beg = f_end;
     }
     return delta;
+}
+
+string polish_embedded_homopolymers(const string& candidate, const string& before_flank,
+                                    const string& after_flank, const vector<string>& read_seqs,
+                                    const vector<bool>& read_is_reverse,
+                                    const HomopolymerModel& model, double min_gain_nats,
+                                    size_t min_run_len, size_t anchor_len) {
+    if (candidate.empty() || read_seqs.empty() || read_seqs.size() != read_is_reverse.size()
+        || model.max_n() < 2) {
+        return candidate;
+    }
+
+    const size_t off0 = before_flank.size();
+    const size_t off1 = off0 + candidate.size();
+    string full;
+    full.reserve(off1 + after_flank.size());
+    full += before_flank;
+    full += candidate;
+    full += after_flank;
+    for (char& c : full) {
+        c = upper_char(c);
+    }
+
+    // Upper-cased read sequences with shared flanks so anchors crossing candidate boundaries match.
+    vector<string> reads_full;
+    reads_full.reserve(read_seqs.size());
+    for (const string& rseq : read_seqs) {
+        string rf;
+        rf.reserve(before_flank.size() + rseq.size() + after_flank.size());
+        rf += before_flank;
+        rf += rseq;
+        rf += after_flank;
+        for (char& c : rf) {
+            c = upper_char(c);
+        }
+        reads_full.push_back(std::move(rf));
+    }
+
+    const int max_n = model.max_n();
+    struct Replacement {
+        size_t beg;
+        size_t end;
+        char bc;
+        int len;
+    };
+    vector<Replacement> replacements;
+
+    size_t f_beg = 0;
+    while (f_beg < full.size()) {
+        const char bc = full[f_beg];
+        size_t f_end = f_beg + 1;
+        while (f_end < full.size() && full[f_end] == bc) {
+            ++f_end;
+        }
+        const int b_code = hp_base_code(bc);
+        const size_t true_n = f_end - f_beg;
+        if (b_code >= 0 && f_beg >= off0 && f_end <= off1 && true_n >= min_run_len
+            && true_n <= (size_t)HP_MAX_RUN && model.covers(b_code, std::min((int)true_n, max_n))) {
+            const int left = (f_beg > 0) ? hp_flank_code(full[f_beg - 1]) : HP_FLANK_UNKNOWN;
+            const int right = (f_end < full.size()) ? hp_flank_code(full[f_end]) : HP_FLANK_UNKNOWN;
+            const size_t l_anc_len = std::min(anchor_len, f_beg);
+            const size_t r_anc_len = std::min(anchor_len, full.size() - f_end);
+            if (l_anc_len >= 1 && r_anc_len >= 1) {
+                const string left_anc = full.substr(f_beg - l_anc_len, l_anc_len);
+                const string right_anc = full.substr(f_end, r_anc_len);
+                const size_t expected_l_pos = f_beg - l_anc_len;
+
+                vector<std::pair<int, int>> obs;
+                obs.reserve(reads_full.size());
+                vector<int> cand_lens;
+                const int n_cur = (int)true_n;
+                cand_lens.push_back(n_cur);
+
+                for (size_t r = 0; r < reads_full.size(); ++r) {
+                    const string& rf = reads_full[r];
+                    // Find the occurrence of left_anc closest to expected_l_pos.
+                    size_t best_pos = string::npos;
+                    size_t best_dist = std::numeric_limits<size_t>::max();
+                    size_t search_from = 0;
+                    while (search_from + l_anc_len <= rf.size()) {
+                        const size_t pos = rf.find(left_anc, search_from);
+                        if (pos == string::npos) {
+                            break;
+                        }
+                        const size_t dist =
+                            (pos > expected_l_pos) ? (pos - expected_l_pos) : (expected_l_pos - pos);
+                        if (dist < best_dist) {
+                            best_dist = dist;
+                            best_pos = pos;
+                        }
+                        search_from = pos + 1;
+                    }
+                    if (best_pos == string::npos) {
+                        continue;
+                    }
+                    const size_t run_start = best_pos + l_anc_len;
+                    size_t run_end = run_start;
+                    while (run_end < rf.size() && rf[run_end] == bc) {
+                        ++run_end;
+                    }
+                    if (run_end + r_anc_len > rf.size()
+                        || rf.compare(run_end, r_anc_len, right_anc) != 0) {
+                        continue;
+                    }
+                    const size_t obs_len = run_end - run_start;
+                    if (obs_len > (size_t)HP_MAX_RUN) {
+                        continue;
+                    }
+                    const int m = (int)obs_len;
+                    const int strand = read_is_reverse[r] ? HP_STRAND_REV : HP_STRAND_FWD;
+                    obs.emplace_back(m, strand);
+                    if (m >= 2 && std::find(cand_lens.begin(), cand_lens.end(), m) == cand_lens.end()) {
+                        cand_lens.push_back(m);
+                    }
+                }
+
+                if (!obs.empty() && cand_lens.size() >= 2) {
+                    auto score_len = [&](int cand_n) {
+                        const int n_q = std::min(cand_n, max_n);
+                        double ll = 0.0;
+                        for (const auto& [m, strand] : obs) {
+                            ll += model.ln_prob(b_code, left, right, n_q, m, strand);
+                        }
+                        return ll;
+                    };
+                    const double cur_ll = score_len(n_cur);
+                    int best_n = n_cur;
+                    double best_ll = cur_ll;
+                    for (size_t ci = 1; ci < cand_lens.size(); ++ci) {
+                        const double ll = score_len(cand_lens[ci]);
+                        if (ll > best_ll) {
+                            best_ll = ll;
+                            best_n = cand_lens[ci];
+                        }
+                    }
+                    if (best_n != n_cur && (best_ll - cur_ll) >= min_gain_nats) {
+                        replacements.push_back({f_beg - off0, f_end - off0, bc, best_n});
+                    }
+                }
+            }
+        }
+        f_beg = f_end;
+    }
+
+    if (replacements.empty()) {
+        return candidate;
+    }
+    string polished;
+    polished.reserve(candidate.size() + 16);
+    size_t cursor = 0;
+    for (const Replacement& rep : replacements) {
+        polished.append(candidate, cursor, rep.beg - cursor);
+        polished.append((size_t)rep.len, rep.bc);
+        cursor = rep.end;
+    }
+    polished.append(candidate, cursor, candidate.size() - cursor);
+    return polished;
 }
 
 }  // namespace vg

@@ -303,7 +303,12 @@ TEST_CASE("detect_graph_homopolymer_site walks linear chains and rejects branchi
     bgraph.create_edge(b4, b5);
     bgraph.create_edge(b4, b6);
     auto bsite = detect_graph_homopolymer_site(bgraph, b1, b3, {"", "A"}, *model);
-    REQUIRE(!bsite.active());
+    REQUIRE(bsite.active());
+    REQUIRE(bsite.hp.left == HP_BASE_C);
+    REQUIRE(bsite.hp.right == HP_FLANK_UNKNOWN);
+    REQUIRE(bsite.hp.allele_lengths == vector<int>({4, 5}));
+    REQUIRE(bsite.right_anchor_boundary);
+    REQUIRE(bsite.right_anchor_off == 3);
 }
 
 TEST_CASE("Reverse-strand reads keep HP anchor chains and align_panel_indels scores by sequence",
@@ -795,6 +800,207 @@ TEST_CASE("homopolymer_alleles_of_lengths gives the alleles that spell the stran
     REQUIRE(!homopolymer_alleles_of_lengths(site, interiors, longer).has_value());
     const int shorter[2] = {5, 7};
     REQUIRE(!homopolymer_alleles_of_lengths(site, interiors, shorter).has_value());
+}
+
+TEST_CASE("detect_graph_homopolymer_site commits at clean branching flanks",
+          "[hp_likelihood]") {
+    // Model covering A, n=2..10, m=0..10.
+    string csv = "base,strand,left,right,n,m,count,probability,logProbabilityDb\n";
+    for (int strand = 0; strand < 2; ++strand) {
+        for (int n = 2; n <= 10; ++n) {
+            for (int m = 0; m <= 10; ++m) {
+                double db = (m == n) ? -1.0 : ((m == n - 1 || m == n + 1) ? -8.0 : -20.0);
+                csv += "A," + std::to_string(strand) + ",*,*," + std::to_string(n) + ","
+                       + std::to_string(m) + ",100,0.1," + std::to_string(db) + "\n";
+            }
+        }
+    }
+    TempFile csv_file(csv);
+    string err;
+    auto model = HomopolymerModel::load(csv_file.path, err);
+    REQUIRE(model != nullptr);
+
+    SECTION("Differing SNP branch right after HP run commits with HP_FLANK_UNKNOWN") {
+        bdsg::HashGraph g;
+        auto h_start = g.create_handle("GAA");
+        auto h_alt0 = g.create_handle("A");
+        auto h_alt1 = g.create_handle("AA");
+        auto h_end = g.create_handle("AA");
+        auto h_b1 = g.create_handle("TGG");
+        auto h_b2 = g.create_handle("CGG");
+        g.create_edge(h_start, h_alt0);
+        g.create_edge(h_start, h_alt1);
+        g.create_edge(h_alt0, h_end);
+        g.create_edge(h_alt1, h_end);
+        g.create_edge(h_end, h_b1);
+        g.create_edge(h_end, h_b2);
+
+        auto gsite = detect_graph_homopolymer_site(g, h_start, h_end, {"A", "AA"}, *model);
+        REQUIRE(gsite.active());
+        REQUIRE(gsite.hp.base == HP_BASE_A);
+        REQUIRE(gsite.hp.left == HP_BASE_G);
+        REQUIRE(gsite.hp.right == HP_FLANK_UNKNOWN);
+        REQUIRE(gsite.hp.allele_lengths == vector<int>({5, 6}));
+        REQUIRE(gsite.right_anchor_boundary);
+        REQUIRE(gsite.right_anchor_off == 2);
+        REQUIRE(!gsite.left_anchor_boundary);
+
+        // Read spanning through h_b1 (TGG): G + A*6 + TGG.
+        auto aln = make_mapped_read("r_ok", "GAAAAAATGG",
+                                    {{g.get_id(h_start), 3},
+                                     {g.get_id(h_alt1), 2},
+                                     {g.get_id(h_end), 2},
+                                     {g.get_id(h_b1), 3}});
+        const Mapping* m_start = &aln.path().mapping(0);
+        const Mapping* m_end = &aln.path().mapping(2);
+        auto obs = measure_graph_homopolymer_read(g, gsite, aln, m_start, m_end, 0, 5, 3, 5);
+        REQUIRE(obs.has_value());
+        REQUIRE(*obs == 6);
+
+        // Read ending right at the end of h_end (no anchor base observed): rejected.
+        auto aln_trunc = make_mapped_read("r_trunc", "GAAAAAA",
+                                          {{g.get_id(h_start), 3},
+                                           {g.get_id(h_alt1), 2},
+                                           {g.get_id(h_end), 2}});
+        auto obs_trunc = measure_graph_homopolymer_read(g, gsite, aln_trunc,
+                                                        &aln_trunc.path().mapping(0),
+                                                        &aln_trunc.path().mapping(2), 0, 5, 3, 5);
+        REQUIRE(!obs_trunc.has_value());
+    }
+
+    SECTION("Shared non-base branch right after HP run preserves flank base") {
+        bdsg::HashGraph g;
+        auto h_start = g.create_handle("CAA");
+        auto h_alt0 = g.create_handle("A");
+        auto h_alt1 = g.create_handle("AA");
+        auto h_end = g.create_handle("AA");
+        auto h_b1 = g.create_handle("GT");
+        auto h_b2 = g.create_handle("GC");
+        g.create_edge(h_start, h_alt0);
+        g.create_edge(h_start, h_alt1);
+        g.create_edge(h_alt0, h_end);
+        g.create_edge(h_alt1, h_end);
+        g.create_edge(h_end, h_b1);
+        g.create_edge(h_end, h_b2);
+
+        auto gsite = detect_graph_homopolymer_site(g, h_start, h_end, {"A", "AA"}, *model);
+        REQUIRE(gsite.active());
+        REQUIRE(gsite.hp.left == HP_BASE_C);
+        REQUIRE(gsite.hp.right == HP_BASE_G);
+        REQUIRE(gsite.right_anchor_boundary);
+        REQUIRE(gsite.right_anchor_off == 2);
+    }
+
+    SECTION("Branch starting with HP base aborts detection") {
+        bdsg::HashGraph g;
+        auto h_start = g.create_handle("CAA");
+        auto h_alt0 = g.create_handle("A");
+        auto h_alt1 = g.create_handle("AA");
+        auto h_end = g.create_handle("AA");
+        auto h_b1 = g.create_handle("ATG");
+        auto h_b2 = g.create_handle("CTG");
+        g.create_edge(h_start, h_alt0);
+        g.create_edge(h_start, h_alt1);
+        g.create_edge(h_alt0, h_end);
+        g.create_edge(h_alt1, h_end);
+        g.create_edge(h_end, h_b1);
+        g.create_edge(h_end, h_b2);
+
+        auto gsite = detect_graph_homopolymer_site(g, h_start, h_end, {"A", "AA"}, *model);
+        REQUIRE(!gsite.active());
+    }
+
+    SECTION("Differing SNP branch immediately before HP run commits at left boundary") {
+        bdsg::HashGraph g;
+        auto h_p1 = g.create_handle("CGT");
+        auto h_p2 = g.create_handle("CGC");
+        auto h_start = g.create_handle("AA");
+        auto h_alt0 = g.create_handle("A");
+        auto h_alt1 = g.create_handle("AA");
+        auto h_end = g.create_handle("AAG");
+        g.create_edge(h_p1, h_start);
+        g.create_edge(h_p2, h_start);
+        g.create_edge(h_start, h_alt0);
+        g.create_edge(h_start, h_alt1);
+        g.create_edge(h_alt0, h_end);
+        g.create_edge(h_alt1, h_end);
+
+        auto gsite = detect_graph_homopolymer_site(g, h_start, h_end, {"A", "AA"}, *model);
+        REQUIRE(gsite.active());
+        REQUIRE(gsite.hp.left == HP_FLANK_UNKNOWN);
+        REQUIRE(gsite.hp.right == HP_BASE_G);
+        REQUIRE(gsite.left_anchor_boundary);
+        REQUIRE(gsite.left_anchor_off == 0);
+        REQUIRE(gsite.hp.allele_lengths == vector<int>({5, 6}));
+
+        // Read spanning from h_p1 (CGT) through h_end (AAG): CGT + A*5 + G.
+        auto aln = make_mapped_read("r_left", "CGTAAAAAG",
+                                    {{g.get_id(h_p1), 3},
+                                     {g.get_id(h_start), 2},
+                                     {g.get_id(h_alt0), 1},
+                                     {g.get_id(h_end), 3}});
+        auto obs = measure_graph_homopolymer_read(g, gsite, aln,
+                                                  &aln.path().mapping(1),
+                                                  &aln.path().mapping(3), 3, 6, 5, 6);
+        REQUIRE(obs.has_value());
+        REQUIRE(*obs == 5);
+    }
+}
+
+TEST_CASE("polish_embedded_homopolymers updates ML run length in HP+SNP window",
+          "[hp_likelihood]") {
+    string csv = "base,strand,left,right,n,m,count,probability,logProbabilityDb\n";
+    for (int strand = 0; strand < 2; ++strand) {
+        for (int n = 2; n <= 12; ++n) {
+            for (int m = 0; m <= 12; ++m) {
+                double db = -25.0;
+                if (m == n) {
+                    db = -0.5;
+                } else if (m == n - 1 || m == n + 1) {
+                    db = -8.0;
+                } else if (m == n - 2 || m == n + 2) {
+                    db = -16.0;
+                }
+                csv += "A," + std::to_string(strand) + ",*,*," + std::to_string(n) + ","
+                       + std::to_string(m) + ",100,0.1," + std::to_string(db) + "\n";
+            }
+        }
+    }
+    TempFile csv_file(csv);
+    string err;
+    auto model = HomopolymerModel::load(csv_file.path, err);
+    REQUIRE(model != nullptr);
+
+    const string before = "CCGTAC";
+    const string after = "GCTAGC";
+    // Candidate has a SNP (T->C at start) plus an embedded 10-A run.
+    const string candidate = "CGT" + string(10, 'A') + "TAG";
+    const string expected = "CGT" + string(9, 'A') + "TAG";
+
+    SECTION("Reads decisively preferring 9 A's polish 10-A run to 9-A run") {
+        vector<string> reads(6, "CGT" + string(9, 'A') + "TAG");
+        reads.push_back("CGT" + string(10, 'A') + "TAG");
+        vector<bool> is_rev = {false, true, false, true, false, true, false};
+        const string polished =
+            polish_embedded_homopolymers(candidate, before, after, reads, is_rev, *model, 2.5);
+        REQUIRE(polished == expected);
+    }
+
+    SECTION("Tied/weak reads leave candidate unchanged") {
+        vector<string> reads = {"CGT" + string(9, 'A') + "TAG",
+                                "CGT" + string(10, 'A') + "TAG"};
+        vector<bool> is_rev = {false, true};
+        const string polished =
+            polish_embedded_homopolymers(candidate, before, after, reads, is_rev, *model, 2.5);
+        REQUIRE(polished == candidate);
+    }
+
+    SECTION("Flank-crossing HP run is preserved intact") {
+        const string run_at_start = string(9, 'A') + "TAG";
+        const string polished = polish_embedded_homopolymers(
+            run_at_start, "GCTA", after, {"C" + string(8, 'A') + "TAG"}, {false}, *model, 2.5);
+        REQUIRE(polished == run_at_start);
+    }
 }
 
 }  // namespace unittest
