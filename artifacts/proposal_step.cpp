@@ -299,19 +299,26 @@ void ProposalStep::build_site(const Parts& parts, const AlleleSplicer& splicer,
         if (genotype.size() != (size_t)proposed.site->ploidy) {
             return;
         }
-        // The score keeps that genotype alone, at the likelihood the reads gave it, so that the
-        // linkage model chooses it; its qualities are not written.
-        SiteScore& score = *proposed.site->score;
-        vector<int> sorted = genotype;
-        std::ranges::sort(sorted);
-        const auto had = score.genotype_lls.find(sorted);
-        const double ll = had != score.genotype_lls.end() ? had->second : 0.0;
-        score.genotype_lls = {{sorted, ll}};
-        score.alt_ploidy_info.reset();
-        score.alt_ploidy_best.clear();
-        score.pinned = true;
-        proposed.site->genotype = std::move(genotype);
+        pin_genotype(*proposed.site, std::move(genotype));
     }
+}
+
+void ProposalStep::pin_genotype(StagedSite& site, vector<int> genotype) {
+    if (site.score == nullptr || genotype.size() != (size_t)site.ploidy) {
+        return;
+    }
+    // The score keeps that genotype alone, at the likelihood the reads gave it, so that the
+    // linkage model chooses it; its qualities are not written.
+    SiteScore& score = *site.score;
+    vector<int> sorted = genotype;
+    std::ranges::sort(sorted);
+    const auto had = score.genotype_lls.find(sorted);
+    const double ll = had != score.genotype_lls.end() ? had->second : 0.0;
+    score.genotype_lls = {{sorted, ll}};
+    score.alt_ploidy_info.reset();
+    score.alt_ploidy_best.clear();
+    score.pinned = true;
+    site.genotype = std::move(genotype);
 }
 
 void ProposalStep::spell_called(const Parts& parts, const AlleleSplicer& splicer,
@@ -680,6 +687,9 @@ void ProposalStep::report(ostream& out, const ReadConsensusCounts& proposed) con
         << " as a walk with changes, " << counted.unspelled
         << " as bases where a strand has no walk across the site; left alone: " << proposed.over_cap
         << " snarls over a limit of the scorer";
+    if (proposed.homopolymer_genotypes > 0) {
+        out << "; homopolymer genotypes set: " << proposed.homopolymer_genotypes;
+    }
     if (proposed.deep_tail_edits > 0) {
         out << "; deep tail edits: " << proposed.deep_tail_edits;
     }

@@ -187,5 +187,39 @@ TEST_CASE("Dispatch leaves out a site with no phase, and keeps the order of the 
     REQUIRE(sites.dispatched({5, 9, 3, 2, 7, 1, 0, 4, 8, 6}) == expected_order(string(">4>7")));
 }
 
+TEST_CASE("Pinning a genotype leaves the site's score that genotype alone", "[proposal_step]") {
+    StagedSite site;
+    site.ploidy = 2;
+    site.genotype = {0, 1};
+    auto typed = std::make_unique<SiteScore>();
+    typed->genotype_lls = {{{0, 0}, -3.0}, {{0, 1}, -1.0}, {{1, 2}, -7.0}};
+    typed->alt_ploidy_best = {0};
+    site.set_score(std::move(typed));
+
+    // The strands keep their order in the site's genotype; the score is keyed by the sorted one,
+    // at the likelihood the reads gave it.
+    ProposalStep::pin_genotype(site, {2, 1});
+    REQUIRE(site.genotype == std::vector<int>({2, 1}));
+    REQUIRE(site.score->pinned);
+    REQUIRE(site.score->genotype_lls.size() == 1);
+    REQUIRE(site.score->genotype_lls.begin()->first == std::vector<int>({1, 2}));
+    REQUIRE(site.score->genotype_lls.begin()->second == -7.0);
+    REQUIRE(site.score->alt_ploidy_best.empty());
+
+    // A genotype the reads did not score is kept at no likelihood.
+    ProposalStep::pin_genotype(site, {2, 2});
+    REQUIRE(site.genotype == std::vector<int>({2, 2}));
+    REQUIRE(site.score->genotype_lls.begin()->first == std::vector<int>({2, 2}));
+    REQUIRE(site.score->genotype_lls.begin()->second == 0.0);
+
+    // A genotype of another ploidy, or a site without a read-likelihood score, is left as it is.
+    ProposalStep::pin_genotype(site, {1});
+    REQUIRE(site.genotype == std::vector<int>({2, 2}));
+    StagedSite unscored;
+    unscored.genotype = {0, 1};
+    ProposalStep::pin_genotype(unscored, {1, 1});
+    REQUIRE(unscored.genotype == std::vector<int>({0, 1}));
+}
+
 }
 }

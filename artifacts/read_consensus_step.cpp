@@ -93,6 +93,10 @@ struct ReadConsensusStep::RunFinding {
     /// Spanning reads left out of a strand's consensus for having more bases between the bounds
     /// than the scorer aligns.
     LimitCount long_reads;
+    /// At a pure homopolymer site, the alleles the site already has that spell the run lengths
+    /// its reads choose for the two strands, one per strand, where those differ from what the
+    /// site is called as. The site gains no allele then, and takes this genotype instead.
+    optional<vector<int>> homopolymer_genotype;
 
     /// Return whether any strand has a consensus that the run is treated for.
     bool treats() const { return strands[0].consensus || strands[1].consensus; }
@@ -1340,6 +1344,9 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                         parts.genotyper->calculator().homopolymer_observations(view, hp_site);
                     if (obs.size() >= options.reads_needed(clamp)) {
                         const int called_n[2] = {*called_n0, *called_n1};
+                        // The run length chosen for each strand: what it is called as, until
+                        // its reads gain enough by another.
+                        int chosen_n[2] = {called_n[0], called_n[1]};
                         // Assign read strands using `parts.read_strands` on `first_site`.
                         vector<int> strand_of(obs.size(), -1);
                         size_t told = 0;
@@ -1433,6 +1440,7 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                                         (s_idx.size() >= 6) ? std::min(options.min_gain, 2.0)
                                                             : options.min_gain;
                                     if (gain >= need_gain) {
+                                        chosen_n[strand] = best_n;
                                         found.strands[strand].candidate = true;
                                         found.strands[strand].consensus =
                                             hp_site.hp.common_prefix
@@ -1502,6 +1510,7 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                                 if (total_gain >= need_gain) {
                                     for (int strand = 0; strand < 2; ++strand) {
                                         if (best_n[strand] != called_n[strand]) {
+                                            chosen_n[strand] = best_n[strand];
                                             found.strands[strand].candidate = true;
                                             found.strands[strand].reads = nr / 2;
                                             found.strands[strand].consensus =
@@ -1519,6 +1528,14 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                             handled_direct_hp = true;
                             found.fetched = true;
                             read_count = obs.size();
+                            if (found.strands[0].candidate || found.strands[1].candidate) {
+                                // Alleles the site has may already spell the chosen lengths.
+                                // `drop_spelled` then leaves the site without a new allele, and
+                                // the genotype the linkage model chose from the panel would
+                                // stand against the reads, so the site takes these alleles.
+                                found.homopolymer_genotype = homopolymer_alleles_of_lengths(
+                                    hp_site.hp, interiors, chosen_n);
+                            }
                         } else {
                             for (RunFinding::Strand& on : found.strands) {
                                 on.candidate = false;
@@ -1925,6 +1942,11 @@ vector<SiteProposals> ReadConsensusStep::treat_all(const Parts& parts,
     }
     for (size_t i = 0; i < snarls.size(); ++i) {
         const RunFinding& found = found_alone[i];
+        if (found.homopolymer_genotype && !found.treats()) {
+            // The reads chose run lengths that alleles of the site spell.
+            ProposalStep::pin_genotype(*snarls[i], *found.homopolymer_genotype);
+            ++counted.homopolymer_genotypes;
+        }
         counted.tested += found.fetched ? 1 : 0;
         counted.over_cap += found.over_cap ? 1 : 0;
         counted.long_reads += found.long_reads;

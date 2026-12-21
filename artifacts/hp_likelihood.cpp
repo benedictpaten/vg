@@ -399,6 +399,26 @@ PureHomopolymerSite detect_pure_homopolymer_site(const vector<string>& interiors
     return out;
 }
 
+optional<vector<int>> homopolymer_alleles_of_lengths(const PureHomopolymerSite& site,
+                                                     const vector<string>& interiors,
+                                                     const int (&lengths)[2]) {
+    vector<int> alleles;
+    for (const int length : lengths) {
+        int found = -1;
+        for (size_t a = 0; a < interiors.size() && found < 0; ++a) {
+            const optional<int> measured = measure_pure_homopolymer_read(site, interiors[a]);
+            if (measured && *measured == length) {
+                found = (int)a;
+            }
+        }
+        if (found < 0) {
+            return std::nullopt;
+        }
+        alleles.push_back(found);
+    }
+    return alleles;
+}
+
 optional<int> measure_pure_homopolymer_read(const PureHomopolymerSite& site,
                                             const string& read_interior) {
     if (!site.active() || read_interior.size() < site.prefix + site.suffix) {

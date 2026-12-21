@@ -771,5 +771,31 @@ TEST_CASE("homopolymer_observations measures CIGAR indels inside bound nodes and
     REQUIRE(obs[1].strand == HP_STRAND_REV);
 }
 
+TEST_CASE("homopolymer_alleles_of_lengths gives the alleles that spell the strands' run lengths",
+          "[hp_likelihood]") {
+    string err;
+    TempFile csv(make_test_csv());
+    auto model = HomopolymerModel::load(csv.path, err);
+    REQUIRE(model != nullptr);
+
+    // A run of A with two bases in each bound node: the alleles are runs of 6, 7 and 8.
+    const vector<string> interiors{"AA", "AAA", "AAAA"};
+    auto site = detect_pure_homopolymer_site(interiors, "TTCAA", "AAG", *model);
+    REQUIRE(site.active());
+    REQUIRE(site.allele_lengths == vector<int>({6, 7, 8}));
+
+    // Each strand takes the allele of its length, in the order of the strands.
+    const int het[2] = {8, 6};
+    REQUIRE(homopolymer_alleles_of_lengths(site, interiors, het) == vector<int>({2, 0}));
+    // Both strands can take one allele.
+    const int hom[2] = {7, 7};
+    REQUIRE(homopolymer_alleles_of_lengths(site, interiors, hom) == vector<int>({1, 1}));
+    // A length no allele has leaves the site to gain an allele instead.
+    const int longer[2] = {7, 9};
+    REQUIRE(!homopolymer_alleles_of_lengths(site, interiors, longer).has_value());
+    const int shorter[2] = {5, 7};
+    REQUIRE(!homopolymer_alleles_of_lengths(site, interiors, shorter).has_value());
+}
+
 }  // namespace unittest
 }  // namespace vg

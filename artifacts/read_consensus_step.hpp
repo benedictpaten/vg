@@ -98,6 +98,9 @@ struct ReadConsensusCounts {
     /// Consensus strands accepted on a repeat-extended window whose edit extended past the
     /// original snarl bounds into the linear tail (fell back to unextended window).
     size_t deep_tail_edits = 0;
+    /// Pure homopolymer snarls whose genotype was set to alleles they already had, because
+    /// those spell the run lengths the reads chose (`homopolymer_alleles_of_lengths`).
+    size_t homopolymer_genotypes = 0;
 };
 
 /**

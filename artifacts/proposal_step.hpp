@@ -171,6 +171,12 @@ public:
     /// them, and nothing else reads them then. They are kept unless this says otherwise.
     void set_keep_realigned(bool keep) { keep_realigned = keep; }
 
+    /// Set the genotype of `site` to `genotype`, one allele per strand, and pin its score to it
+    /// (`ReadLikelihoodCallInfo::pinned`): the score keeps that genotype alone, at the likelihood
+    /// the reads gave it, so that the linkage model chooses it. Leave the site as it is where it
+    /// has no read-likelihood score or `genotype` is not of its ploidy.
+    static void pin_genotype(StagedSite& site, vector<int> genotype);
+
 private:
     /// Make the one site that `proposed.run`, of `sites`, becomes, with what each strand is
     /// called as across the run and each proposal as its alleles, and genotype it, into

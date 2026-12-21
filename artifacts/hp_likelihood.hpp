@@ -127,6 +127,18 @@ PureHomopolymerSite detect_pure_homopolymer_site(const vector<string>& interiors
 optional<int> measure_pure_homopolymer_read(const PureHomopolymerSite& site,
                                             const string& read_interior);
 
+/**
+ * Return the alleles of a pure homopolymer site that have the run lengths chosen for its two
+ * strands: one index into `interiors` per strand, in the order of the strands.
+ *
+ * Each of `interiors` is an allele's bases between the site's bounds, as
+ * `measure_pure_homopolymer_read` takes them. Returns nothing where a strand's length is that of
+ * no allele, so that the site needs a new allele to be called at it.
+ */
+optional<vector<int>> homopolymer_alleles_of_lengths(const PureHomopolymerSite& site,
+                                                     const vector<string>& interiors,
+                                                     const int (&lengths)[2]);
+
 using handlegraph::HandleGraph;
 using handlegraph::handle_t;
 class Alignment;
