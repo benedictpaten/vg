@@ -187,6 +187,27 @@ TEST_CASE("Dispatch leaves out a site with no phase, and keeps the order of the 
     REQUIRE(sites.dispatched({5, 9, 3, 2, 7, 1, 0, 4, 8, 6}) == expected_order(string(">4>7")));
 }
 
+TEST_CASE("A widened run has outer bounds only on the sides it is widened on",
+          "[proposal_step][read_consensus]") {
+    bdsg::HashGraph graph;
+    std::vector<handle_t> nodes;
+    for (int i = 0; i < 6; ++i) {
+        nodes.push_back(graph.create_handle("ACGT"));
+    }
+    SiteRun run;
+    run.members = {0};
+    // A run that is not widened has its member's own bounds.
+    REQUIRE(ReadConsensusStep::widened_outer_bounds(graph, run).empty());
+    // Widened to the left, from the new outer start bound through the member's start bound.
+    run.left_nodes = {nodes[0], nodes[1], nodes[2]};
+    REQUIRE(ReadConsensusStep::widened_outer_bounds(graph, run)
+            == std::vector<nid_t>({graph.get_id(nodes[0])}));
+    // Widened to the right too, from the member's end bound through the new outer end bound.
+    run.right_nodes = {nodes[3], nodes[4], nodes[5]};
+    REQUIRE(ReadConsensusStep::widened_outer_bounds(graph, run)
+            == std::vector<nid_t>({graph.get_id(nodes[0]), graph.get_id(nodes[5])}));
+}
+
 TEST_CASE("Pinning a genotype leaves the site's score that genotype alone", "[proposal_step]") {
     StagedSite site;
     site.ploidy = 2;

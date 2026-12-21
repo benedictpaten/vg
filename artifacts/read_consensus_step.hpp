@@ -222,6 +222,10 @@ public:
     bool spanned(const Parts& parts, const AlleleSplicer& splicer, const StagedSite& site);
 
     /// Makes the site of a run's proposals, while this thread holds the reads fetched for them.
+    /// Return the IDs of the outer bound nodes a widened run has in place of its first member's
+    /// start bound and its last member's end bound: none on a side that is not widened.
+    static vector<nid_t> widened_outer_bounds(const HandleGraph& graph, const SiteRun& run);
+
     using BuildSite = function<void(SiteProposals&)>;
 
     /// What the step knows of one site on its own.
@@ -311,10 +315,11 @@ private:
 
     /// Test `run` (`examine_run`) and, where it is treated, put its proposals in `proposed` and
     /// call `build` on them, from the reads fetched once, which this thread holds until it is
-    /// done.
+    /// done. Without `widen`, the run keeps its own outer bounds.
     RunFinding treat_run(const Parts& parts, const AlleleSplicer& splicer,
                          const vector<StagedSite*>& snarls, const Run& run,
-                         optional<SiteProposals>& proposed, const BuildSite& build) const;
+                         optional<SiteProposals>& proposed, const BuildSite& build,
+                         bool widen = true) const;
 
     /// Return the proposals of `run`, which `found` says is treated: each consensus, as the walk
     /// its strand takes across the run with changes to its steps.
@@ -325,10 +330,11 @@ private:
     /// Fetch the reads that span `run`, build the consensus of each strand's, and score the
     /// reads against it and against the strand's called sequence across the run. The run is
     /// treated for a consensus that is to become an allele: of the snarl, for a run of one, and
-    /// of the one site that a run of several becomes.
+    /// of the one site that a run of several becomes. With `widen`, the run's outer bounds may
+    /// move out along a linear chain to take in a repeat, and `effective_run_out` then has them.
     RunFinding examine_run(const Parts& parts, const AlleleSplicer& splicer,
                            const vector<StagedSite*>& snarls, const Run& run,
-                           Run* effective_run_out = nullptr) const;
+                           Run* effective_run_out = nullptr, bool widen = true) const;
 
     /// Return the reads that span `run` from its first bound to its last.
     vector<AlleleLikelihoodCalculator::SpanningRead> fetch_spanning(

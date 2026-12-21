@@ -160,7 +160,8 @@ ReadConsensusStep::RunFinding ReadConsensusStep::treat_run(const Parts& parts,
                                                            const vector<StagedSite*>& snarls,
                                                            const Run& run,
                                                            optional<SiteProposals>& proposed,
-                                                           const BuildSite& build) const {
+                                                           const BuildSite& build,
+                                                           bool widen) const {
     // Hold this thread's first fetch until the end of the scope, whatever leaves it.
     struct Holding {
         const AlleleLikelihoodCalculator& calculator;
@@ -170,7 +171,7 @@ ReadConsensusStep::RunFinding ReadConsensusStep::treat_run(const Parts& parts,
         ~Holding() { calculator.hold_first_fetch(false); }
     } holding(parts.genotyper->calculator());
     Run effective_run = run;
-    RunFinding found = examine_run(parts, splicer, snarls, run, &effective_run);
+    RunFinding found = examine_run(parts, splicer, snarls, run, &effective_run, widen);
     if (found.treats()) {
         proposed = proposals_of(parts, splicer, snarls, effective_run, found);
         build(*proposed);
@@ -1283,7 +1284,8 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                                                              const AlleleSplicer& splicer,
                                                              const vector<StagedSite*>& snarls,
                                                              const Run& run,
-                                                             Run* effective_run_out) const {
+                                                             Run* effective_run_out,
+                                                             bool widen) const {
     RunFinding found;
     Run effective_run = run;
     // What each strand is called as across the run: its called sequence at each member, with
@@ -1553,7 +1555,8 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
     const bool use_plegma_diploid =
         options.consensus.method == ConsensusMethod::plegma && have_plegma()
         && crosses[0] && crosses[1];
-    const bool allow_ext = use_plegma_diploid && !options.consensus.keep_homopolymer_lengths
+    const bool allow_ext = widen && use_plegma_diploid
+                           && !options.consensus.keep_homopolymer_lengths
                            && first_site.placement.level == 0 && last_site.placement.level == 0;
     auto on_ref_path = [&](handle_t h) -> bool {
         if (first_site.reference.no_reference) {
@@ -1861,6 +1864,17 @@ vector<ReadConsensusStep::Work> ReadConsensusStep::order_work(
     return work;
 }
 
+vector<nid_t> ReadConsensusStep::widened_outer_bounds(const HandleGraph& graph, const Run& run) {
+    vector<nid_t> outer;
+    if (run.left_nodes.size() >= 2) {
+        outer.push_back(graph.get_id(run.left_nodes.front()));
+    }
+    if (run.right_nodes.size() >= 2) {
+        outer.push_back(graph.get_id(run.right_nodes.back()));
+    }
+    return outer;
+}
+
 vector<SiteProposals> ReadConsensusStep::treat_all(const Parts& parts,
                                                    const AlleleSplicer& splicer,
                                                    const vector<StagedSite*>& snarls,
@@ -1961,6 +1975,10 @@ vector<SiteProposals> ReadConsensusStep::treat_all(const Parts& parts,
     // Guarantee widened extension interiors are pairwise disjoint and never swallow another
     // staged snarl boundary.
     unordered_set<nid_t> claimed_ext_interior;
+    // The outer bounds of the widened sites kept so far. A widened site that has one of them
+    // inside it, or has an outer bound inside one of those sites, overlaps that site: the two
+    // would each write part of one event, at records that cross.
+    unordered_set<nid_t> claimed_ext_outer;
     vector<SiteProposals> kept;
     kept.reserve(proposed.size());
     for (SiteProposals& p : proposed) {
@@ -1980,21 +1998,36 @@ vector<SiteProposals> ReadConsensusStep::treat_all(const Parts& parts,
         for (size_t i = 0; i + 1 < p.run.right_nodes.size(); ++i) {
             interior.push_back(parts.graph->get_id(p.run.right_nodes[i]));
         }
+        const vector<nid_t> outer = widened_outer_bounds(*parts.graph, p.run);
         bool conflict = false;
         for (const nid_t nid : interior) {
-            if (claimed_ext_interior.contains(nid)
+            if (claimed_ext_interior.contains(nid) || claimed_ext_outer.contains(nid)
                 || (!own_bounds.contains(nid) && snarl_bounds.contains(nid))) {
                 conflict = true;
                 break;
             }
         }
+        for (const nid_t nid : outer) {
+            conflict = conflict || claimed_ext_interior.contains(nid);
+        }
         if (conflict) {
             if (p.site) {
                 const_cast<EditSnarlDecompositionOverlay*>(parts.sites)->remove_merged_site(p.site->net);
             }
+            // The run is treated again between its own bounds, which lie outside every other
+            // site, so that it keeps the consensus its reads have there.
+            Run narrow = p.run;
+            narrow.left_nodes.clear();
+            narrow.right_nodes.clear();
+            optional<SiteProposals> again;
+            if (treat_run(parts, splicer, snarls, narrow, again, build, false).treats() && again
+                && !again->run.extended()) {
+                kept.push_back(std::move(*again));
+            }
             continue;
         }
         claimed_ext_interior.insert(interior.begin(), interior.end());
+        claimed_ext_outer.insert(outer.begin(), outer.end());
         kept.push_back(std::move(p));
     }
     return kept;
