@@ -428,9 +428,14 @@ private:
      * each of `anchors`, which follow one another in both, and between two anchors is an
      * alignment of least cost of the bases between them within `flat_aligner`'s cells. Bases
      * between two anchors that do not fit those cells are one deletion and one insertion.
+     *
+     * With `relax_short`, touching same-diagonal anchors are coalesced and only blocks of at
+     * least 500 bases are enforced unconditionally; shorter repeat fragments are aligned through
+     * globally when the span fits `flat_aligner`, falling back to splitting at the longest block.
      */
     vector<AlignmentRun> align_anchored(const string& reference, const string& sequence,
-                                        const vector<FlatAnchor>& anchors) const;
+                                        const vector<FlatAnchor>& anchors,
+                                        bool relax_short = false) const;
 
     /**
      * Cut the records of `flat` from `bare`, the site record without its alleles, placed at the

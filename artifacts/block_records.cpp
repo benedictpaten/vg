@@ -607,7 +607,8 @@ vector<pair<size_t, size_t>> flat_guide(const SpelledWalk& walk, const vector<Gu
 
 vector<AlignmentRun> BlockRecordWriter::align_anchored(const string& reference,
                                                        const string& sequence,
-                                                       const vector<FlatAnchor>& anchors) const {
+                                                       const vector<FlatAnchor>& anchors,
+                                                       bool relax_short) const {
     vector<AlignmentRun> runs;
     auto add = [&](AlignmentOp op, size_t length) {
         if (length > 0 && !runs.empty() && runs.back().op == op) {
@@ -616,28 +617,126 @@ vector<AlignmentRun> BlockRecordWriter::align_anchored(const string& reference,
             runs.push_back(AlignmentRun{op, length});
         }
     };
-    // Where the bases of the reference and of the strand not yet aligned start.
-    size_t from = 0;
-    size_t strand_from = 0;
-    auto align_to = [&](size_t to, size_t strand_to) {
-        const string first = reference.substr(from, to - from);
-        const string second = sequence.substr(strand_from, strand_to - strand_from);
-        const optional<StringAlignment> aligned =
-            first.empty() || second.empty() ? std::nullopt : align_global(first, second, flat_aligner);
-        for (const AlignmentRun& run : aligned ? aligned->runs : vector<AlignmentRun>{
-                 {AlignmentOp::Deletion, first.size()}, {AlignmentOp::Insertion, second.size()}}) {
-            add(run.op, run.length);
+    if (!relax_short) {
+        // Where the bases of the reference and of the strand not yet aligned start.
+        size_t from = 0;
+        size_t strand_from = 0;
+        auto align_to = [&](size_t to, size_t strand_to) {
+            const string first = reference.substr(from, to - from);
+            const string second = sequence.substr(strand_from, strand_to - strand_from);
+            const optional<StringAlignment> aligned =
+                first.empty() || second.empty() ? std::nullopt
+                                                : align_global(first, second, flat_aligner);
+            for (const AlignmentRun& run :
+                 aligned ? aligned->runs
+                         : vector<AlignmentRun>{{AlignmentOp::Deletion, first.size()},
+                                                {AlignmentOp::Insertion, second.size()}}) {
+                add(run.op, run.length);
+            }
+            from = to;
+            strand_from = strand_to;
+        };
+        for (const FlatAnchor& anchor : anchors) {
+            align_to(anchor.reference, anchor.strand);
+            add(AlignmentOp::Match, anchor.length);
+            from += anchor.length;
+            strand_from += anchor.length;
         }
-        from = to;
-        strand_from = strand_to;
-    };
-    for (const FlatAnchor& anchor : anchors) {
-        align_to(anchor.reference, anchor.strand);
-        add(AlignmentOp::Match, anchor.length);
-        from += anchor.length;
-        strand_from += anchor.length;
+        align_to(reference.size(), sequence.size());
+        return runs;
     }
-    align_to(reference.size(), sequence.size());
+
+    // Coalesce consecutive anchors touching on the same diagonal into maximal exact-match blocks.
+    vector<FlatAnchor> blocks;
+    for (const FlatAnchor& anchor : anchors) {
+        if (anchor.length == 0
+            || anchor.reference + anchor.length > reference.size()
+            || anchor.strand + anchor.length > sequence.size()) {
+            continue;
+        }
+        if (!blocks.empty()) {
+            FlatAnchor& prev = blocks.back();
+            const size_t prev_ref_end = prev.reference + prev.length;
+            const size_t prev_str_end = prev.strand + prev.length;
+            if (anchor.reference < prev_ref_end || anchor.strand < prev_str_end) {
+                continue;
+            }
+            if (anchor.reference == prev_ref_end && anchor.strand == prev_str_end) {
+                prev.length += anchor.length;
+                continue;
+            }
+        }
+        blocks.push_back(anchor);
+    }
+
+    static constexpr size_t STRONG_ANCHOR_LEN = 500;
+    static constexpr size_t MAX_LOCAL_GLOBAL_LEN = 20000;
+    function<void(size_t, size_t, size_t, size_t, size_t, size_t)> align_interval =
+        [&](size_t ref_from, size_t ref_to, size_t str_from, size_t str_to, size_t blk_lo,
+            size_t blk_hi) {
+            const size_t rlen = ref_to - ref_from;
+            const size_t slen = str_to - str_from;
+            bool has_strong = false;
+            for (size_t b = blk_lo; b < blk_hi; ++b) {
+                if (blocks[b].length >= STRONG_ANCHOR_LEN) {
+                    has_strong = true;
+                    break;
+                }
+            }
+            if (has_strong) {
+                size_t cur_ref = ref_from;
+                size_t cur_str = str_from;
+                size_t cur_lo = blk_lo;
+                for (size_t b = blk_lo; b < blk_hi; ++b) {
+                    if (blocks[b].length < STRONG_ANCHOR_LEN) {
+                        continue;
+                    }
+                    align_interval(cur_ref, blocks[b].reference, cur_str, blocks[b].strand, cur_lo,
+                                   b);
+                    add(AlignmentOp::Match, blocks[b].length);
+                    cur_ref = blocks[b].reference + blocks[b].length;
+                    cur_str = blocks[b].strand + blocks[b].length;
+                    cur_lo = b + 1;
+                }
+                align_interval(cur_ref, ref_to, cur_str, str_to, cur_lo, blk_hi);
+                return;
+            }
+            if (rlen == 0 || slen == 0) {
+                add(AlignmentOp::Deletion, rlen);
+                add(AlignmentOp::Insertion, slen);
+                return;
+            }
+            if (rlen <= MAX_LOCAL_GLOBAL_LEN && slen <= MAX_LOCAL_GLOBAL_LEN) {
+                const string first = reference.substr(ref_from, rlen);
+                const string second = sequence.substr(str_from, slen);
+                if (const optional<StringAlignment> aligned =
+                        align_global(first, second, flat_aligner)) {
+                    for (const AlignmentRun& run : aligned->runs) {
+                        add(run.op, run.length);
+                    }
+                    return;
+                }
+            }
+            if (blk_lo < blk_hi) {
+                size_t best = blk_lo;
+                for (size_t b = blk_lo + 1; b < blk_hi; ++b) {
+                    if (blocks[b].length > blocks[best].length) {
+                        best = b;
+                    }
+                }
+                align_interval(ref_from, blocks[best].reference, str_from, blocks[best].strand,
+                               blk_lo, best);
+                add(AlignmentOp::Match, blocks[best].length);
+                align_interval(blocks[best].reference + blocks[best].length, ref_to,
+                               blocks[best].strand + blocks[best].length, str_to, best + 1,
+                               blk_hi);
+                return;
+            }
+            add(AlignmentOp::Deletion, rlen);
+            add(AlignmentOp::Insertion, slen);
+        };
+
+    align_interval(0, reference.size(), 0, sequence.size(), 0, blocks.size());
     return runs;
 }
 
@@ -676,7 +775,13 @@ shared_ptr<FlatRun> BlockRecordWriter::align_flat(
                                       : align_guided(run->reference, strand.sequence, region,
                                                      FLAT_GUIDE_MARGIN, params);
             };
-            optional<StringAlignment> aligned = anchored ? std::nullopt : align(flat_aligner);
+            optional<StringAlignment> aligned;
+            if (!anchored && run->reference.size() <= 16384 && strand.sequence.size() <= 16384) {
+                aligned = align_global(run->reference, strand.sequence, flat_aligner);
+            }
+            if (!aligned && !anchored) {
+                aligned = align(flat_aligner);
+            }
             if (!aligned && !anchored && flat_wide_cells > flat_aligner.max_cells) {
                 StringAlignerParams wide = flat_aligner;
                 wide.max_cells = flat_wide_cells;
@@ -700,8 +805,8 @@ shared_ptr<FlatRun> BlockRecordWriter::align_flat(
                 aligned = align(wide);
             }
             if (!aligned && anchors) {
-                aligned =
-                    StringAlignment{0, align_anchored(run->reference, strand.sequence, found)};
+                aligned = StringAlignment{
+                    0, align_anchored(run->reference, strand.sequence, found, !anchored)};
             }
             if (!aligned) {
                 refused = FlatRefusal::AlignerLimit;
