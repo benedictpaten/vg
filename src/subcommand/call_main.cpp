@@ -3584,6 +3584,9 @@ int main_call(int argc, char** argv) {
                     opts.off_panel_bar.scale_to_coverage(*opts.assembly.coverage,
                                                          count_params.min_fragments);
                 }
+                if (opts.preset == "hifi" && genotyper.likelihood_calculator->hp_model() != nullptr) {
+                    opts.off_panel_bar.hp_model = genotyper.likelihood_calculator->hp_model();
+                }
                 count_params.bar = &opts.off_panel_bar;
                 genotyper.read_source->count_edits(loaded.graph, count_params);
                 multipass_settings.off_panel_reads = genotyper.read_source.get();
