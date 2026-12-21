@@ -57,6 +57,9 @@ public:
         const ReferencePathTable* ref_paths = nullptr;
         /// The sites, which get each edit site's edit.
         EditSnarlDecompositionOverlay* sites = nullptr;
+        /// Suppress pure homopolymer indel edits whose run straddles a node boundary into a
+        /// branching homopolymer snarl (preventing double-counting with empirical HP scoring).
+        bool suppress_branch_hp_edits = false;
     };
 
     /// Set the parts the placer reads, and the bar a candidate must clear.

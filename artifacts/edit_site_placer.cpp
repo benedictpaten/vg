@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cctype>
 
 #include "edit_site_placer.hpp"
 #include "limit_counts.hpp"
@@ -46,6 +47,173 @@ static vector<string> alts_of(const EditCandidate& c) {
     default:
         return {""};
     }
+}
+
+
+/// Return whether `c` is a pure homopolymer indel whose tract reaches a graph branch continuing
+/// the same homopolymer base (so a neighboring panel snarl already spans the full run).
+static bool hp_indel_touches_branch(const HandleGraph& graph, const EditCandidate& c) {
+    if (!c.is_indel() || c.sequence.empty() || c.walk.empty()) {
+        return false;
+    }
+    const char bc = static_cast<char>(std::toupper(static_cast<unsigned char>(c.sequence[0])));
+    if (bc != 'A' && bc != 'C' && bc != 'G' && bc != 'T') {
+        return false;
+    }
+    for (char ch : c.sequence) {
+        if (static_cast<char>(std::toupper(static_cast<unsigned char>(ch))) != bc) {
+            return false;
+        }
+    }
+    const handle_t front_h = graph.get_handle(c.walk.front());
+    if (c.offset >= graph.get_length(front_h)) {
+        return false;
+    }
+    const auto is_bc = [bc](char ch) {
+        return static_cast<char>(std::toupper(static_cast<unsigned char>(ch))) == bc;
+    };
+    const auto seq_starts_bc = [&](handle_t h) {
+        const string s = graph.get_sequence(h);
+        return !s.empty() && is_bc(s.front());
+    };
+    const auto seq_ends_bc = [&](handle_t h) {
+        const string s = graph.get_sequence(h);
+        return !s.empty() && is_bc(s.back());
+    };
+    const auto all_bc = [&](const string& s) {
+        return !s.empty() && std::all_of(s.begin(), s.end(), is_bc);
+    };
+    const auto has_out_hp_branch = [&](handle_t u) {
+        if (graph.get_degree(u, false) <= 1) {
+            return false;
+        }
+        size_t bc_branches = 0;
+        graph.follow_edges(u, false, [&](const handle_t& nxt) {
+            if (seq_starts_bc(nxt)) {
+                ++bc_branches;
+            }
+            return true;
+        });
+        return bc_branches >= 2;
+    };
+    const auto has_in_hp_branch = [&](handle_t v) {
+        if (graph.get_degree(v, true) <= 1) {
+            return false;
+        }
+        size_t bc_in = 0;
+        bool has_skip_bc = false;
+        graph.follow_edges(v, true, [&](const handle_t& prv) {
+            if (seq_ends_bc(prv)) {
+                ++bc_in;
+            } else if (graph.get_degree(prv, false) > 1) {
+                graph.follow_edges(prv, false, [&](const handle_t& alt) {
+                    if (alt != v && seq_starts_bc(alt)) {
+                        has_skip_bc = true;
+                        return false;
+                    }
+                    return true;
+                });
+            }
+            return true;
+        });
+        return bc_in >= 2 || (bc_in >= 1 && has_skip_bc);
+    };
+
+    string walk_seq;
+    vector<int64_t> node_end;
+    node_end.reserve(c.walk.size());
+    for (nid_t nid : c.walk) {
+        walk_seq += graph.get_sequence(graph.get_handle(nid));
+        node_end.push_back(static_cast<int64_t>(walk_seq.size()));
+    }
+
+    int64_t l = static_cast<int64_t>(c.offset);
+    while (l >= 0 && is_bc(walk_seq[l])) {
+        --l;
+    }
+    int64_t r = static_cast<int64_t>(c.offset) + 1
+                + (c.kind == 'D' ? static_cast<int64_t>(c.sequence.size()) : 0);
+    while (r < static_cast<int64_t>(walk_seq.size()) && is_bc(walk_seq[r])) {
+        ++r;
+    }
+
+    // Check internal node boundaries inside `c.walk` overlapped by the `bc` tract `[l + 1, r]`.
+    for (size_t k = 0; k + 1 < c.walk.size(); ++k) {
+        if (l + 1 <= node_end[k] && node_end[k] <= r) {
+            const handle_t u = graph.get_handle(c.walk[k]);
+            const handle_t v = graph.get_handle(c.walk[k + 1]);
+            if (has_out_hp_branch(u) || has_in_hp_branch(v)) {
+                return true;
+            }
+        }
+    }
+
+    static constexpr size_t kMaxLinearHops = 16;
+
+    // Walk forward if the run reached the right end of `c.walk.back()`.
+    if (r == static_cast<int64_t>(walk_seq.size())) {
+        handle_t cur = graph.get_handle(c.walk.back());
+        for (size_t hop = 0; hop < kMaxLinearHops; ++hop) {
+            const size_t out_deg = graph.get_degree(cur, false);
+            if (out_deg == 0) {
+                break;
+            }
+            if (out_deg > 1) {
+                if (has_out_hp_branch(cur)) {
+                    return true;
+                }
+                break;
+            }
+            handle_t nxt;
+            graph.follow_edges(cur, false, [&](const handle_t& h) {
+                nxt = h;
+                return false;
+            });
+            if (graph.get_degree(nxt, true) > 1) {
+                if (seq_starts_bc(nxt) && has_in_hp_branch(nxt)) {
+                    return true;
+                }
+                break;
+            }
+            if (!all_bc(graph.get_sequence(nxt))) {
+                break;
+            }
+            cur = nxt;
+        }
+    }
+
+    // Walk backward if the run reached the left end of `c.walk.front()`.
+    if (l < 0) {
+        handle_t cur = graph.get_handle(c.walk.front());
+        for (size_t hop = 0; hop < kMaxLinearHops; ++hop) {
+            const size_t in_deg = graph.get_degree(cur, true);
+            if (in_deg == 0) {
+                break;
+            }
+            if (in_deg > 1) {
+                if (has_in_hp_branch(cur)) {
+                    return true;
+                }
+                break;
+            }
+            handle_t prv;
+            graph.follow_edges(cur, true, [&](const handle_t& h) {
+                prv = h;
+                return false;
+            });
+            if (graph.get_degree(prv, false) > 1) {
+                if (has_out_hp_branch(prv)) {
+                    return true;
+                }
+                break;
+            }
+            if (!all_bc(graph.get_sequence(prv))) {
+                break;
+            }
+            cur = prv;
+        }
+    }
+    return false;
 }
 
 /// Count the bases that each ALT of an edit candidate replaces.
@@ -203,6 +371,12 @@ vector<HeldEdit> EditSitePlacer::held_by(const net_handle_t& site,
         if (parts.sites->canonical(where.site) != holder) {
             continue;
         }
+        if (parts.suppress_branch_hp_edits && hp_indel_touches_branch(graph, c)) {
+            if (parts.edit_outcomes != nullptr) {
+                parts.edit_outcomes->add(unplaced_outcome(c, "hp_touches_branch"));
+            }
+            continue;
+        }
         EditSite site;
         if (!edit_site_of(c, read_as_in_walks(graph, walks, ref_trav_idx, c.node), where, site)) {
             parts.edit_outcomes->add(unplaced_outcome(c, "walk_leaves_site"));
@@ -289,6 +463,12 @@ void EditSitePlacer::place_free_edits(vector<EditCandidate> candidates,
         NodePlacement where = parts.descent_policy->placement_of(c.node);
         if (!parts.sites->is_root(where.site)) {
             // A site holds it, so that site's descent placed it, if anything did.
+            continue;
+        }
+        if (parts.suppress_branch_hp_edits && hp_indel_touches_branch(graph, c)) {
+            if (parts.edit_outcomes != nullptr) {
+                parts.edit_outcomes->add(unplaced_outcome(c, "hp_touches_branch"));
+            }
             continue;
         }
         // Read the node as a reference path does.

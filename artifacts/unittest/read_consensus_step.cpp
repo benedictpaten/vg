@@ -1590,5 +1590,156 @@ TEST_CASE("Direct GraphHomopolymerSite proposes missing HP length with edits ins
     REQUIRE(has_plus1);
 }
 
+TEST_CASE("Boundary-gap widening walks multiple tiny linear nodes to capture a deleted flank",
+          "[read_consensus]") {
+    // Pattern of chr20:1439535:
+    //   1 (flank ending C) -> 2 ("GGGGA") -> 3 ("G") -> 4 ("G", snarl start)
+    //   -> [5 ("A") / 6 ("G")] -> 7 ("GGGAGGGGGGA" + flank)
+    // Reads carry a 7-bp deletion spanning nodes 2..4 (leaving just the anchor before node 7).
+    auto make_multi = [](bdsg::HashGraph& g) {
+        g.create_handle("TGCATGCATGCATGCATGCATGCATGCATGCATGCATG", 10);
+        g.create_handle("ACGTACGTACGTACGTACGTACGTACGTACGTACGTAC", 1);
+        g.create_handle("GGGGA", 2);
+        g.create_handle("G", 3);
+        g.create_handle("G", 4);
+        g.create_handle("A", 5);
+        g.create_handle("G", 6);
+        g.create_handle("GGGAGGGGGGAACGTACGTACGTACGTACGTACGTAC", 7);
+        g.create_edge(g.get_handle(10), g.get_handle(1));
+        g.create_edge(g.get_handle(1), g.get_handle(2));
+        g.create_edge(g.get_handle(2), g.get_handle(3));
+        g.create_edge(g.get_handle(3), g.get_handle(4));
+        g.create_edge(g.get_handle(4), g.get_handle(5));
+        g.create_edge(g.get_handle(4), g.get_handle(6));
+        g.create_edge(g.get_handle(5), g.get_handle(7));
+        g.create_edge(g.get_handle(6), g.get_handle(7));
+    };
+    bdsg::HashGraph g;
+    make_multi(g);
+    const vector<vector<nid_t>> panel{{10, 1, 2, 3, 4, 5, 7}, {10, 1, 2, 3, 4, 6, 7}};
+    vector<Alignment> reads;
+    for (size_t i = 0; i < 16; ++i) {
+        reads.push_back(read_of(g, "ref_" + std::to_string(i), panel[1]));
+        // Delete 7 bases ("GGGGAGG") spanning nodes 2 (5bp), 3 (1bp), 4 (1bp).
+        Alignment aln;
+        aln.set_name("del7_" + std::to_string(i));
+        string seq;
+        for (nid_t n : panel[1]) {
+            const string ns = g.get_sequence(g.get_handle(n));
+            Mapping* m = aln.mutable_path()->add_mapping();
+            m->mutable_position()->set_node_id(n);
+            if (n == 2 || n == 3 || n == 4) {
+                Edit* e = m->add_edit();
+                e->set_from_length((int32_t)ns.size());
+                e->set_to_length(0);
+            } else {
+                Edit* e = m->add_edit();
+                e->set_from_length((int32_t)ns.size());
+                e->set_to_length((int32_t)ns.size());
+                seq += ns;
+            }
+        }
+        aln.set_sequence(seq);
+        aln.set_mapping_quality(60);
+        reads.push_back(aln);
+    }
+    ReadConsensusOptions opts;
+    opts.enabled = true;
+    opts.consensus.method = ConsensusMethod::plegma;
+    opts.consensus.keep_homopolymer_lengths = false;
+    opts.consensus.homopolymer_min_run = 0;
+    const Called called = call_graph(make_multi, panel, reads, opts);
+    CAPTURE(called.report, called.records);
+    bool found_del7 = false;
+    for (const string& rec : called.records) {
+        const size_t rlen = field(rec, 3).size();
+        stringstream ss(field(rec, 4));
+        for (string alt; getline(ss, alt, ',');) {
+            if (alt.size() + 7 == rlen) {
+                found_del7 = true;
+            }
+        }
+    }
+    REQUIRE(found_del7);
+}
+
+TEST_CASE("Boundary-gap widening refuses to stop inside a neighboring homopolymer tract",
+          "[read_consensus]") {
+    // Pattern of chr20:5590429:
+    //   1 (flank) -> [2 ("A") / 3 ("AA")] -> 4 ("A") -> 5 ("A") -> 6 ("A")
+    //   -> 7 ("AAAAAAAAAAAAAAATCCTTAATGA") -> [8 ("T") / 9 ("C")] -> 10 (flank)
+    // A 3-bp gap inside node 7's poly-A tract must NOT pull >7>10's start bound into node 4/5/6.
+    auto make_adj_hp = [](bdsg::HashGraph& g) {
+        g.create_handle("ACGTACGTACGTACGTACGTACGTACGTACGTACGTC", 1);
+        g.create_handle("A", 2);
+        g.create_handle("AA", 3);
+        g.create_handle("A", 4);
+        g.create_handle("A", 5);
+        g.create_handle("A", 6);
+        g.create_handle("AAAAAAAAAAAAAAATCCTTAATGA", 7);
+        g.create_handle("T", 8);
+        g.create_handle("C", 9);
+        g.create_handle("TTCAGGGAAATAGCATGTTCATTAAATGAGAATAGGA", 10);
+        g.create_edge(g.get_handle(1), g.get_handle(2));
+        g.create_edge(g.get_handle(1), g.get_handle(3));
+        g.create_edge(g.get_handle(2), g.get_handle(4));
+        g.create_edge(g.get_handle(3), g.get_handle(4));
+        g.create_edge(g.get_handle(4), g.get_handle(5));
+        g.create_edge(g.get_handle(5), g.get_handle(6));
+        g.create_edge(g.get_handle(6), g.get_handle(7));
+        g.create_edge(g.get_handle(7), g.get_handle(8));
+        g.create_edge(g.get_handle(7), g.get_handle(9));
+        g.create_edge(g.get_handle(8), g.get_handle(10));
+        g.create_edge(g.get_handle(9), g.get_handle(10));
+    };
+    bdsg::HashGraph g;
+    make_adj_hp(g);
+    const vector<vector<nid_t>> panel{{1, 2, 4, 5, 6, 7, 8, 10}, {1, 3, 4, 5, 6, 7, 9, 10}};
+    vector<Alignment> reads;
+    for (size_t i = 0; i < 16; ++i) {
+        reads.push_back(read_of(g, "hp0_" + std::to_string(i), panel[0]));
+        // Reads on panel[1] carry a 3-bp deletion in the poly-A tract of node 7.
+        Alignment aln;
+        aln.set_name("hp1_" + std::to_string(i));
+        string seq;
+        for (nid_t n : panel[1]) {
+            const string ns = g.get_sequence(g.get_handle(n));
+            Mapping* m = aln.mutable_path()->add_mapping();
+            m->mutable_position()->set_node_id(n);
+            if (n == 7) {
+                Edit* e1 = m->add_edit();
+                e1->set_from_length(3);
+                e1->set_to_length(0);
+                Edit* e2 = m->add_edit();
+                e2->set_from_length((int32_t)ns.size() - 3);
+                e2->set_to_length((int32_t)ns.size() - 3);
+                seq += ns.substr(3);
+            } else {
+                Edit* e = m->add_edit();
+                e->set_from_length((int32_t)ns.size());
+                e->set_to_length((int32_t)ns.size());
+                seq += ns;
+            }
+        }
+        aln.set_sequence(seq);
+        aln.set_mapping_quality(60);
+        reads.push_back(aln);
+    }
+    ReadConsensusOptions opts;
+    opts.enabled = true;
+    opts.consensus.method = ConsensusMethod::plegma;
+    opts.consensus.keep_homopolymer_lengths = false;
+    opts.consensus.homopolymer_min_run = 0;
+    const Called called = call_graph(make_adj_hp, panel, reads, opts);
+    CAPTURE(called.report, called.records);
+    // Node 6 (inside the A-tract) must NOT become a snarl boundary.
+    for (const string& rec : called.records) {
+        const string id = field(rec, 2);
+        REQUIRE(id.find(">6>") == string::npos);
+        REQUIRE(id.find(">5>") == string::npos);
+        REQUIRE(id.find(">4>") == string::npos);
+    }
+}
+
 }
 }

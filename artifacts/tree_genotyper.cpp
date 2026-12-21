@@ -21,7 +21,11 @@ void TreeGenotyper::configure(const Parts& parts, const Options& options) {
                                            .edit_source = parts.edit_source,
                                            .edit_outcomes = parts.edit_outcomes,
                                            .ref_paths = parts.ref_paths,
-                                           .sites = parts.sites},
+                                           .sites = parts.sites,
+                                           .suppress_branch_hp_edits =
+                                               (parts.genotyper != nullptr
+                                                && parts.genotyper->calculator().hp_model()
+                                                       != nullptr)},
                      options.edit_bar);
 }
 

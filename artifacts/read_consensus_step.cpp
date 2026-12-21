@@ -16,6 +16,47 @@ using namespace std;
 
 namespace {
 struct LinearRepeatExt;
+
+/// Return whether the boundary between `anchor` and `interior` cuts through a pure homopolymer
+/// run of length >= 4 (with at least 1 base of the run inside `anchor`).
+bool boundary_ends_in_hp(const string& anchor, const string& interior, bool left_side) {
+    if (anchor.empty() || interior.empty()) {
+        return false;
+    }
+    const char bc = static_cast<char>(
+        std::toupper(static_cast<unsigned char>(left_side ? anchor.back() : anchor.front())));
+    if (bc != 'A' && bc != 'C' && bc != 'G' && bc != 'T') {
+        return false;
+    }
+    auto is_bc = [bc](char ch) {
+        return static_cast<char>(std::toupper(static_cast<unsigned char>(ch))) == bc;
+    };
+    size_t in_anchor = 0;
+    if (left_side) {
+        for (size_t i = anchor.size(); i > 0 && is_bc(anchor[i - 1]); --i) {
+            ++in_anchor;
+        }
+    } else {
+        for (size_t i = 0; i < anchor.size() && is_bc(anchor[i]); ++i) {
+            ++in_anchor;
+        }
+    }
+    if (in_anchor == 0) {
+        return false;
+    }
+    size_t in_interior = 0;
+    if (left_side) {
+        for (size_t i = 0; i < interior.size() && is_bc(interior[i]); ++i) {
+            ++in_interior;
+        }
+    } else {
+        for (size_t i = interior.size(); i > 0 && is_bc(interior[i - 1]); --i) {
+            ++in_interior;
+        }
+    }
+    return in_interior > 0 && (in_anchor + in_interior) >= 4;
+}
+
 LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t start,
                                             handle_t end, size_t min_flank,
                                             const unordered_set<nid_t>* snarl_bounds,
@@ -97,8 +138,7 @@ ReadConsensusStep::Alone ReadConsensusStep::measure(const Parts& parts,
     alone.can_disagree = alone.signal >= options.min_gain;
     if (!alone.can_disagree && options.consensus.method == ConsensusMethod::plegma
         && !options.consensus.keep_homopolymer_lengths) {
-        if (alone.signal >= std::min(options.min_gain, 2.0)
-            || spans.start_gap >= 2 || spans.end_gap >= 2) {
+        if (spans.start_gap >= 2 || spans.end_gap >= 2) {
             alone.can_disagree = true;
         } else if (site.placement.level == 0) {
             const unordered_set<nid_t>* bounds = snarl_bounds.empty() ? nullptr : &snarl_bounds;
@@ -351,9 +391,6 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
                         sig[i] = std::max(sig[i], threshold);
                         sig[next[i]] = std::max(sig[next[i]], threshold);
                     }
-                } else if (gap >= 2 && bases_after[i] <= 120) {
-                    sig[i] = std::max(sig[i], threshold);
-                    sig[next[i]] = std::max(sig[next[i]], threshold);
                 }
             }
         }
@@ -608,12 +645,46 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
         }
     }
     if (ext.left_nodes.empty() && start_gap >= 2 && graph.get_length(start) <= kMaxAnchorNodeLen) {
-        handle_t prev;
-        if (step_prev(start, prev) && prev != start && prev != end) {
-            ext.ext_start = prev;
-            ext.left_nodes = {prev, start};
-            ext.left_seq = graph.get_sequence(start);
-            ext.ext_before = graph.get_sequence(prev);
+        static constexpr size_t kMaxGapExtNodes = 16;
+        const size_t want_len = start_gap + 12;
+        vector<handle_t> chain{start};
+        string acc = graph.get_sequence(start);
+        handle_t cur = start;
+        bool committed = false;
+        while (chain.size() < kMaxGapExtNodes) {
+            handle_t prev;
+            if (!step_prev(cur, prev) || prev == end
+                || std::find(chain.begin(), chain.end(), prev) != chain.end()) {
+                break;
+            }
+            const string ps = graph.get_sequence(prev);
+            const bool hit_bound = (snarl_bounds != nullptr
+                                    && snarl_bounds->contains(graph.get_id(prev)));
+            const bool in_hp = boundary_ends_in_hp(ps, acc, true);
+            if (!in_hp && acc.size() >= want_len) {
+                chain.push_back(prev);
+                committed = true;
+                break;
+            }
+            if (hit_bound) {
+                if (!in_hp && acc.size() >= start_gap) {
+                    chain.push_back(prev);
+                    committed = true;
+                }
+                break;
+            }
+            if (ps.size() > kMaxAnchorNodeLen || acc.size() + ps.size() > kMaxRepeatExtBases) {
+                break;
+            }
+            chain.push_back(prev);
+            acc = ps + acc;
+            cur = prev;
+        }
+        if (committed && chain.size() >= 2) {
+            ext.ext_start = chain.back();
+            ext.left_nodes.assign(chain.rbegin(), chain.rend());
+            ext.left_seq = std::move(acc);
+            ext.ext_before = graph.get_sequence(ext.ext_start);
         }
     }
 
@@ -691,12 +762,46 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
         }
     }
     if (ext.right_nodes.empty() && end_gap >= 2 && graph.get_length(end) <= kMaxAnchorNodeLen) {
-        handle_t next;
-        if (step_next(end, next) && next != start && next != end) {
-            ext.ext_end = next;
-            ext.right_nodes = {end, next};
-            ext.right_seq = graph.get_sequence(end);
-            ext.ext_after = graph.get_sequence(next);
+        static constexpr size_t kMaxGapExtNodes = 16;
+        const size_t want_len = end_gap + 12;
+        vector<handle_t> chain{end};
+        string acc = graph.get_sequence(end);
+        handle_t cur = end;
+        bool committed = false;
+        while (chain.size() < kMaxGapExtNodes) {
+            handle_t next;
+            if (!step_next(cur, next) || next == start
+                || std::find(chain.begin(), chain.end(), next) != chain.end()) {
+                break;
+            }
+            const string ns = graph.get_sequence(next);
+            const bool hit_bound = (snarl_bounds != nullptr
+                                    && snarl_bounds->contains(graph.get_id(next)));
+            const bool in_hp = boundary_ends_in_hp(ns, acc, false);
+            if (!in_hp && acc.size() >= want_len) {
+                chain.push_back(next);
+                committed = true;
+                break;
+            }
+            if (hit_bound) {
+                if (!in_hp && acc.size() >= end_gap) {
+                    chain.push_back(next);
+                    committed = true;
+                }
+                break;
+            }
+            if (ns.size() > kMaxAnchorNodeLen || acc.size() + ns.size() > kMaxRepeatExtBases) {
+                break;
+            }
+            chain.push_back(next);
+            acc += ns;
+            cur = next;
+        }
+        if (committed && chain.size() >= 2) {
+            ext.ext_end = chain.back();
+            ext.right_nodes = std::move(chain);
+            ext.right_seq = std::move(acc);
+            ext.ext_after = graph.get_sequence(ext.ext_end);
         }
     }
 
