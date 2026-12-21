@@ -45,6 +45,20 @@ double binomial_upper_tail_half(size_t a, size_t b);
 /// (P(Bin(a + b, 0.5) >= max(a, b)) < 0.01, matching pgphaseMojo's `msa.mojo:_uneven`).
 bool uneven_cluster_split(size_t a, size_t b);
 
+/// Whether `seq` holds a homopolymer run of >= 6 identical ACGT bases (5 adjacent equal pairs)
+/// between its `flank`-bp ends, for a region of at most 50 bases between flanks (matching
+/// pgphaseMojo's `msa.mojo:_is_homopolymer`).
+bool is_homopolymer_region(const string& seq, size_t flank = 10);
+
+/// Default plegma POA scoring constants matching pgphaseMojo's `msa.mojo:_options` /
+/// `pairwise.mojo` (MATCH=2, MISMATCH=6, GAP_OPEN1=6, GAP_EXT1=2, GAP_OPEN2=24, GAP_EXT2=1).
+inline constexpr int32_t PLEGMA_VG_MATCH = 2;
+inline constexpr int32_t PLEGMA_VG_MISMATCH = 6;
+inline constexpr int32_t PLEGMA_VG_GAP_OPEN1 = 6;
+inline constexpr int32_t PLEGMA_VG_GAP_EXT1 = 2;
+inline constexpr int32_t PLEGMA_VG_GAP_OPEN2 = 24;
+inline constexpr int32_t PLEGMA_VG_GAP_EXT2 = 1;
+
 /**
  * Load a shasta2-format CSV homopolymer error model for plegma.
  *

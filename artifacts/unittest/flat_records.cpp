@@ -12,6 +12,7 @@
 
 #include "../../src/unittest/catch.hpp"
 #include "../block_records.hpp"
+#include "../plegma_consensus.hpp"
 #include "../nested_record_check.hpp"
 #include "support/staged_nested_sites.hpp"
 
@@ -512,6 +513,63 @@ TEST_CASE("Relaxed anchor fallback aligns across short shifted repeat anchors",
     const vector<FlatDifference>& diffs = run->strands[0].differences;
     REQUIRE(diffs.size() == 1);
     REQUIRE(diffs[0].alt.size() == diffs[0].ref_end - diffs[0].ref_begin + ins.size());
+}
+
+
+TEST_CASE("is_homopolymer_region matches pgphaseMojo msa.mojo:_is_homopolymer", "[flat_records]") {
+    const string fl = "ACGTACGTAC";  // 10 bp
+    const string fr = "TGCATGCATG";  // 10 bp
+    // 5 identical bases (4 adjacent equal pairs) -> false.
+    REQUIRE_FALSE(is_homopolymer_region(fl + "GCAAAAACG" + fr, 10));
+    // 6 identical bases (5 adjacent equal pairs) -> true.
+    REQUIRE(is_homopolymer_region(fl + "GCAAAAAACG" + fr, 10));
+    // Lowercase bases are recognized identically.
+    REQUIRE(is_homopolymer_region(fl + "gcaaaaaacg" + fr, 10));
+    // N runs are ignored.
+    REQUIRE_FALSE(is_homopolymer_region(fl + "GCNNNNNNCG" + fr, 10));
+    // Too short (< 2 * flank) -> false.
+    REQUIRE_FALSE(is_homopolymer_region("AAAAAAAAAA", 10));
+    // Interior > 50 bp -> false even with a long homopolymer run.
+    REQUIRE_FALSE(is_homopolymer_region(fl + string(25, 'C') + "AAAAAAA" + string(25, 'G') + fr, 10));
+    // Scoring constants match pgphaseMojo pairwise.mojo / msa.mojo:_options.
+    REQUIRE(PLEGMA_VG_MATCH == 2);
+    REQUIRE(PLEGMA_VG_MISMATCH == 6);
+    REQUIRE(PLEGMA_VG_GAP_OPEN1 == 6);
+    REQUIRE(PLEGMA_VG_GAP_EXT1 == 2);
+    REQUIRE(PLEGMA_VG_GAP_OPEN2 == 24);
+    REQUIRE(PLEGMA_VG_GAP_EXT2 == 1);
+}
+
+TEST_CASE("align_flat left-normalizes STR indels and keeps single gap with asm5 costs",
+          "[flat_records]") {
+    BlockRecordWriter writer;
+    // STR deletion in an AT dinucleotide repeat must be leftmost while retaining anchor base 0.
+    const string ref = "GC" + string("ATATATATATATATAT") + "CG";
+    const string del = "GC" + string("ATATATATATAT") + "CG";
+    FlatRefusal refused{};
+    shared_ptr<FlatRun> run = writer.align_flat(ref, {del}, refused);
+    REQUIRE(run);
+    REQUIRE(run->strands[0].differences.size() == 1);
+    const FlatDifference& d = run->strands[0].differences[0];
+    REQUIRE(d.ref_begin == 2);
+    REQUIRE(d.ref_end == 6);
+    REQUIRE(d.alt.empty());
+
+    // Long STR insertion uses asm5 two-piece affine costs as a single insertion difference.
+    const string unit = "GTAT";
+    string rep;
+    for (int i = 0; i < 6; ++i) {
+        rep += unit;
+    }
+    const string ins_ref = "ACGC" + rep + "TGCG";
+    const string ins_alt = "ACGC" + rep + unit + unit + unit + "TGCG";
+    shared_ptr<FlatRun> ins_run = writer.align_flat(ins_ref, {ins_alt}, refused);
+    REQUIRE(ins_run);
+    REQUIRE(ins_run->strands[0].differences.size() == 1);
+    const FlatDifference& id = ins_run->strands[0].differences[0];
+    REQUIRE(id.ref_begin == id.ref_end);
+    REQUIRE(id.ref_begin == 4);
+    REQUIRE(id.alt.size() == 12);
 }
 
 }

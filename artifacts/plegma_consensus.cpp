@@ -44,6 +44,31 @@ bool uneven_cluster_split(size_t a, size_t b) {
     return binomial_upper_tail_half(a, b) < kUnevenP;
 }
 
+bool is_homopolymer_region(const string& seq, size_t flank) {
+    const size_t n = seq.size();
+    if (n < 2 * flank || n > 2 * flank + 50 || flank == 0) {
+        return false;
+    }
+    auto is_acgt = [](char c) {
+        const char u = (char)(c & 0xDF);
+        return u == 'A' || u == 'C' || u == 'G' || u == 'T';
+    };
+    auto upper = [](char c) -> char { return (char)(c & 0xDF); };
+    size_t hp_len = 0;
+    const size_t end = n - flank + 1;
+    for (size_t i = flank - 1; i < end; ++i) {
+        if (i > 0 && is_acgt(seq[i]) && upper(seq[i]) == upper(seq[i - 1])) {
+            ++hp_len;
+        } else {
+            if (hp_len >= 5) {
+                return true;
+            }
+            hp_len = 0;
+        }
+    }
+    return hp_len >= 5;
+}
+
 using namespace std;
 
 #ifdef VG_PLEGMA
@@ -74,8 +99,15 @@ plegma_scratch* thread_scratch() {
 plegma_options make_vg_plegma_options() {
     plegma_options options;
     plegma_options_init(&options);
-    // The reads are of one place, so pinning them to the consensus by seeds only costs time.
+    // Match pgphaseMojo's msa.mojo:_options: unpinned, with pgphase's two-piece scoring
+    // (MATCH=2, MISMATCH=6, GAP_OPEN1=6, GAP_EXT1=2, GAP_OPEN2=24, GAP_EXT2=1).
     options.pinned = 0;
+    options.match = PLEGMA_VG_MATCH;
+    options.mismatch = PLEGMA_VG_MISMATCH;
+    options.gap_open1 = PLEGMA_VG_GAP_OPEN1;
+    options.gap_extend1 = PLEGMA_VG_GAP_EXT1;
+    options.gap_open2 = PLEGMA_VG_GAP_OPEN2;
+    options.gap_extend2 = PLEGMA_VG_GAP_EXT2;
     return options;
 }
 
