@@ -673,3 +673,103 @@ TEST_CASE("hp_alignment_nats_delta matches PureHomopolymerSite and preserves SNV
             == Approx(0.0).margin(1e-9));
 }
 
+
+TEST_CASE("homopolymer_observations measures CIGAR indels inside bound nodes and strand",
+          "[hp_likelihood]") {
+    string csv_s = "base,strand,left,right,n,m,count,probability,logProbabilityDb\n";
+    for (int strand = 0; strand <= 1; ++strand) {
+        for (int n = 11; n <= 14; ++n) {
+            for (int m = 10; m <= 15; ++m) {
+                const double db = (n == m) ? -1.0 : -4.0 * std::abs(n - m);
+                const double prob = std::pow(10.0, db / 10.0);
+                csv_s += "A," + std::to_string(strand) + ",*,*," + std::to_string(n) + ","
+                         + std::to_string(m) + ",100," + std::to_string(prob) + ","
+                         + std::to_string(db) + "\n";
+            }
+        }
+    }
+    TempFile csv(csv_s);
+    string err;
+    auto model = HomopolymerModel::load(csv.path, err);
+    REQUIRE(model != nullptr);
+
+    // 1 ("G") -> [2 ("A") / 3 ("AAA")] -> 4 ("AAAAAAAAAAAG")
+    // Allele 0: 12 A's, Allele 1: 14 A's (13 A's is missing from the panel).
+    bdsg::HashGraph graph;
+    handle_t h1 = graph.create_handle("G", 1);
+    handle_t h2 = graph.create_handle("A", 2);
+    handle_t h3 = graph.create_handle("AAA", 3);
+    handle_t h4 = graph.create_handle("AAAAAAAAAAAG", 4);
+    graph.create_edge(h1, h2);
+    graph.create_edge(h1, h3);
+    graph.create_edge(h2, h4);
+    graph.create_edge(h3, h4);
+
+    auto gsite = detect_graph_homopolymer_site(graph, h1, h4, {"A", "AAA"}, *model);
+    REQUIRE(gsite.active());
+    REQUIRE(gsite.extended());
+
+    // Forward read walking 1->3->4 with -1A CIGAR deletion inside node 4 => obs_m = 13.
+    Alignment rf = make_mapped_read("rf_del", "GAAAAAAAAAAAAAG", {{1, 1}, {3, 3}, {4, 12}});
+    rf.mutable_path()->mutable_mapping(2)->clear_edit();
+    {
+        Edit* e1 = rf.mutable_path()->mutable_mapping(2)->add_edit();
+        e1->set_from_length(1);
+        e1->set_to_length(0);
+        Edit* e2 = rf.mutable_path()->mutable_mapping(2)->add_edit();
+        e2->set_from_length(11);
+        e2->set_to_length(11);
+    }
+    // Reverse read of the exact same walk (reverse-complemented, -1T CIGAR del inside rev node 4).
+    Alignment rr;
+    rr.set_name("rr_del");
+    rr.set_sequence("CTTTTTTTTTTTTTC");
+    rr.set_mapping_quality(60);
+    auto add_rev_m = [&](nid_t nid, size_t off, int32_t from_len, int32_t to_len) {
+        Mapping* m = rr.mutable_path()->add_mapping();
+        m->mutable_position()->set_node_id(nid);
+        m->mutable_position()->set_is_reverse(true);
+        m->mutable_position()->set_offset(off);
+        Edit* e = m->add_edit();
+        e->set_from_length(from_len);
+        e->set_to_length(to_len);
+    };
+    {
+        Mapping* m = rr.mutable_path()->add_mapping();
+        m->mutable_position()->set_node_id(4);
+        m->mutable_position()->set_is_reverse(true);
+        m->mutable_position()->set_offset(0);
+        Edit* e1 = m->add_edit();
+        e1->set_from_length(11);
+        e1->set_to_length(11);
+        Edit* e2 = m->add_edit();
+        e2->set_from_length(1);
+        e2->set_to_length(0);
+    }
+    add_rev_m(3, 0, 3, 3);
+    add_rev_m(1, 0, 1, 1);
+
+    InMemorySiteReadSource source;
+    source.add(rf);
+    source.add(rr);
+    MatrixAlignmentScorer plain_scorer(default_score_matrix, 1, 1);
+    QualAdjAlignmentScorer qual_scorer(default_score_matrix, 1, 1);
+    AlleleLikelihoodParams params;
+    params.hp_model = model;
+    GraphAlignedAlleleLikelihoodCalculator calc(graph, source, qual_scorer, plain_scorer, params);
+
+    CandidateAlleles alleles;
+    alleles.walks = {{h1, h2, h4}, {h1, h3, h4}};
+    MaterializedSite site{h1, 1, h4, 0, alleles};
+    auto obs = calc.homopolymer_observations(site, gsite);
+    REQUIRE(obs.size() == 2);
+    REQUIRE(obs[0].name == "rf_del");
+    REQUIRE(obs[0].obs_m == 13);
+    REQUIRE(obs[0].strand == HP_STRAND_FWD);
+    REQUIRE(obs[1].name == "rr_del");
+    REQUIRE(obs[1].obs_m == 13);
+    REQUIRE(obs[1].strand == HP_STRAND_REV);
+}
+
+}  // namespace unittest
+}  // namespace vg

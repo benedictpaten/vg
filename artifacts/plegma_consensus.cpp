@@ -1,5 +1,8 @@
 #include "plegma_consensus.hpp"
 
+#include <algorithm>
+#include <memory>
+
 #ifdef VG_PLEGMA
 #include "plegma.h"
 #endif
@@ -23,6 +26,88 @@ struct PlegmaModel {
     PlegmaModel& operator=(const PlegmaModel&) = delete;
 };
 
+namespace {
+
+plegma_scratch* thread_scratch() {
+    struct ScratchFree {
+        void operator()(plegma_scratch* scratch) const { plegma_scratch_free(scratch); }
+    };
+    thread_local unique_ptr<plegma_scratch, ScratchFree> scratch(plegma_scratch_create());
+    return scratch.get();
+}
+
+plegma_options make_vg_plegma_options() {
+    plegma_options options;
+    plegma_options_init(&options);
+    // The reads are of one place, so pinning them to the consensus by seeds only costs time.
+    options.pinned = 0;
+    return options;
+}
+
+optional<string> strip_flanks(const string& seq, const string& left, const string& right) {
+    if (seq.size() < left.size() + right.size() || !seq.starts_with(left)
+        || !seq.ends_with(right)) {
+        return std::nullopt;
+    }
+    return seq.substr(left.size(), seq.size() - left.size() - right.size());
+}
+
+PlegmaDiploidResult extract_diploid_result(plegma_result* result,
+                                           const vector<size_t>& orig_indices,
+                                           size_t total_reads, const string& flank_left,
+                                           const string& flank_right, bool strip, bool& ok) {
+    PlegmaDiploidResult out;
+    out.read_cluster.assign(total_reads, -1);
+    ok = false;
+    const size_t parts = plegma_result_parts(result);
+    if (parts == 0 || parts > 2) {
+        return out;
+    }
+    for (size_t p = 0; p < parts; ++p) {
+        size_t len = 0;
+        const uint8_t* bases = plegma_result_sequence(result, p, &len);
+        if (bases == nullptr) {
+            return PlegmaDiploidResult{};
+        }
+        string raw(reinterpret_cast<const char*>(bases), len);
+        if (strip) {
+            optional<string> stripped = strip_flanks(raw, flank_left, flank_right);
+            if (!stripped) {
+                return PlegmaDiploidResult{};
+            }
+            out.strand[p] = std::move(*stripped);
+        } else {
+            out.strand[p] = std::move(raw);
+        }
+        const int32_t* members = nullptr;
+        const size_t n_mem = plegma_result_members(result, p, &members);
+        if (members != nullptr) {
+            for (size_t m = 0; m < n_mem; ++m) {
+                const int32_t idx = members[m];
+                if (idx >= 0 && (size_t)idx < orig_indices.size()) {
+                    out.read_cluster[orig_indices[(size_t)idx]] = (int)p;
+                }
+            }
+        }
+    }
+    ok = true;
+    return out;
+}
+
+vector<size_t> pick_evenly(const vector<size_t>& pool, size_t limit) {
+    if (pool.size() <= limit) {
+        return pool;
+    }
+    vector<size_t> chosen;
+    chosen.reserve(limit);
+    for (size_t i = 0; i < limit; ++i) {
+        chosen.push_back(pool[(i * pool.size()) / limit]);
+    }
+    return chosen;
+}
+
+}  // namespace
+
 bool have_plegma() {
     return true;
 }
@@ -42,16 +127,7 @@ shared_ptr<const PlegmaModel> load_plegma_model(const string& path, string& erro
 optional<string> plegma_consensus(const vector<const string*>& reads,
                                   const vector<int32_t>* strands,
                                   const PlegmaModel* model) {
-    // plegma's buffers are kept from one call to the next, one set to a thread.
-    struct ScratchFree {
-        void operator()(plegma_scratch* scratch) const { plegma_scratch_free(scratch); }
-    };
-    thread_local unique_ptr<plegma_scratch, ScratchFree> scratch(plegma_scratch_create());
-
-    plegma_options options;
-    plegma_options_init(&options);
-    // The reads are of one place, so pinning them to the consensus by seeds only costs time.
-    options.pinned = 0;
+    plegma_options options = make_vg_plegma_options();
 
     vector<const uint8_t*> sequences;
     vector<size_t> lengths;
@@ -67,7 +143,7 @@ optional<string> plegma_consensus(const vector<const string*>& reads,
                                      : nullptr;
     const plegma_model* model_handle = model != nullptr ? model->handle : nullptr;
     plegma_result* result = plegma_consensus_with_scratch(
-        scratch.get(), reads.size(), sequences.data(), lengths.data(), nullptr, strand_data,
+        thread_scratch(), reads.size(), sequences.data(), lengths.data(), nullptr, strand_data,
         model_handle, &options);
     optional<string> consensus;
     if (plegma_result_parts(result) == 1) {
@@ -77,6 +153,197 @@ optional<string> plegma_consensus(const vector<const string*>& reads,
     }
     plegma_result_free(result);
     return consensus;
+}
+
+PlegmaDiploidResult plegma_phased_consensus_vg(const vector<string>& reads,
+                                               const vector<int>& haplotypes,
+                                               const vector<bool>& is_reverse,
+                                               const string& flank_left,
+                                               const string& flank_right,
+                                               size_t max_per_hap,
+                                               const PlegmaModel* model) {
+    PlegmaDiploidResult empty;
+    empty.read_cluster.assign(reads.size(), -1);
+    if (reads.empty() || haplotypes.size() != reads.size() || max_per_hap == 0) {
+        return empty;
+    }
+
+    vector<size_t> h0, h1, hu;
+    for (size_t i = 0; i < reads.size(); ++i) {
+        if (reads[i].empty()) {
+            continue;
+        }
+        if (haplotypes[i] == 0) {
+            h0.push_back(i);
+        } else if (haplotypes[i] == 1) {
+            h1.push_back(i);
+        } else {
+            hu.push_back(i);
+        }
+    }
+    const size_t cap_total = max_per_hap * 2;
+    vector<size_t> chosen;
+    for (size_t idx : pick_evenly(h0, max_per_hap)) {
+        chosen.push_back(idx);
+    }
+    for (size_t idx : pick_evenly(h1, max_per_hap)) {
+        chosen.push_back(idx);
+    }
+    if (chosen.size() < cap_total && !hu.empty()) {
+        for (size_t idx : pick_evenly(hu, cap_total - chosen.size())) {
+            chosen.push_back(idx);
+        }
+    }
+    std::ranges::sort(chosen);
+    if (chosen.empty()) {
+        return empty;
+    }
+
+    vector<int32_t> haps;
+    vector<int32_t> strands;
+    haps.reserve(chosen.size());
+    strands.reserve(chosen.size());
+    const bool use_strands = (model != nullptr && is_reverse.size() == reads.size());
+    for (size_t idx : chosen) {
+        haps.push_back((haplotypes[idx] == 0 || haplotypes[idx] == 1) ? haplotypes[idx] : -1);
+        if (use_strands) {
+            strands.push_back(is_reverse[idx] ? PLEGMA_READ_STRAND_REVERSE
+                                              : PLEGMA_READ_STRAND_FORWARD);
+        }
+    }
+    const int32_t* strand_data = use_strands ? strands.data() : nullptr;
+    const plegma_model* model_handle = model != nullptr ? model->handle : nullptr;
+    plegma_options options = make_vg_plegma_options();
+
+    auto run_once = [&](bool padded, bool& ok) -> PlegmaDiploidResult {
+        vector<string> buf;
+        vector<const uint8_t*> ptrs;
+        vector<size_t> lens;
+        ptrs.reserve(chosen.size());
+        lens.reserve(chosen.size());
+        if (padded) {
+            buf.reserve(chosen.size());
+            for (size_t idx : chosen) {
+                string s;
+                s.reserve(flank_left.size() + reads[idx].size() + flank_right.size());
+                s += flank_left;
+                s += reads[idx];
+                s += flank_right;
+                buf.push_back(std::move(s));
+            }
+            for (const string& s : buf) {
+                ptrs.push_back(reinterpret_cast<const uint8_t*>(s.data()));
+                lens.push_back(s.size());
+            }
+        } else {
+            for (size_t idx : chosen) {
+                ptrs.push_back(reinterpret_cast<const uint8_t*>(reads[idx].data()));
+                lens.push_back(reads[idx].size());
+            }
+        }
+        plegma_result* result = plegma_phased_consensus_with_scratch(
+            thread_scratch(), chosen.size(), ptrs.data(), lens.data(), nullptr, strand_data,
+            haps.data(), model_handle, &options);
+        PlegmaDiploidResult out = extract_diploid_result(
+            result, chosen, reads.size(), flank_left, flank_right, padded, ok);
+        plegma_result_free(result);
+        return out;
+    };
+
+    bool ok = false;
+    if (!flank_left.empty() || !flank_right.empty()) {
+        PlegmaDiploidResult out = run_once(true, ok);
+        if (ok) {
+            return out;
+        }
+    }
+    PlegmaDiploidResult out = run_once(false, ok);
+    return ok ? out : empty;
+}
+
+PlegmaDiploidResult plegma_clustered_consensus_vg(const vector<string>& reads,
+                                                  const vector<bool>& is_reverse,
+                                                  const string& flank_left,
+                                                  const string& flank_right,
+                                                  size_t max_per_hap,
+                                                  const PlegmaModel* model,
+                                                  int max_clusters,
+                                                  float min_freq) {
+    PlegmaDiploidResult empty;
+    empty.read_cluster.assign(reads.size(), -1);
+    if (reads.empty() || max_per_hap == 0 || max_clusters < 1) {
+        return empty;
+    }
+    vector<size_t> all;
+    all.reserve(reads.size());
+    for (size_t i = 0; i < reads.size(); ++i) {
+        if (!reads[i].empty()) {
+            all.push_back(i);
+        }
+    }
+    const size_t cap = max_per_hap * (size_t)std::max(1, max_clusters);
+    vector<size_t> chosen = pick_evenly(all, cap);
+    if (chosen.empty()) {
+        return empty;
+    }
+
+    vector<int32_t> strands;
+    const bool use_strands = (model != nullptr && is_reverse.size() == reads.size());
+    if (use_strands) {
+        strands.reserve(chosen.size());
+        for (size_t idx : chosen) {
+            strands.push_back(is_reverse[idx] ? PLEGMA_READ_STRAND_REVERSE
+                                              : PLEGMA_READ_STRAND_FORWARD);
+        }
+    }
+    const int32_t* strand_data = use_strands ? strands.data() : nullptr;
+    const plegma_model* model_handle = model != nullptr ? model->handle : nullptr;
+    plegma_options options = make_vg_plegma_options();
+
+    auto run_once = [&](bool padded, bool& ok) -> PlegmaDiploidResult {
+        vector<string> buf;
+        vector<const uint8_t*> ptrs;
+        vector<size_t> lens;
+        ptrs.reserve(chosen.size());
+        lens.reserve(chosen.size());
+        if (padded) {
+            buf.reserve(chosen.size());
+            for (size_t idx : chosen) {
+                string s;
+                s.reserve(flank_left.size() + reads[idx].size() + flank_right.size());
+                s += flank_left;
+                s += reads[idx];
+                s += flank_right;
+                buf.push_back(std::move(s));
+            }
+            for (const string& s : buf) {
+                ptrs.push_back(reinterpret_cast<const uint8_t*>(s.data()));
+                lens.push_back(s.size());
+            }
+        } else {
+            for (size_t idx : chosen) {
+                ptrs.push_back(reinterpret_cast<const uint8_t*>(reads[idx].data()));
+                lens.push_back(reads[idx].size());
+            }
+        }
+        plegma_result* result = plegma_clustered_consensus_with_scratch(
+            thread_scratch(), chosen.size(), ptrs.data(), lens.data(), nullptr, strand_data,
+            model_handle, &options, max_clusters, min_freq);
+        PlegmaDiploidResult out = extract_diploid_result(
+            result, chosen, reads.size(), flank_left, flank_right, padded, ok);
+        plegma_result_free(result);
+        return out;
+    };
+
+    bool ok = false;
+    if (!flank_left.empty() || !flank_right.empty()) {
+        PlegmaDiploidResult out = run_once(true, ok);
+        if (ok) {
+            return out;
+        }
+    }
+    PlegmaDiploidResult out = run_once(false, ok);
+    return ok ? out : empty;
 }
 
 #else
@@ -96,6 +363,31 @@ optional<string> plegma_consensus(const vector<const string*>& /*reads*/,
                                   const vector<int32_t>* /*strands*/,
                                   const PlegmaModel* /*model*/) {
     return std::nullopt;
+}
+
+PlegmaDiploidResult plegma_phased_consensus_vg(const vector<string>& reads,
+                                               const vector<int>& /*haplotypes*/,
+                                               const vector<bool>& /*is_reverse*/,
+                                               const string& /*flank_left*/,
+                                               const string& /*flank_right*/,
+                                               size_t /*max_per_hap*/,
+                                               const PlegmaModel* /*model*/) {
+    PlegmaDiploidResult out;
+    out.read_cluster.assign(reads.size(), -1);
+    return out;
+}
+
+PlegmaDiploidResult plegma_clustered_consensus_vg(const vector<string>& reads,
+                                                  const vector<bool>& /*is_reverse*/,
+                                                  const string& /*flank_left*/,
+                                                  const string& /*flank_right*/,
+                                                  size_t /*max_per_hap*/,
+                                                  const PlegmaModel* /*model*/,
+                                                  int /*max_clusters*/,
+                                                  float /*min_freq*/) {
+    PlegmaDiploidResult out;
+    out.read_cluster.assign(reads.size(), -1);
+    return out;
 }
 
 #endif

@@ -2,12 +2,10 @@
 #define VG_PLEGMA_CONSENSUS_HPP_INCLUDED
 
 /** \file
- * The consensus of reads that span one window, built by plegma's partial order alignment.
- *
- * plegma (https://github.com/kokyriakidis/plegma) is linked in where vg is built with
- * `make plegma=on PLEGMA_DIR=<a plegma tree with build/libplegma.a>`.
+ * Calls plegma's partial order alignment consensus, where vg is built with it.
  */
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -18,40 +16,78 @@ namespace vg {
 
 using namespace std;
 
+/// A read on the forward strand of the consensus window (matches plegma's PLEGMA_STRAND_FORWARD).
+inline constexpr int32_t PLEGMA_READ_STRAND_FORWARD = 0;
+/// A read reverse-complemented into the consensus window (matches PLEGMA_STRAND_REVERSE).
+inline constexpr int32_t PLEGMA_READ_STRAND_REVERSE = 1;
+/// A read whose strand relative to the consensus window is unknown (matches PLEGMA_STRAND_UNKNOWN).
+inline constexpr int32_t PLEGMA_READ_STRAND_UNKNOWN = 2;
+
 /// An immutable homopolymer error model loaded by plegma, safe to share across threads.
 struct PlegmaModel;
 
-/// Read strand codes matching plegma.h (PLEGMA_STRAND_*).
-constexpr int32_t PLEGMA_READ_STRAND_FORWARD = 0;
-constexpr int32_t PLEGMA_READ_STRAND_REVERSE = 1;
-constexpr int32_t PLEGMA_READ_STRAND_UNKNOWN = 2;
+/// Result of a diploid (phased or clustered) plegma consensus call.
+struct PlegmaDiploidResult {
+    /// Consensus sequences for part 0 and (when 2 parts are returned) part 1, with flanks stripped.
+    optional<string> strand[2];
+    /// Cluster index (0 or 1) for each input read, or -1 if unplaced or omitted during subsampling.
+    vector<int> read_cluster;
+};
 
-/// Return whether this vg was built with plegma.
+/// Return whether vg was built with plegma.
 bool have_plegma();
 
 /**
  * Load a shasta2-format CSV homopolymer error model for plegma.
  *
- * @return A shared immutable model, or null if this vg was built without plegma or loading fails.
- *         On failure, `error_out` receives the error message.
+ * Returns null and sets `error_out` if vg was built without plegma or if loading fails.
  */
 shared_ptr<const PlegmaModel> load_plegma_model(const string& path, string& error_out);
 
 /**
- * Return the consensus of `reads`, which all span one window from end to end in one orientation.
+ * Return the consensus of `reads` that plegma builds, or nothing where vg was built without
+ * plegma or plegma returns none.
  *
- * The reads are aligned to one partial order graph, each to the whole graph, and the consensus
- * is the graph's heaviest path, polished against the reads (plegma's defaults). When `model` is
+ * Each read must have at least one base; empty reads cannot appear. When `model` and `strands` are
  * given, plegma chooses each homopolymer run's most likely length using `model` and `strands`
- * (or unknown strand when `strands` is null).
- *
- * Safe to call from several threads at once.
- *
- * @return Nothing if this vg was built without plegma, or plegma gives no single consensus.
+ * (one entry per read: PLEGMA_READ_STRAND_*).
  */
 optional<string> plegma_consensus(const vector<const string*>& reads,
                                   const vector<int32_t>* strands = nullptr,
                                   const PlegmaModel* model = nullptr);
+
+/**
+ * Build two haplotype consensus sequences jointly from phased reads (`haplotypes[i]` in {0, 1, -1})
+ * using `plegma_phased_consensus_with_scratch`.
+ *
+ * Pads reads with `flank_left` / `flank_right` and strips those flanks from both outputs (retrying
+ * unpadded if stripping fails on either part). Subsamples deterministically up to `max_per_hap`
+ * reads per haplotype (plus unphased `-1` reads up to `2 * max_per_hap` total).
+ */
+PlegmaDiploidResult plegma_phased_consensus_vg(const vector<string>& reads,
+                                               const vector<int>& haplotypes,
+                                               const vector<bool>& is_reverse,
+                                               const string& flank_left,
+                                               const string& flank_right,
+                                               size_t max_per_hap,
+                                               const PlegmaModel* model = nullptr);
+
+/**
+ * Build 1 or 2 consensus sequences from unphased reads using
+ * `plegma_clustered_consensus_with_scratch`.
+ *
+ * Pads reads with `flank_left` / `flank_right` and strips those flanks from all outputs (retrying
+ * unpadded if stripping fails). Subsamples deterministically up to `max_per_hap * max_clusters`
+ * reads. Populates `read_cluster` with the assigned cluster index (0 or 1) or -1.
+ */
+PlegmaDiploidResult plegma_clustered_consensus_vg(const vector<string>& reads,
+                                                  const vector<bool>& is_reverse,
+                                                  const string& flank_left,
+                                                  const string& flank_right,
+                                                  size_t max_per_hap,
+                                                  const PlegmaModel* model = nullptr,
+                                                  int max_clusters = 2,
+                                                  float min_freq = 0.25f);
 
 }
 

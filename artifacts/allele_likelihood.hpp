@@ -710,6 +710,20 @@ public:
         return {};
     }
 
+    /// One read's measured full homopolymer length at a `GraphHomopolymerSite`.
+    struct HpReadObs {
+        string name;
+        int obs_m = 0;
+        int strand = HP_STRAND_UNKNOWN;
+    };
+
+    /// Measure `(name, obs_m, strand)` for every read spanning `site` at `hp_site`, including
+    /// CIGAR indels inside `hp_site.left_chain` / `hp_site.right_chain`.
+    virtual vector<HpReadObs> homopolymer_observations(
+        const MaterializedSite& /*site*/, const GraphHomopolymerSite& /*hp_site*/) const {
+        return {};
+    }
+
     /**
      * Set whether `compute` fetches a site's reads with `SiteReadSource::for_each_read`, as it
      * does at first, or with `for_each_read_uncounted`, which adds nothing to the source's
@@ -842,6 +856,9 @@ public:
                                   int region_ploidy) override;
 
     vector<SpanningRead> spanning_reads(const MaterializedSite& site) const override;
+
+    vector<HpReadObs> homopolymer_observations(
+        const MaterializedSite& site, const GraphHomopolymerSite& hp_site) const override;
 
     void set_counted_fetches(bool counted) override { counted_fetches = counted; }
 

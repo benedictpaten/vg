@@ -3270,6 +3270,72 @@ GraphAlignedAlleleLikelihoodCalculator::spanning_reads(const MaterializedSite& s
     return spanning;
 }
 
+vector<AlleleLikelihoodCalculator::HpReadObs>
+GraphAlignedAlleleLikelihoodCalculator::homopolymer_observations(
+    const MaterializedSite& site, const GraphHomopolymerSite& hp_site) const {
+    vector<HpReadObs> out;
+    const vector<Traversal>& traversals = site.alleles.walks;
+    if (!hp_site.active() || traversals.empty() || site.bounds_inside_nodes(graph)
+        || graph.get_id(site.start) == graph.get_id(site.end)) {
+        return out;
+    }
+    unordered_set<nid_t> site_nodes;
+    unordered_set<nid_t> boundary_nodes;
+    collect_site_nodes(graph, site, site_nodes, boundary_nodes);
+    SiteAlleles alleles;
+    alleles.steps.reserve(traversals.size());
+    for (const Traversal& walk : traversals) {
+        alleles.steps.push_back(get_allele_steps(walk));
+    }
+    alleles.index(!params.optimal_pairing);
+    SnarlBounds bounds;
+    bounds.set(graph, site);
+
+    unordered_set<nid_t> hp_extra_nodes;
+    if (hp_site.extended()) {
+        for (size_t i = 0; i + 1 < hp_site.left_chain.size(); ++i) {
+            hp_extra_nodes.insert(graph.get_id(hp_site.left_chain[i]));
+        }
+        for (size_t i = 1; i < hp_site.right_chain.size(); ++i) {
+            hp_extra_nodes.insert(graph.get_id(hp_site.right_chain[i]));
+        }
+    }
+    const unordered_set<nid_t>* hp_extra_ptr =
+        hp_extra_nodes.empty() ? nullptr : &hp_extra_nodes;
+
+    vector<ReadStep> read_steps;
+    read_source.for_each_read_uncounted(id_ranges(site_nodes), [&](const SiteRead& read) {
+        Alignment flipped;
+        const Alignment* aln = orient_read(read, site_nodes, boundary_nodes, alleles, read_steps,
+                                           flipped, nullptr, hp_extra_ptr);
+        if (aln == nullptr || !bounds.spanned_by(read_steps)) {
+            return;
+        }
+        const auto [from, to] = SnarlBounds::bases_between(
+            read_steps.front(), read_steps.back(), [](size_t /*bases*/) {});
+        if (from > to || to > aln->sequence().size()) {
+            return;
+        }
+        optional<int> obs_m;
+        if (hp_site.extended()) {
+            obs_m = measure_graph_homopolymer_read(
+                graph, hp_site, *aln, read_steps.front().mapping, read_steps.back().mapping,
+                read_steps.front().read_offset, read_steps.back().read_offset, from, to);
+        } else {
+            obs_m = measure_pure_homopolymer_read(
+                hp_site.hp, aln->sequence().substr(from, to - from));
+        }
+        if (obs_m.has_value()) {
+            const int strand = (aln == &flipped) ? HP_STRAND_REV : HP_STRAND_FWD;
+            out.push_back(HpReadObs{read.aln->name(), *obs_m, strand});
+        }
+    });
+    std::ranges::sort(out, [](const HpReadObs& a, const HpReadObs& b) {
+        return std::tie(a.name, a.obs_m, a.strand) < std::tie(b.name, b.obs_m, b.strand);
+    });
+    return out;
+}
+
 AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
     const MaterializedSite& site, const vector<nid_t>& fallback_nodes, int region_ploidy) {
     const vector<Traversal>& traversals = site.alleles.walks;
