@@ -402,6 +402,43 @@ TEST_CASE("Reverse-strand reads keep HP anchor chains and align_panel_indels sco
     REQUIRE(mat.rel(0, 0) == Approx(1.0));
     REQUIRE(mat.rel(0, 1) == Approx(std::exp((-4.0 - (-1.0)) * db_to_nats)).margin(1e-6));
 
+    // 2. align_panel_indels = true on a panel (CA)*n indel snarl (like chr20:207590).
+    bdsg::HashGraph sgraph;
+    handle_t s1 = sgraph.create_handle("A", 1);
+    handle_t s2 = sgraph.create_handle("CA", 2);
+    handle_t s3 = sgraph.create_handle("CACACACA", 3);
+    handle_t s4 = sgraph.create_handle("GT", 4);
+    sgraph.create_edge(s1, s2);
+    sgraph.create_edge(s1, s3);
+    sgraph.create_edge(s2, s3);
+    sgraph.create_edge(s3, s4);
+
+    // Read walks branch 1 (s1->s2->s3->s4) WITH a -CA deletion inside s3, so its base sequence
+    // spells branch 0 (s1->s3->s4)!
+    Alignment r_seq = make_mapped_read("r_ca", "ACACACACAGT", {{1, 1}, {2, 2}, {3, 8}, {4, 2}});
+    r_seq.mutable_path()->mutable_mapping(2)->clear_edit();
+    {
+        Edit* e1 = r_seq.mutable_path()->mutable_mapping(2)->add_edit();
+        e1->set_from_length(2);
+        e1->set_to_length(0);
+        Edit* e2 = r_seq.mutable_path()->mutable_mapping(2)->add_edit();
+        e2->set_from_length(6);
+        e2->set_to_length(6);
+    }
+    InMemorySiteReadSource ssrc;
+    ssrc.add(r_seq);
+    AlleleLikelihoodParams sparams;
+    sparams.align_panel_indels = true;
+    sparams.min_mismap_prob = 1e-6;
+    sparams.max_mismap_prob = 0.99;
+    GraphAlignedAlleleLikelihoodCalculator scalc(sgraph, ssrc, qual_scorer, plain_scorer, sparams);
+    CandidateAlleles salleles;
+    salleles.walks = {{s1, s3, s4}, {s1, s2, s3, s4}};
+    MaterializedSite ssite{s1, 1, s4, 0, salleles};
+    AlleleReadLikelihoods smat = scalc.compute(ssite, {}, 2);
+    REQUIRE(smat.num_reads() == 1);
+    REQUIRE(smat.rel(0, 0) == Approx(1.0));
+    REQUIRE(smat.rel(0, 1) < 0.1);
 }
 
 TEST_CASE("Single-node boundary HP keeps right_chain so CIGAR indels inside end are scored",
@@ -636,6 +673,3 @@ TEST_CASE("hp_alignment_nats_delta matches PureHomopolymerSite and preserves SNV
             == Approx(0.0).margin(1e-9));
 }
 
-
-}  // namespace unittest
-}  // namespace vg

@@ -501,8 +501,12 @@ struct AlleleLikelihoodParams {
     double insertion_gap_nats = 0.0;
 
     /// Optional empirical shasta2 homopolymer error model for exact run-length log-likelihoods
-    /// on pure homopolymer snarls, off-panel homopolymer indels, and embedded homopolymer runs.
+    /// on pure homopolymer snarls and off-panel homopolymer indels.
     shared_ptr<const HomopolymerModel> hp_model;
+
+    /// Align spanning reads directly against allele sequences on short pure-panel indel snarls
+    /// (length-differing alleles up to 250 bp, <= 8 walks, non-HP sites).
+    bool align_panel_indels = false;
 
     /**
      * The rate at which a read shows an insertion that the sequence it was read from lacks, per

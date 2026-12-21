@@ -2422,6 +2422,7 @@ static void build_read_likelihood_genotyper(ReadLikelihoodGenotyper& built, Call
     likelihood_params.max_mismap_prob = opts.max_mismap_prob;
     likelihood_params.min_mismap_prob = opts.min_mismap_prob;
     likelihood_params.insertion_gap_nats = opts.insertion_gap_nats;
+    likelihood_params.align_panel_indels = (opts.preset == "hifi");
     if (!opts.hp_model_path.empty()) {
         string model_error;
         likelihood_params.hp_model = HomopolymerModel::load(opts.hp_model_path, model_error);
@@ -3371,9 +3372,15 @@ int main_call(int argc, char** argv) {
             }
         }
     }
-    if (!opts.hp_model_path.empty() && opts.preset == "hifi"
-        && !opts.is_explicit("insertion-nats")) {
-        opts.insertion_gap_nats = 0.0;
+    if (!opts.hp_model_path.empty() && opts.preset == "hifi") {
+        if (!opts.is_explicit("insertion-nats")) {
+            opts.insertion_gap_nats = 0.0;
+        }
+        if (!opts.is_explicit("off-panel-indels")) {
+            opts.off_panel_bar.indel_min_alt_fragments = 4;
+            opts.off_panel_bar.indel_min_fraction = 0.2;
+            opts.off_panel_bar.indel_max_homopolymer = 0;
+        }
     }
     // Only a run with --read-likelihood has a MultiPassCaller.
     resolve_call_settings(opts, opts.read_likelihood ? &multipass_settings : nullptr);
