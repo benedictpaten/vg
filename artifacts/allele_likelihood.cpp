@@ -475,7 +475,8 @@ size_t GraphAlignedAlleleLikelihoodCalculator::spelled_length(const vector<Allel
 /// `off` with length `len` moves to `to - off - len` in the flipped stretch and to
 /// `total - off - len` in the flipped read. The two differ by the constant `total - to`, and so do
 /// the two flipped sequences, so each step still indexes the same bases.
-static Alignment site_span_of(const SiteRead& read, const unordered_set<nid_t>& site_nodes) {
+static Alignment site_span_of(const SiteRead& read, const unordered_set<nid_t>& site_nodes,
+                              const unordered_set<nid_t>* extra_span_nodes = nullptr) {
     const Alignment& aln = *read.aln;
     const Path& path = aln.path();
     int64_t first = -1;
@@ -516,6 +517,31 @@ static Alignment site_span_of(const SiteRead& read, const unordered_set<nid_t>& 
         // The caller has already found that the read visits the site, so this cannot happen.
         // Flipping the whole alignment would still give the same scores.
         return aln;
+    }
+
+    if (extra_span_nodes != nullptr && !extra_span_nodes->empty()) {
+        size_t steps_left = 0;
+        while (first > 0 && steps_left < 48
+               && extra_span_nodes->contains(path.mapping(first - 1).position().node_id())) {
+            const int64_t prev = first - 1;
+            const size_t to_len = (size_t)mapping_to_length(path.mapping(prev));
+            if (read.indexed()) {
+                from = read.read_offsets[prev];
+            } else if (to_len <= from) {
+                from -= to_len;
+            } else {
+                break;
+            }
+            first = prev;
+            ++steps_left;
+        }
+        size_t steps_right = 0;
+        while (last + 1 < path.mapping_size() && steps_right < 48
+               && extra_span_nodes->contains(path.mapping(last + 1).position().node_id())) {
+            ++last;
+            to += (size_t)mapping_to_length(path.mapping(last));
+            ++steps_right;
+        }
     }
 
     Alignment span;
@@ -1542,16 +1568,23 @@ struct GraphAlignedAlleleLikelihoodCalculator::WalkChanges {
     bool window_scored = false;
     /// The bases of each allele in the window, in a window-scored site.
     vector<string> window;
+    /// Optional empirical homopolymer model and detected pure homopolymer site.
+    const HomopolymerModel* hp_model = nullptr;
+    PureHomopolymerSite hp_site;
+    int64_t hp_run_lo = -1;
+    int64_t hp_run_hi = -1;
 
     /// Compare the alleles of `site` to their walk.
     WalkChanges(const HandleGraph& graph, const MaterializedSite& site, const Params& params);
 
     /// Return whether reads at the site need their rows changed by `adjust_row`.
-    bool changes_reads() const { return !indel_alleles.empty() || window_scored; }
+    bool changes_reads() const {
+        return hp_site.active() || !indel_alleles.empty() || window_scored;
+    }
 
     /// Return whether allele `allele` is scored as the walk, rather than as its step sequences.
     bool scored_as_walk(size_t allele) const {
-        return window_scored || is_indel_allele[allele];
+        return hp_site.active() || window_scored || is_indel_allele[allele];
     }
 
     /// Return a function that gives each base of the walk spelling, by offset.
@@ -1583,7 +1616,7 @@ struct GraphAlignedAlleleLikelihoodCalculator::WalkChanges {
     void adjust_row(const vector<ReadStep>& read_steps, const string& sequence,
                     const EditAlignmentScorer& read_scorer,
                     const EditAlignmentScorer& plain_scorer, double insertion_gap_nats,
-                    vector<double>& row) const;
+                    int strand, vector<double>& row) const;
 
 private:
     /// Widen the changed bases to every place an aligner could put the length change of an
@@ -1667,7 +1700,41 @@ GraphAlignedAlleleLikelihoodCalculator::WalkChanges::WalkChanges(
         }
     }
     window_scored = window_scored || (resized && own_alleles > 1);
-    if (window_scored) {
+    hp_model = params.hp_model.get();
+    if (hp_model != nullptr && resized && traversals.size() >= 2 && changed_lo >= 0
+        && changed_hi >= changed_lo && (size_t)changed_hi <= walk_spelling.size()) {
+        const size_t suffix_len = walk_spelling.size() - (size_t)changed_hi;
+        vector<string> windows;
+        windows.reserve(traversals.size());
+        bool ok = true;
+        for (size_t a = 0; a < traversals.size(); ++a) {
+            const string spelled = site.alleles.sequence(graph, a);
+            if (spelled.size() < (size_t)changed_lo + suffix_len) {
+                ok = false;
+                break;
+            }
+            windows.push_back(spelled.substr((size_t)changed_lo,
+                                             spelled.size() - (size_t)changed_lo - suffix_len));
+        }
+        if (ok) {
+            const string before_flank = walk_spelling.substr(0, (size_t)changed_lo);
+            const string after_flank = walk_spelling.substr((size_t)changed_hi);
+            PureHomopolymerSite candidate =
+                detect_pure_homopolymer_site(windows, before_flank, after_flank, *hp_model);
+            if (candidate.active()) {
+                const int64_t lo =
+                    changed_lo + (int64_t)candidate.prefix - (int64_t)candidate.prefix_b;
+                const int64_t hi =
+                    changed_hi - (int64_t)candidate.suffix + (int64_t)candidate.suffix_b;
+                if (lo >= 1 && hi < (int64_t)walk_spelling.size() && hi >= lo) {
+                    hp_site = std::move(candidate);
+                    hp_run_lo = lo;
+                    hp_run_hi = hi;
+                }
+            }
+        }
+    }
+    if (!hp_site.active() && window_scored) {
         const AlleleSequences sequences = site.alleles.all_step_sequences(graph);
         cut_windows(graph, traversals, &sequences);
     }
@@ -1825,7 +1892,7 @@ void GraphAlignedAlleleLikelihoodCalculator::WalkChanges::observe_indels(
 void GraphAlignedAlleleLikelihoodCalculator::WalkChanges::adjust_row(
     const vector<ReadStep>& read_steps, const string& sequence,
     const EditAlignmentScorer& read_scorer, const EditAlignmentScorer& plain_scorer,
-    double insertion_gap_nats, vector<double>& row) const {
+    double insertion_gap_nats, int strand, vector<double>& row) const {
     vector<const Mapping*> mappings;
     vector<int64_t> starts;
     size_t first = 0;
@@ -1836,6 +1903,27 @@ void GraphAlignedAlleleLikelihoodCalculator::WalkChanges::adjust_row(
     WalkAlignment walked = walk_alignment(mappings, starts, read_steps.front().read_offset,
                                           sequence);
     left_align(walked, base_lookup());
+    if (hp_site.active()) {
+        const int64_t r0 = walked.read_offset_at(hp_run_lo - 1);
+        const int64_t r1 = walked.read_offset_at(hp_run_hi);
+        if (r0 >= 0 && r1 > r0 && (size_t)r1 <= sequence.size()) {
+            bool pure = true;
+            for (int64_t k = r0 + 1; k < r1; ++k) {
+                if (hp_base_code(sequence[(size_t)k]) != hp_site.base) {
+                    pure = false;
+                    break;
+                }
+            }
+            if (pure) {
+                const int obs_m = (int)(r1 - r0 - 1);
+                for (size_t a = 0; a < row.size(); ++a) {
+                    row[a] = hp_model->ln_prob(hp_site.base, hp_site.left, hp_site.right,
+                                               hp_site.allele_lengths[a], obs_m, strand);
+                }
+            }
+        }
+        return;
+    }
     if (window_scored) {
         charge_window(walked, sequence, plain_scorer, row);
     }
@@ -2251,6 +2339,9 @@ struct GraphAlignedAlleleLikelihoodCalculator::SequenceAlleles : SnarlBounds {
     bool aligned = false;
     /// The bases of each allele between the bounds, where `aligned`.
     vector<string> interiors;
+    /// Linear flanking sequence before `site.start` and after `site.end` (for embedded HP scoring).
+    string before_flank;
+    string after_flank;
     SequenceAlleles(const HandleGraph& graph, const MaterializedSite& site,
                     const EditAlignmentScorer& scorer);
 
@@ -2335,7 +2426,7 @@ void GraphAlignedAlleleLikelihoodCalculator::SequenceAlleles::fill_unaligned(
 optional<GraphAlignedAlleleLikelihoodCalculator::SpannedBases>
 GraphAlignedAlleleLikelihoodCalculator::spanned_bases(
     const Alignment& aln, const vector<ReadStep>& read_steps,
-    const EditAlignmentScorer& read_scorer) const {
+    const EditAlignmentScorer& read_scorer, int read_strand) const {
     const ReadStep& first = read_steps.front();
     const ReadStep& last = read_steps.back();
     double nats = 0.0;
@@ -2356,7 +2447,7 @@ GraphAlignedAlleleLikelihoodCalculator::spanned_bases(
         return std::nullopt;
     }
     SpannedBases spanned{aln.sequence().substr(from, to - from),
-                         read_scorer.get_log_base() * (double)score + nats};
+                         read_scorer.get_log_base() * (double)score + nats, read_strand};
     for (char& b : spanned.bases) {
         b = (char)toupper(b);
     }
@@ -2380,10 +2471,14 @@ bool GraphAlignedAlleleLikelihoodCalculator::score_spanned(const SpannedBases& s
     vector<double> aligned(row.size());
     double best = -numeric_limits<double>::infinity();
     for (const size_t a : order) {
+        const bool use_hp = params.hp_model != nullptr;
         const optional<double> interior = sequence_nats(
             spanned.bases, sequences.interiors[a],
             std::isfinite(best) ? optional<double>(best - SEQUENCE_ALLELE_MARGIN - spanned.boundary)
-                                : std::nullopt);
+                                : std::nullopt,
+            use_hp ? &sequences.before_flank : nullptr,
+            use_hp ? &sequences.after_flank : nullptr,
+            spanned.read_strand);
         if (!interior) {
             return false;
         }
@@ -2395,20 +2490,35 @@ bool GraphAlignedAlleleLikelihoodCalculator::score_spanned(const SpannedBases& s
 }
 
 optional<double> GraphAlignedAlleleLikelihoodCalculator::sequence_nats(
-    const string& bases, const string& sequence, optional<double> at_least) const {
+    const string& bases, const string& sequence, optional<double> at_least,
+    const string* before_flank, const string* after_flank, int read_strand) const {
+    const bool use_hp = (params.hp_model != nullptr && before_flank != nullptr
+                         && after_flank != nullptr);
     StringAlignerParams aligner = sequence_aligner(plain_scorer);
+    if (bases == sequence) {
+        double nats =
+            plain_scorer.get_log_base() * (double)plain_scorer.match * (double)bases.size();
+        if (use_hp) {
+            nats += hp_alignment_nats_delta(sequence, bases, {}, *before_flank, *after_flank,
+                                            read_strand, *params.hp_model,
+                                            plain_scorer.get_log_base(), plain_scorer.match,
+                                            aligner, params.insertion_gap_nats);
+        }
+        return nats;
+    }
     // Each unit of cost takes this much from the score at least: an insertion gap gives back
     // `insertion_gap_nats`, and costs what a gap of one base does or more.
+    const size_t apart = bases.size() > sequence.size() ? bases.size() - sequence.size()
+                                                        : sequence.size() - bases.size();
+    const bool relax_prune = use_hp && apart <= 50;
     const double per_cost = 0.5 * plain_scorer.get_log_base()
                             - std::max(params.insertion_gap_nats, 0.0)
                                   / (double)aligner.gap_cost(1);
-    if (at_least && per_cost > 0.0) {
+    if (at_least && per_cost > 0.0 && !relax_prune) {
         const double matched = 0.5 * plain_scorer.get_log_base() * (double)plain_scorer.match
                                * (double)(sequence.size() + bases.size());
         aligner.max_cost = (int64_t)std::ceil(std::max(matched - *at_least, 0.0) / per_cost);
         // Every alignment has a gap of the bases one of the two has more than the other.
-        const size_t apart = bases.size() > sequence.size() ? bases.size() - sequence.size()
-                                                            : sequence.size() - bases.size();
         if (aligner.gap_cost(apart) > aligner.max_cost) {
             return -numeric_limits<double>::infinity();
         }
@@ -2429,13 +2539,22 @@ optional<double> GraphAlignedAlleleLikelihoodCalculator::sequence_nats(
     const double interior = 0.5 * ((double)plain_scorer.match
                                        * (double)(sequence.size() + bases.size())
                                    - (double)cost);
-    return plain_scorer.get_log_base() * interior + params.insertion_gap_nats * (double)gaps;
+    double nats =
+        plain_scorer.get_log_base() * interior + params.insertion_gap_nats * (double)gaps;
+    if (use_hp) {
+        nats += hp_alignment_nats_delta(sequence, bases, alignment->runs, *before_flank,
+                                        *after_flank, read_strand, *params.hp_model,
+                                        plain_scorer.get_log_base(), plain_scorer.match, aligner,
+                                        params.insertion_gap_nats);
+    }
+    return nats;
 }
 
 const Alignment* GraphAlignedAlleleLikelihoodCalculator::orient_read(
     const SiteRead& read, const unordered_set<nid_t>& site_nodes,
     const unordered_set<nid_t>& boundary_nodes, const SiteAlleles& alleles,
-    vector<ReadStep>& read_steps, Alignment& flipped, vector<ReadStep>* own_steps) const {
+    vector<ReadStep>& read_steps, Alignment& flipped, vector<ReadStep>* own_steps,
+    const unordered_set<nid_t>* extra_span_nodes) const {
     if (!get_read_steps(read, site_nodes, boundary_nodes, read_steps)) {
         return nullptr;
     }
@@ -2445,11 +2564,12 @@ const Alignment* GraphAlignedAlleleLikelihoodCalculator::orient_read(
     if (own_steps != nullptr) {
         std::swap(*own_steps, read_steps);
     }
-    // Flip only the stretch of the read inside the site.
+    // Flip only the stretch of the read inside the site (plus any HP anchor chain nodes).
     function<int64_t(nid_t)> node_length = [&](nid_t node_id) {
         return (int64_t)graph.get_length(graph.get_handle(node_id));
     };
-    flipped = reverse_complement_alignment(site_span_of(read, site_nodes), node_length);
+    flipped = reverse_complement_alignment(site_span_of(read, site_nodes, extra_span_nodes),
+                                           node_length);
     // The stretch holds only the site's mappings, so it needs no index.
     SiteRead flipped_read;
     flipped_read.aln = &flipped;
@@ -3178,6 +3298,42 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
                            graph.get_sequence(site.start), graph.get_sequence(site.end), spelled);
     }
 
+    GraphHomopolymerSite hp_site;
+    unordered_set<nid_t> hp_extra_nodes;
+    if (params.hp_model != nullptr && !site.bounds_inside_nodes(graph)
+        && site.start != site.end && traversals.size() >= 2) {
+        const string before = graph.get_sequence(site.start);
+        const string after = graph.get_sequence(site.end);
+        vector<string> interiors;
+        interiors.reserve(traversals.size());
+        bool ok = true;
+        for (size_t a = 0; a < traversals.size(); ++a) {
+            const Traversal& walk = traversals[a];
+            const string spelled = site.alleles.sequence(graph, a);
+            if (walk.size() < 2 || walk.front() != site.start || walk.back() != site.end
+                || spelled.size() < before.size() + after.size()) {
+                ok = false;
+                break;
+            }
+            interiors.push_back(spelled.substr(before.size(),
+                                               spelled.size() - before.size() - after.size()));
+        }
+        if (ok) {
+            hp_site = detect_graph_homopolymer_site(graph, site.start, site.end, interiors,
+                                                    *params.hp_model);
+            if (hp_site.active() && hp_site.extended()) {
+                for (size_t i = 0; i + 1 < hp_site.left_chain.size(); ++i) {
+                    hp_extra_nodes.insert(graph.get_id(hp_site.left_chain[i]));
+                }
+                for (size_t i = 1; i < hp_site.right_chain.size(); ++i) {
+                    hp_extra_nodes.insert(graph.get_id(hp_site.right_chain[i]));
+                }
+            }
+        }
+    }
+    const unordered_set<nid_t>* hp_extra_ptr =
+        hp_extra_nodes.empty() ? nullptr : &hp_extra_nodes;
+
     vector<ReadStep> read_steps;
     // A flipped read's visits in its own alignment.
     vector<ReadStep> own_steps;
@@ -3198,6 +3354,9 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
         if (!sequences.aligned) {
             count_limit(Limit::seq_alignments, spanning, spanning * traversals.size(),
                         params.sequence_allele_max_alignments);
+        } else if (params.hp_model != nullptr) {
+            sequences.before_flank = linear_flank_before(graph, site.start, 64);
+            sequences.after_flank = linear_flank_after(graph, site.end, 64);
         }
     }
 
@@ -3255,7 +3414,7 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
     const bool summarise_spans = (params.span_rank > 0 || params.run_span_rank > 0)
                                  && !boundary_nodes.empty()
                                  && graph.get_id(site.start) != graph.get_id(site.end);
-    if (summarise_spans) {
+    if (summarise_spans || hp_site.active()) {
         bounds.set(graph, site);
     }
 
@@ -3303,7 +3462,7 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
     visit_reads(ranges, [&](const SiteRead& read) {
         Alignment flipped;
         const Alignment* scored_aln = orient_read(read, site_nodes, boundary_nodes, alleles,
-                                                  read_steps, flipped, &own_steps);
+                                                  read_steps, flipped, &own_steps, hp_extra_ptr);
         if (scored_aln == nullptr) {
             return;
         }
@@ -3318,8 +3477,9 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
         // Score a read with no base qualities with the scorer that does not need them.
         const EditAlignmentScorer& read_scorer =
             scored_aln->quality().empty() ? plain_scorer : qual_scorer;
+        const int read_strand = (scored_aln != read.aln) ? HP_STRAND_REV : HP_STRAND_FWD;
         spans = false;
-        if (summarise_spans && bounds.spanned_by(read_steps)) {
+        if ((summarise_spans || hp_site.active()) && bounds.spanned_by(read_steps)) {
             edge_score = 0;
             edge_nats = 0.0;
             const auto [from, to] = SnarlBounds::bases_between(
@@ -3331,63 +3491,97 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
                 spans = true;
                 span_from = from;
                 span_to = to;
-                ++spanning_reads;
-                size_t start_gap = SnarlBounds::longest_gap(read_steps.front());
-                size_t end_gap = SnarlBounds::longest_gap(read_steps.back());
-                // The read's visits to the site are mappings of its path that follow each
-                // other. Its gaps in the nodes before the first and after the last count too.
-                const Path& path = scored_aln->path();
-                int64_t first = 0;
-                while (first < path.mapping_size()
-                       && &path.mapping((int)first) != read_steps.front().mapping) {
-                    ++first;
+                if (summarise_spans) {
+                    ++spanning_reads;
+                    size_t start_gap = SnarlBounds::longest_gap(read_steps.front());
+                    size_t end_gap = SnarlBounds::longest_gap(read_steps.back());
+                    // The read's visits to the site are mappings of its path that follow each
+                    // other. Its gaps in the nodes before the first and after the last count too.
+                    const Path& path = scored_aln->path();
+                    int64_t first = 0;
+                    while (first < path.mapping_size()
+                           && &path.mapping((int)first) != read_steps.front().mapping) {
+                        ++first;
+                    }
+                    const int64_t last = first + (int64_t)read_steps.size() - 1;
+                    if (params.span_gap_reach > 0 && last < path.mapping_size()
+                        && &path.mapping((int)last) == read_steps.back().mapping) {
+                        start_gap = std::max(start_gap,
+                                             SnarlBounds::gap_beyond(graph, path, first, true,
+                                                                     params.span_gap_reach));
+                        end_gap = std::max(end_gap,
+                                           SnarlBounds::gap_beyond(graph, path, last, false,
+                                                                   params.span_gap_reach));
+                    }
+                    start_gaps.push_back((uint32_t)start_gap);
+                    end_gaps.push_back((uint32_t)end_gap);
                 }
-                const int64_t last = first + (int64_t)read_steps.size() - 1;
-                if (params.span_gap_reach > 0 && last < path.mapping_size()
-                    && &path.mapping((int)last) == read_steps.back().mapping) {
-                    start_gap = std::max(start_gap,
-                                         SnarlBounds::gap_beyond(graph, path, first, true,
-                                                                 params.span_gap_reach));
-                    end_gap = std::max(end_gap,
-                                       SnarlBounds::gap_beyond(graph, path, last, false,
-                                                               params.span_gap_reach));
-                }
-                start_gaps.push_back((uint32_t)start_gap);
-                end_gaps.push_back((uint32_t)end_gap);
             }
         }
         score_row(*scored_aln, read_steps, read_scorer, alleles, read_scratch, row);
         if (changes.changes_reads()) {
             changes.adjust_row(read_steps, scored_aln->sequence(), read_scorer, plain_scorer,
-                               params.insertion_gap_nats, row);
+                               params.insertion_gap_nats, read_strand, row);
         }
         const optional<int32_t> realigned_mapq =
             site.alleles.realigned.empty()
                 ? std::nullopt
                 : score_realigned(*read.aln, site_nodes, site.alleles, read_scorer, row);
-        if (spans && params.span_loss_cap > 0.0) {
-            // The read loses what its best allele's score between the bounds is below the score
-            // of a read that an allele spells base for base there, up to the cap.
-            // Its score between the bounds is its score less that on the two bound nodes.
-            double bound_nats = 0.0;
-            const int32_t bound_score =
-                score_shared_node(*scored_aln, read_steps.front(), read_scorer, bound_nats)
-                + score_shared_node(*scored_aln, read_steps.back(), read_scorer, bound_nats)
-                - edge_score;
-            const double log_base = read_scorer.get_log_base();
-            const double fit = *std::ranges::max_element(row)
-                               - (log_base * (double)bound_score + bound_nats - edge_nats);
-            const double spelled = log_base * (double)read_scorer.score_exact_match(
-                                                  *scored_aln, span_from, span_to - span_from);
-            loss_nats += std::min(params.span_loss_cap, std::max(0.0, spelled - fit));
+        bool hp_scored = false;
+        optional<int> hp_obs_m;
+        if (hp_site.active() && spans && !realigned_mapq.has_value()) {
+            if (hp_site.extended()) {
+                hp_obs_m = measure_graph_homopolymer_read(
+                    graph, hp_site, *scored_aln, read_steps.front().mapping,
+                    read_steps.back().mapping, read_steps.front().read_offset,
+                    read_steps.back().read_offset, span_from, span_to);
+            } else {
+                const string read_interior =
+                    scored_aln->sequence().substr(span_from, span_to - span_from);
+                hp_obs_m = measure_pure_homopolymer_read(hp_site.hp, read_interior);
+            }
+            if (hp_obs_m.has_value()) {
+                for (size_t a = 0; a < row.size(); ++a) {
+                    row[a] = params.hp_model->ln_prob(
+                        hp_site.hp.base, hp_site.hp.left, hp_site.hp.right,
+                        hp_site.hp.allele_lengths[a], *hp_obs_m, read_strand);
+                }
+                classes.clear();
+                hp_scored = true;
+            }
         }
-        // A read scored by its alignments to new alleles keeps its row: its entries for alleles
-        // with changes are its own record's, as for any other allele, not those of the sequence
-        // alleles.
-        const bool final_row = realigned_mapq.has_value();
+        if (summarise_spans && spans && params.span_loss_cap > 0.0) {
+            if (hp_scored) {
+                const int self_n = std::clamp(*hp_obs_m, 2, params.hp_model->max_n());
+                const double best_self = params.hp_model->ln_prob(
+                    hp_site.hp.base, hp_site.hp.left, hp_site.hp.right, self_n, *hp_obs_m,
+                    read_strand);
+                const double best_panel = *std::ranges::max_element(row);
+                loss_nats += std::min(params.span_loss_cap, std::max(0.0, best_self - best_panel));
+            } else {
+                // The read loses what its best allele's score between the bounds is below the score
+                // of a read that an allele spells base for base there, up to the cap.
+                // Its score between the bounds is its score less that on the two bound nodes.
+                double bound_nats = 0.0;
+                const int32_t bound_score =
+                    score_shared_node(*scored_aln, read_steps.front(), read_scorer, bound_nats)
+                    + score_shared_node(*scored_aln, read_steps.back(), read_scorer, bound_nats)
+                    - edge_score;
+                const double log_base = read_scorer.get_log_base();
+                const double fit = *std::ranges::max_element(row)
+                                   - (log_base * (double)bound_score + bound_nats - edge_nats);
+                const double spelled = log_base * (double)read_scorer.score_exact_match(
+                                                      *scored_aln, span_from, span_to - span_from);
+                loss_nats += std::min(params.span_loss_cap, std::max(0.0, spelled - fit));
+            }
+        }
+        // A read scored by its alignments to new alleles, or by the homopolymer model, keeps its
+        // row: its entries for alleles with changes are its own record's, as for any other allele,
+        // not those of the sequence alleles.
+        const bool final_row = realigned_mapq.has_value() || hp_scored;
         optional<SpannedBases> spanned;
         if (!final_row && sequences.aligned && sequences.spanned_by(read_steps)) {
-            spanned = spanned_bases(*scored_aln, read_steps, read_scorer);
+            spanned = spanned_bases(*scored_aln, read_steps, read_scorer, read_strand);
         }
         const Alignment& aln = *read.aln;
         double mismap = mismap_probability(aln);

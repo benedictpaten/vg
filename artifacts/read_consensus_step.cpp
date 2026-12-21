@@ -6,6 +6,7 @@
 
 #include "proposal_step.hpp"
 #include "read_consensus_step.hpp"
+#include "hp_likelihood.hpp"
 #include "site_values.hpp"
 
 namespace vg::multipass {
@@ -385,12 +386,33 @@ void ReadConsensusStep::test_strand(const Parts& parts,
         return;
     }
     on.candidate = true;
-    // The consensus becomes an allele where the reads gain `min_gain` nats by it. A read
-    // is scored first against the one of the two whose length is nearer its own, and
-    // against the other only as far as that can be within one read's say of the first:
-    // below that, the difference is one read's say whatever the score.
+    // The consensus becomes an allele where the reads gain `min_gain` nats by it. When a
+    // homopolymer model is configured, pure homopolymer changes are scored with it directly, and
+    // other changes pass flanking sequence and read strand so embedded runs use it too.
+    const HomopolymerModel* hp_model = calculator.hp_model();
+    PureHomopolymerSite hp_site;
+    if (hp_model != nullptr) {
+        hp_site = detect_pure_homopolymer_site({called, *consensus}, before, after, *hp_model);
+    }
+    const string* bf = (hp_model != nullptr) ? &before : nullptr;
+    const string* af = (hp_model != nullptr) ? &after : nullptr;
     double gain = 0.0;
-    for (const string& read : bases) {
+    for (size_t i = 0; i < bases.size(); ++i) {
+        const string& read = bases[i];
+        const int strand = is_reverse[i] ? HP_STRAND_REV : HP_STRAND_FWD;
+        if (hp_site.active()) {
+            const optional<int> obs_m = measure_pure_homopolymer_read(hp_site, read);
+            if (obs_m.has_value()) {
+                const double ll_cons = hp_model->ln_prob(
+                    hp_site.base, hp_site.left, hp_site.right, hp_site.allele_lengths[1], *obs_m,
+                    strand);
+                const double ll_call = hp_model->ln_prob(
+                    hp_site.base, hp_site.left, hp_site.right, hp_site.allele_lengths[0], *obs_m,
+                    strand);
+                gain += std::clamp(ll_cons - ll_call, -clamp, clamp);
+                continue;
+            }
+        }
         auto apart = [&](const string& sequence) {
             return read.size() > sequence.size() ? read.size() - sequence.size()
                                                  : sequence.size() - read.size();
@@ -398,9 +420,11 @@ void ReadConsensusStep::test_strand(const Parts& parts,
         const bool consensus_first = apart(*consensus) <= apart(called);
         const string& first = consensus_first ? *consensus : called;
         const string& second = consensus_first ? called : *consensus;
-        const optional<double> near = calculator.sequence_nats(read, first);
+        const optional<double> near =
+            calculator.sequence_nats(read, first, std::nullopt, bf, af, strand);
         const optional<double> far =
-            near ? calculator.sequence_nats(read, second, *near - clamp) : std::nullopt;
+            near ? calculator.sequence_nats(read, second, *near - clamp, bf, af, strand)
+                 : std::nullopt;
         if (near && far) {
             const double more = std::clamp(*near - *far, -clamp, clamp);
             gain += consensus_first ? more : -more;
@@ -452,11 +476,12 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
         fetch_spanning(parts, snarls, run);
     found.fetched = true;
     const vector<int> strand_of = strands_of(parts, snarls, run, reads, crosses);
-    // Every sequence across the run passes through the two nodes it lies between.
-    const string before = parts.graph->get_sequence(
-        parts.sites->get_site_start(snarls[run.members.front()]->net));
-    const string after = parts.graph->get_sequence(
-        parts.sites->get_site_end(snarls[run.members.back()]->net));
+    // Every sequence across the run passes through the two nodes it lies between; walk unique
+    // linear neighbors so homopolymer flanks and embedded runs see full context.
+    const handle_t start = parts.sites->get_site_start(snarls[run.members.front()]->net);
+    const handle_t end = parts.sites->get_site_end(snarls[run.members.back()]->net);
+    const string before = linear_flank_before(*parts.graph, start, 64);
+    const string after = linear_flank_after(*parts.graph, end, 64);
     for (int strand = 0; strand < 2; ++strand) {
         if (crosses[strand]) {
             test_strand(parts, reads, strand_of, strand, called[strand], before, after, found);

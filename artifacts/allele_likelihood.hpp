@@ -35,6 +35,7 @@
 #include "../src/snarls.hpp"
 
 #include "anchor.hpp"
+#include "hp_likelihood.hpp"
 #include "read_phasing.hpp"
 
 namespace vg {
@@ -499,6 +500,10 @@ struct AlleleLikelihoodParams {
      */
     double insertion_gap_nats = 0.0;
 
+    /// Optional empirical shasta2 homopolymer error model for exact run-length log-likelihoods
+    /// on pure homopolymer snarls, off-panel homopolymer indels, and embedded homopolymer runs.
+    shared_ptr<const HomopolymerModel> hp_model;
+
     /**
      * The rate at which a read shows an insertion that the sequence it was read from lacks, per
      * base of the repeat tract it shows it in.
@@ -751,13 +756,19 @@ public:
      * the score is known to be below `at_least`.
      */
     virtual optional<double> sequence_nats(const string& /*bases*/, const string& /*sequence*/,
-                                           optional<double> /*at_least*/ = std::nullopt) const {
+                                           optional<double> /*at_least*/ = std::nullopt,
+                                           const string* /*before_flank*/ = nullptr,
+                                           const string* /*after_flank*/ = nullptr,
+                                           int /*read_strand*/ = HP_STRAND_UNKNOWN) const {
         return std::nullopt;
     }
 
     /// Return the most nats by which one read can favour one allele over another: the least
     /// chance that a read is mismapped bounds its say. The default is 0.
     virtual double read_clamp() const { return 0.0; }
+
+    /// Return the empirical homopolymer error model, or null if none is configured.
+    virtual const HomopolymerModel* hp_model() const { return nullptr; }
 };
 
 /**
@@ -833,9 +844,14 @@ public:
     void hold_first_fetch(bool on) const override;
 
     optional<double> sequence_nats(const string& bases, const string& sequence,
-                                   optional<double> at_least = std::nullopt) const override;
+                                   optional<double> at_least = std::nullopt,
+                                   const string* before_flank = nullptr,
+                                   const string* after_flank = nullptr,
+                                   int read_strand = HP_STRAND_UNKNOWN) const override;
 
     double read_clamp() const override { return -std::log(params.min_mismap_prob); }
+
+    const HomopolymerModel* hp_model() const override { return params.hp_model.get(); }
 
     SequenceAlleleLimits sequence_allele_limits() const override {
         return {params.sequence_allele_max_bases, params.sequence_allele_max_alignments};
@@ -959,7 +975,8 @@ protected:
                                  const unordered_set<nid_t>& boundary_nodes,
                                  const SiteAlleles& alleles, vector<ReadStep>& read_steps,
                                  Alignment& flipped,
-                                 vector<ReadStep>* own_steps = nullptr) const;
+                                 vector<ReadStep>* own_steps = nullptr,
+                                 const unordered_set<nid_t>* extra_span_nodes = nullptr) const;
 
     /**
      * Score the read's own edits on a node the read and the allele share.
@@ -1138,12 +1155,15 @@ protected:
         string bases;
         /// The read's score on the two boundary nodes, in nats.
         double boundary = 0.0;
+        /// Strand of the oriented read relative to the snarl (for `HomopolymerModel`).
+        int read_strand = HP_STRAND_UNKNOWN;
     };
 
     /// Return what a read that spans a snarl with a sequence allele has between the bounds, or
     /// nothing if it has more bases there than `sequence_allele_max_bases`.
     optional<SpannedBases> spanned_bases(const Alignment& aln, const vector<ReadStep>& read_steps,
-                                         const EditAlignmentScorer& read_scorer) const;
+                                         const EditAlignmentScorer& read_scorer,
+                                         int read_strand = HP_STRAND_UNKNOWN) const;
 
     /// Fill `row` with the ln-likelihood of the read whose bases between the bounds are
     /// `spanned` under each allele of `sequences`. Return false, leaving `row` as it was, if an
