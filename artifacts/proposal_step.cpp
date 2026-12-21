@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <unordered_map>
@@ -275,6 +276,10 @@ void ProposalStep::build_site(const Parts& parts, const AlleleSplicer& splicer,
         run.right_nodes.size() >= 2 ? optional<handle_t>(run.right_nodes.back()) : std::nullopt;
     proposed.site = parts.tree_genotyper->merged_site(first, last, std::move(across),
                                                       first_proposal, start_override, end_override);
+    if (proposed.site && !assembled && loses_spanning_reads(sites, run, *proposed.site)) {
+        proposed.site.reset();
+        return;
+    }
     if (proposed.site) {
         // The proposals of one site come from one proposer.
         (assembled ? proposed.site->first_assembled_allele
@@ -319,6 +324,28 @@ void ProposalStep::pin_genotype(StagedSite& site, vector<int> genotype) {
     score.alt_ploidy_best.clear();
     score.pinned = true;
     site.genotype = std::move(genotype);
+}
+
+bool ProposalStep::loses_spanning_reads(const vector<StagedSite*>& sites, const SiteRun& run,
+                                        const StagedSite& merged, uint32_t min_member_reads,
+                                        double max_loss_fraction) {
+    if (run.members.size() <= 1 || merged.score == nullptr) {
+        return false;
+    }
+    uint32_t min_member_reads_seen = std::numeric_limits<uint32_t>::max();
+    for (const size_t member_idx : run.members) {
+        if (member_idx >= sites.size() || sites[member_idx] == nullptr
+            || sites[member_idx]->score == nullptr) {
+            return false;
+        }
+        min_member_reads_seen =
+            std::min(min_member_reads_seen, sites[member_idx]->score->spans.reads);
+    }
+    if (min_member_reads_seen < min_member_reads) {
+        return false;
+    }
+    return (double)merged.score->spans.reads
+           < (1.0 - max_loss_fraction) * (double)min_member_reads_seen;
 }
 
 void ProposalStep::spell_called(const Parts& parts, const AlleleSplicer& splicer,

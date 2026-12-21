@@ -242,5 +242,49 @@ TEST_CASE("Pinning a genotype leaves the site's score that genotype alone", "[pr
     REQUIRE(unscored.genotype == std::vector<int>({0, 1}));
 }
 
+TEST_CASE("A multi-site merge losing over 40% of member spanning reads is rejected",
+          "[proposal_step]") {
+    auto make_site = [](uint32_t span_reads) {
+        StagedSite site;
+        auto score = std::make_unique<SiteScore>();
+        score->spans.reads = span_reads;
+        site.set_score(std::move(score));
+        return site;
+    };
+
+    StagedSite a = make_site(40);
+    StagedSite b = make_site(50);
+    std::vector<StagedSite*> sites{&a, &b};
+
+    SiteRun run;
+    run.members = {0, 1};
+
+    // Merging that retains 60% of the minimum member spanning reads (24 / 40) is kept.
+    StagedSite kept = make_site(24);
+    REQUIRE_FALSE(ProposalStep::loses_spanning_reads(sites, run, kept));
+
+    // Merging that drops below 60% of the minimum member spanning reads (23 / 40) is rejected.
+    StagedSite dropped = make_site(23);
+    REQUIRE(ProposalStep::loses_spanning_reads(sites, run, dropped));
+
+    // A single-member run is never rejected.
+    SiteRun single;
+    single.members = {0};
+    REQUIRE_FALSE(ProposalStep::loses_spanning_reads(sites, single, dropped));
+
+    // Low-depth members (< 10 spanning reads) are never rejected.
+    StagedSite low_a = make_site(9);
+    StagedSite low_b = make_site(20);
+    std::vector<StagedSite*> low_sites{&low_a, &low_b};
+    StagedSite low_merged = make_site(1);
+    REQUIRE_FALSE(ProposalStep::loses_spanning_reads(low_sites, run, low_merged));
+
+    // Missing scores on the merged site or any member leave the merge alone.
+    StagedSite unscored;
+    REQUIRE_FALSE(ProposalStep::loses_spanning_reads(sites, run, unscored));
+    std::vector<StagedSite*> partial_sites{&a, &unscored};
+    REQUIRE_FALSE(ProposalStep::loses_spanning_reads(partial_sites, run, dropped));
+}
+
 }
 }

@@ -5,6 +5,7 @@
  * The step of the read-likelihood caller that puts the alleles a proposer builds into the calls.
  */
 
+#include <cstdint>
 #include <functional>
 #include <iostream>
 #include <optional>
@@ -176,6 +177,15 @@ public:
     /// the reads gave it, so that the linkage model chooses it. Leave the site as it is where it
     /// has no read-likelihood score or `genotype` is not of its ploidy.
     static void pin_genotype(StagedSite& site, vector<int> genotype);
+
+    /// Return whether a merged multi-site run loses more than `max_loss_fraction` of its spanning
+    /// reads relative to the minimum spanning read count of its member sites (whole-vs-pieces
+    /// protection ported from `proposal.mojo`). Returns false when the run has fewer than two
+    /// members, `merged` or any member lacks a read-likelihood score, or the minimum member
+    /// spanning read count is below `min_member_reads`.
+    static bool loses_spanning_reads(const vector<StagedSite*>& sites, const SiteRun& run,
+                                     const StagedSite& merged, uint32_t min_member_reads = 10,
+                                     double max_loss_fraction = 0.40);
 
 private:
     /// Make the one site that `proposed.run`, of `sites`, becomes, with what each strand is
