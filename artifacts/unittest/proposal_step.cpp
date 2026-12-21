@@ -286,5 +286,33 @@ TEST_CASE("A multi-site merge losing over 40% of member spanning reads is reject
     REQUIRE_FALSE(ProposalStep::loses_spanning_reads(partial_sites, run, dropped));
 }
 
+
+TEST_CASE("A multi-site HiFi run recovering an existing allele distinct from a strand call is built",
+          "[proposal_step]") {
+    SiteRun single;
+    single.members = {0};
+
+    SiteRun multi;
+    multi.members = {0, 1};
+
+    SiteRun widened;
+    widened.members = {0};
+    widened.left_nodes.resize(2);
+
+    // Widened runs are always built, even without a new walk.
+    REQUIRE(ProposalStep::should_build_without_new_walk(false, widened, false, false));
+    REQUIRE(ProposalStep::should_build_without_new_walk(true, widened, false, false));
+
+    // A multi-site HiFi run whose proposal matches an existing allele (e.g. REF) distinct from
+    // what a strand was called as must be built and re-genotyped so the recovered allele can win.
+    REQUIRE(ProposalStep::should_build_without_new_walk(false, multi, true, true));
+
+    // Unchanged calls, single-site runs, assembly runs, and non-HiFi (ONT) runs keep prior gating.
+    REQUIRE_FALSE(ProposalStep::should_build_without_new_walk(false, multi, false, true));
+    REQUIRE_FALSE(ProposalStep::should_build_without_new_walk(false, single, true, true));
+    REQUIRE_FALSE(ProposalStep::should_build_without_new_walk(true, multi, true, true));
+    REQUIRE_FALSE(ProposalStep::should_build_without_new_walk(false, multi, true, false));
+}
+
 }
 }

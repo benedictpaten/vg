@@ -263,10 +263,17 @@ void ProposalStep::build_site(const Parts& parts, const AlleleSplicer& splicer,
     }
     // The alleles so far spell what was called at the member sites.
     const size_t first_proposal = across.walks.size();
+    bool proposal_changes_called = false;
     for (const AlleleProposal& proposal : proposed.proposals) {
+        if (proposal.strand >= 0 && proposal.strand < 2 && strand_bases[proposal.strand]
+            && proposal.allele != *strand_bases[proposal.strand]) {
+            proposal_changes_called = true;
+        }
         enter(proposal, true);
     }
-    if (across.walks.size() == first_proposal && !run.extended()) {
+    const bool hifi_hp_model = parts.genotyper->calculator().hp_model() != nullptr;
+    if (across.walks.size() == first_proposal
+        && !should_build_without_new_walk(assembled, run, proposal_changes_called, hifi_hp_model)) {
         // Each proposal is what a strand is called as, or the reference.
         return;
     }
@@ -324,6 +331,15 @@ void ProposalStep::pin_genotype(StagedSite& site, vector<int> genotype) {
     score.alt_ploidy_best.clear();
     score.pinned = true;
     site.genotype = std::move(genotype);
+}
+
+bool ProposalStep::should_build_without_new_walk(bool assembled, const SiteRun& run,
+                                                 bool proposal_changes_called,
+                                                 bool hifi_hp_model) {
+    if (run.extended()) {
+        return true;
+    }
+    return !assembled && run.members.size() > 1 && proposal_changes_called && hifi_hp_model;
 }
 
 bool ProposalStep::loses_spanning_reads(const vector<StagedSite*>& sites, const SiteRun& run,

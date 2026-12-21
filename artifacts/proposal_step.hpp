@@ -187,6 +187,13 @@ public:
                                      const StagedSite& merged, uint32_t min_member_reads = 10,
                                      double max_loss_fraction = 0.40);
 
+    /// Return whether `build_site` should still construct and re-genotype a site when no new
+    /// traversal was added to `across`. Widened runs are always built; a multi-site HiFi run
+    /// (`hifi_hp_model`) is also built when a proposal matches an existing allele (such as REF)
+    /// that differs from what a strand was called as.
+    static bool should_build_without_new_walk(bool assembled, const SiteRun& run,
+                                              bool proposal_changes_called, bool hifi_hp_model);
+
 private:
     /// Make the one site that `proposed.run`, of `sites`, becomes, with what each strand is
     /// called as across the run and each proposal as its alleles, and genotype it, into
