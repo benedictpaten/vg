@@ -92,16 +92,26 @@ bool GenotypeLinker::file(StagedSite& site, bool nested) const {
 
 double GenotypeLinker::freq_prior(const CandidateAlleles& candidates) const {
     const LinkageModel::Params& params = model->model_params();
-    if (params.hp_prior <= 0.0) {
+    if (params.hp_prior <= 0.0 && params.sv_prior <= 0.0) {
         return -1.0;
     }
-    vector<string> alleles;
-    alleles.reserve(candidates.walks.size());
-    for (size_t a = 0; a < candidates.walks.size(); ++a) {
-        alleles.push_back(candidates.sequence(*reader.graph, a));
+    vector<size_t> lengths;
+    if (params.sv_prior > 0.0) {
+        lengths.reserve(candidates.walks.size());
+        for (size_t a = 0; a < candidates.walks.size(); ++a) {
+            lengths.push_back(candidates.length(*reader.graph, a));
+        }
     }
+    auto spell = [&]() {
+        vector<string> alleles;
+        alleles.reserve(candidates.walks.size());
+        for (size_t a = 0; a < candidates.walks.size(); ++a) {
+            alleles.push_back(candidates.sequence(*reader.graph, a));
+        }
+        return alleles;
+    };
     const size_t ref = candidates.ref_allele >= 0 ? (size_t)candidates.ref_allele : (size_t)-1;
-    return LinkageModel::run_length_site(alleles, params.hp_prior_run, ref) ? params.hp_prior : -1.0;
+    return LinkageModel::site_freq_prior(params, lengths, spell, ref);
 }
 
 void GenotypeLinker::resync(StagedSiteTable& sites) const {
@@ -462,8 +472,13 @@ void GenotypeLinker::report() const {
              << " address these" << endl;
     }
     if (model->model_params().hp_prior > 0.0) {
-        cerr << "[vg call] linkage: " << model->num_site_prior_entries()
+        cerr << "[vg call] linkage: " << model->num_site_prior_entries(model->model_params().hp_prior)
              << " live entries decoded at a run-length site's own frequency exponent (--hp-prior)"
+             << endl;
+    }
+    if (model->model_params().sv_prior > 0.0) {
+        cerr << "[vg call] linkage: " << model->num_site_prior_entries(model->model_params().sv_prior)
+             << " live entries decoded at the structural-variant frequency exponent (--sv-prior)"
              << endl;
     }
     cerr << "[vg call] linkage: " << model->mutated_strands()
