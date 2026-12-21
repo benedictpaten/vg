@@ -2397,7 +2397,7 @@ GraphAlignedAlleleLikelihoodCalculator::SequenceAlleles::SequenceAlleles(
         max_len = std::max(max_len, inner.size());
         interiors.push_back(std::move(inner));
     }
-    if (panel_candidate && (min_len == max_len || max_len > 250)) {
+    if (panel_candidate && (min_len == max_len || max_len > 1500)) {
         interiors.clear();
         return;
     }

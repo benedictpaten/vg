@@ -60,7 +60,8 @@ bool boundary_ends_in_hp(const string& anchor, const string& interior, bool left
 LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t start,
                                             handle_t end, size_t min_flank,
                                             const unordered_set<nid_t>* snarl_bounds,
-                                            size_t start_gap = 0, size_t end_gap = 0);
+                                            size_t start_gap = 0, size_t end_gap = 0,
+                                            bool for_trigger = false);
 bool linear_repeat_extends(const HandleGraph& graph, handle_t start, handle_t end,
                            const unordered_set<nid_t>* snarl_bounds);
 }  // namespace
@@ -304,7 +305,7 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
                 }
             }
             // Compound low-complexity tandem junctions (e.g., (CCCT)*n (CTTC)*m).
-            if (jseq.size() < 8 || jseq.size() > 120) {
+            if (jseq.size() < 8 || jseq.size() > 200) {
                 return 0;
             }
             vector<uint8_t> covered(jseq.size(), 0);
@@ -336,10 +337,11 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
                 return 1;
             }
             // Boundary-touching repeat run (e.g., pos794829: leading A*14 followed by unique seq).
-            if (jseq.size() <= 100) {
+            if (jseq.size() <= 200) {
                 auto edge_repeat = [](const string& s) -> bool {
+                    const size_t floor_len = (s.size() > 100) ? 10 : 6;
                     for (size_t p = 1; p <= 6; ++p) {
-                        const size_t need = std::max<size_t>(2 * p, 6);
+                        const size_t need = std::max<size_t>(2 * p, floor_len);
                         if (s.size() < need) {
                             continue;
                         }
@@ -379,12 +381,72 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
                 sig[i] = std::max(sig[i], gap_signal);
                 sig[next[i]] = std::max(sig[next[i]], gap_signal);
             } else if (hifi_plegma) {
-                const int jkind = repeat_junction_kind(nodes_after[i]);
+                int jkind = repeat_junction_kind(nodes_after[i]);
+                double min_sig = (jkind == 1) ? 0.5 : 1.5;
+                if (jkind == 0) {
+                    string jseq;
+                    for (const handle_t& h : nodes_after[i]) {
+                        jseq += graph.get_sequence(h);
+                        if (jseq.size() > 20) {
+                            break;
+                        }
+                    }
+                    if (!jseq.empty() && jseq.size() <= 20) {
+                        const char bc = (char)toupper((unsigned char)jseq[0]);
+                        const bool single_base =
+                            (bc == 'A' || bc == 'C' || bc == 'G' || bc == 'T')
+                            && std::all_of(jseq.begin(), jseq.end(), [bc](char c) {
+                                   return (char)toupper((unsigned char)c) == bc;
+                               });
+                        if (single_base) {
+                            auto pure_hp_side = [&](const StagedSite& st, bool from_end) {
+                                const CandidateAlleles& ca = st.alleles;
+                                if (ca.walks.size() < 2) {
+                                    return false;
+                                }
+                                const handle_t hs = parts.sites->get_site_start(st.net);
+                                const handle_t he = parts.sites->get_site_end(st.net);
+                                const size_t bl = graph.get_length(hs);
+                                const size_t al = graph.get_length(he);
+                                size_t min_l = std::numeric_limits<size_t>::max();
+                                size_t max_l = 0;
+                                for (size_t a = 0; a < ca.walks.size(); ++a) {
+                                    const string sp = ca.sequence(graph, a);
+                                    if (ca.walks[a].size() < 2 || ca.walks[a].front() != hs
+                                        || ca.walks[a].back() != he || sp.size() < bl + al) {
+                                        return false;
+                                    }
+                                    const string inner = sp.substr(bl, sp.size() - bl - al);
+                                    min_l = std::min(min_l, inner.size());
+                                    max_l = std::max(max_l, inner.size());
+                                    if (!inner.empty()) {
+                                        const char edge =
+                                            (char)toupper((unsigned char)(from_end ? inner.back()
+                                                                                   : inner.front()));
+                                        if (edge != bc) {
+                                            return false;
+                                        }
+                                    }
+                                }
+                                return min_l != max_l;
+                            };
+                            if (pure_hp_side(*snarls[i], true)
+                                && pure_hp_side(*snarls[next[i]], false)) {
+                                jkind = 1;
+                                min_sig = 0.25;
+                            }
+                        }
+                    }
+                }
                 if (jkind > 0) {
-                    const double min_sig = (jkind == 1) ? 0.5 : 1.5;
+                    const bool has_run_gap =
+                        (jkind == 1)
+                        && (alone[i].run_start_gap >= 2 || alone[i].run_end_gap >= 2
+                            || alone[next[i]].run_start_gap >= 2
+                            || alone[next[i]].run_end_gap >= 2);
                     const bool has_signal =
                         alone[i].signal >= min_sig || alone[next[i]].signal >= min_sig
-                        || gap >= 1
+                        || gap >= 1 || has_run_gap
                         || alone[i].start_gap >= 2 || alone[i].end_gap >= 2
                         || alone[next[i]].start_gap >= 2 || alone[next[i]].end_gap >= 2;
                     if (has_signal) {
@@ -478,8 +540,8 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
 
 namespace {
 
-constexpr size_t kMaxRepeatExtBases = 160;
-constexpr size_t kMaxRepeatExtNodes = 48;
+constexpr size_t kMaxRepeatExtBases = 400;
+constexpr size_t kMaxRepeatExtNodes = 96;
 constexpr size_t kMaxAnchorNodeLen = 400;
 
 struct LinearRepeatExt {
@@ -525,10 +587,103 @@ size_t detect_leading_period(const string& s) {
     return 0;
 }
 
+/// Detect a leading exact or compound tandem repeat in `s`.
+/// Returns `{period, run_len}` where `period` is the initial repeat period (0 if none) and
+/// `run_len` covers up to 4 chained exact tandem tracts (allowing a 1-2 bp anchor offset for
+/// period 2..6 repeats so shifted STR junctions are widened whole).
+std::pair<size_t, size_t> detect_leading_repeat(const string& s, bool* used_offset = nullptr) {
+    if (used_offset != nullptr) {
+        *used_offset = false;
+    }
+    size_t p = detect_leading_period(s);
+    size_t start_off = 0;
+    if (p == 0) {
+        for (size_t off : {size_t(1), size_t(2)}) {
+            if (s.size() <= off) {
+                break;
+            }
+            for (size_t cand_p = 2; cand_p <= 6; ++cand_p) {
+                const size_t need = std::max<size_t>(2 * cand_p, 8);
+                if (off + need > s.size()) {
+                    continue;
+                }
+                bool ok = true;
+                for (size_t i = cand_p; i < need; ++i) {
+                    if (toupper((unsigned char)s[off + i])
+                        != toupper((unsigned char)s[off + i - cand_p])) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    p = cand_p;
+                    start_off = off;
+                    if (used_offset != nullptr) {
+                        *used_offset = true;
+                    }
+                    break;
+                }
+            }
+            if (p > 0) {
+                break;
+            }
+        }
+    }
+    if (p == 0) {
+        return {0, 0};
+    }
+    size_t run_len = start_off + p;
+    while (run_len < s.size()
+           && toupper((unsigned char)s[run_len]) == toupper((unsigned char)s[run_len - p])) {
+        ++run_len;
+    }
+    // Continue across up to 3 additional chained tandem-repeat tracts (e.g. (TC)*(CCCT)*).
+    for (int tract = 1; tract < 4 && run_len < std::min(s.size(), kMaxRepeatExtBases); ++tract) {
+        size_t best_end = run_len;
+        for (size_t delta : {size_t(0), size_t(1)}) {
+            const size_t base_off = run_len + delta;
+            if (base_off >= s.size()) {
+                break;
+            }
+            for (size_t p2 = 1; p2 <= 6; ++p2) {
+                const size_t need = std::max<size_t>(2 * p2, 8);
+                if (base_off + need > s.size()) {
+                    continue;
+                }
+                bool ok = true;
+                for (size_t i = p2; i < need; ++i) {
+                    if (toupper((unsigned char)s[base_off + i])
+                        != toupper((unsigned char)s[base_off + i - p2])) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    size_t end2 = base_off + p2;
+                    while (end2 < s.size()
+                           && toupper((unsigned char)s[end2])
+                                  == toupper((unsigned char)s[end2 - p2])) {
+                        ++end2;
+                    }
+                    if (end2 > best_end) {
+                        best_end = end2;
+                    }
+                }
+            }
+        }
+        if (best_end <= run_len) {
+            break;
+        }
+        run_len = best_end;
+    }
+    return {p, std::min(run_len, s.size())};
+}
+
 LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t start,
                                             handle_t end, size_t min_flank,
                                             const unordered_set<nid_t>* snarl_bounds,
-                                            size_t start_gap, size_t end_gap) {
+                                            size_t start_gap, size_t end_gap,
+                                            bool for_trigger) {
     LinearRepeatExt ext;
     ext.ext_start = start;
     ext.ext_end = end;
@@ -586,14 +741,10 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
                 break;
             }
         }
-        const size_t p = detect_leading_period(rev);
-        if (p > 0) {
-            size_t run_len = p;
-            while (run_len < rev.size()
-                   && toupper((unsigned char)rev[run_len])
-                          == toupper((unsigned char)rev[run_len - p])) {
-                ++run_len;
-            }
+        bool used_off = false;
+        const auto [p, run_len] = detect_leading_repeat(rev, &used_off);
+        const bool trigger_ok = !for_trigger || p == 1 || run_len >= (used_off ? 10 : 8);
+        if (p > 0 && trigger_ok) {
             // Pick the node containing the first non-repeat base (offset `run_len`).
             size_t stop_idx = 0;
             while (stop_idx + 1 < chain.size() && run_len >= node_end_off[stop_idx]) {
@@ -629,7 +780,25 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
                     }
                 }
             }
-            if (stop_idx > 0 && run_len < node_end_off[stop_idx]) {
+            while (stop_idx > 0 && snarl_bounds != nullptr
+                   && snarl_bounds->contains(graph.get_id(chain[stop_idx]))) {
+                const string anchor_seq = graph.get_sequence(chain[stop_idx]);
+                string interior_prefix;
+                for (size_t i = stop_idx; i > 0 && interior_prefix.size() < 16; --i) {
+                    interior_prefix += graph.get_sequence(chain[i - 1]);
+                }
+                if (boundary_ends_in_hp(anchor_seq, interior_prefix, true)
+                    || (p == 1 && run_len >= node_end_off[stop_idx - 1])) {
+                    --stop_idx;
+                } else {
+                    break;
+                }
+            }
+            const bool bounded_str_stop =
+                stop_idx > 0 && p >= 2 && snarl_bounds != nullptr
+                && snarl_bounds->contains(graph.get_id(chain[stop_idx]))
+                && node_end_off[stop_idx - 1] >= 4;
+            if (stop_idx > 0 && (run_len < node_end_off[stop_idx] || bounded_str_stop)) {
                 ext.ext_start = chain[stop_idx];
                 for (size_t i = stop_idx;; --i) {
                     ext.left_nodes.push_back(chain[i]);
@@ -709,14 +878,10 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
                 break;
             }
         }
-        const size_t p = detect_leading_period(fwd);
-        if (p > 0) {
-            size_t run_len = p;
-            while (run_len < fwd.size()
-                   && toupper((unsigned char)fwd[run_len])
-                          == toupper((unsigned char)fwd[run_len - p])) {
-                ++run_len;
-            }
+        bool used_off = false;
+        const auto [p, run_len] = detect_leading_repeat(fwd, &used_off);
+        const bool trigger_ok = !for_trigger || p == 1 || run_len >= (used_off ? 10 : 8);
+        if (p > 0 && trigger_ok) {
             size_t stop_idx = 0;
             while (stop_idx + 1 < chain.size() && run_len >= node_end_off[stop_idx]) {
                 ++stop_idx;
@@ -749,7 +914,25 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
                     }
                 }
             }
-            if (stop_idx > 0 && run_len < node_end_off[stop_idx]) {
+            while (stop_idx > 0 && snarl_bounds != nullptr
+                   && snarl_bounds->contains(graph.get_id(chain[stop_idx]))) {
+                const string anchor_seq = graph.get_sequence(chain[stop_idx]);
+                string interior_suffix;
+                for (size_t i = stop_idx; i > 0 && interior_suffix.size() < 16; --i) {
+                    interior_suffix = graph.get_sequence(chain[i - 1]) + interior_suffix;
+                }
+                if (boundary_ends_in_hp(anchor_seq, interior_suffix, false)
+                    || (p == 1 && run_len >= node_end_off[stop_idx - 1])) {
+                    --stop_idx;
+                } else {
+                    break;
+                }
+            }
+            const bool bounded_str_stop =
+                stop_idx > 0 && p >= 2 && snarl_bounds != nullptr
+                && snarl_bounds->contains(graph.get_id(chain[stop_idx]))
+                && node_end_off[stop_idx - 1] >= 4;
+            if (stop_idx > 0 && (run_len < node_end_off[stop_idx] || bounded_str_stop)) {
                 ext.ext_end = chain[stop_idx];
                 for (size_t i = 0; i <= stop_idx; ++i) {
                     ext.right_nodes.push_back(chain[i]);
@@ -840,7 +1023,7 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
 
 bool linear_repeat_extends(const HandleGraph& graph, handle_t start, handle_t end,
                            const unordered_set<nid_t>* snarl_bounds) {
-    return extend_linear_repeat_bounds(graph, start, end, 0, snarl_bounds).extended();
+    return extend_linear_repeat_bounds(graph, start, end, 0, snarl_bounds, 0, 0, true).extended();
 }
 
 vector<AlleleLikelihoodCalculator::SpanningRead> fetch_spanning_with_ext(

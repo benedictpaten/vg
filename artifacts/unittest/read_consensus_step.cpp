@@ -1741,5 +1741,247 @@ TEST_CASE("Boundary-gap widening refuses to stop inside a neighboring homopolyme
     }
 }
 
+TEST_CASE("read consensus repeat walk stops before adjacent snarl homopolymer bound",
+          "[read_consensus]") {
+    // Topology:
+    //   snarl 1 (1 -> 4): alleles 2=G, 3=T (with a consensus mismatch on node 5? No,
+    //   make reads differ inside snarl 1 via a 1-bp deletion in node 5's leading A?
+    //   Actually place a tandem repeat node 4 (AT)*4 before A-tract nodes 5(AAAA), 6(AAAA),
+    //   followed by adjacent snarl 2 (6 -> 9): alleles 7=A, 8=AA, 10=GTTT...
+    //   The repeat walk forward from node 4 must NOT adopt node 6 (snarl bound inside A-tract).
+    auto make_graph = [](bdsg::HashGraph& g) {
+        g.create_handle("CCGGTTAACCGGTTAACCG", 1);  // 19bp anchor
+        g.create_handle("G", 2);
+        g.create_handle("T", 3);
+        g.create_handle("ACACACAC", 4);             // snarl 1 end (period 2 repeat)
+        g.create_handle("GTAAAA", 5);               // non-repeat anchor into A-tract
+        g.create_handle("AAAA", 6);                 // snarl 2 start (HP bound!)
+        g.create_handle("A", 7);
+        g.create_handle("AA", 8);
+        g.create_handle("GCTTACCGGTTAACCGGTT", 9);  // snarl 2 end
+        g.create_edge(g.get_handle(1), g.get_handle(2));
+        g.create_edge(g.get_handle(1), g.get_handle(3));
+        g.create_edge(g.get_handle(2), g.get_handle(4));
+        g.create_edge(g.get_handle(3), g.get_handle(4));
+        g.create_edge(g.get_handle(4), g.get_handle(5));
+        g.create_edge(g.get_handle(5), g.get_handle(6));
+        g.create_edge(g.get_handle(6), g.get_handle(7));
+        g.create_edge(g.get_handle(6), g.get_handle(8));
+        g.create_edge(g.get_handle(7), g.get_handle(9));
+        g.create_edge(g.get_handle(8), g.get_handle(9));
+    };
+    bdsg::HashGraph g;
+    make_graph(g);
+    const vector<vector<nid_t>> panel = {
+        {1, 2, 4, 5, 6, 7, 9},
+        {1, 3, 4, 5, 6, 8, 9},
+        {1, 2, 4, 5, 6, 8, 9},
+        {1, 3, 4, 5, 6, 7, 9},
+    };
+    vector<Alignment> reads;
+    // 10 reads carrying an extra AC in node 4 (period-2 repeat) and matching panel at snarl 2.
+    for (int r = 0; r < 10; ++r) {
+        Alignment aln;
+        aln.set_name("r" + std::to_string(r));
+        const nid_t a1 = (r % 2 == 0) ? 2 : 3;
+        const nid_t a2 = (r % 2 == 0) ? 7 : 8;
+        const vector<nid_t> walk = {1, a1, 4, 5, 6, a2, 9};
+        string seq;
+        for (nid_t n : walk) {
+            const string ns = g.get_sequence(g.get_handle(n));
+            Mapping* m = aln.mutable_path()->add_mapping();
+            m->mutable_position()->set_node_id(n);
+            if (n == 4) {
+                Edit* e1 = m->add_edit();
+                e1->set_from_length(0);
+                e1->set_to_length(2);
+                e1->set_sequence("AC");
+                Edit* e2 = m->add_edit();
+                e2->set_from_length((int32_t)ns.size());
+                e2->set_to_length((int32_t)ns.size());
+                seq += "AC" + ns;
+            } else {
+                Edit* e = m->add_edit();
+                e->set_from_length((int32_t)ns.size());
+                e->set_to_length((int32_t)ns.size());
+                seq += ns;
+            }
+        }
+        aln.set_sequence(seq);
+        aln.set_mapping_quality(60);
+        reads.push_back(aln);
+    }
+    ReadConsensusOptions opts;
+    opts.enabled = true;
+    opts.consensus.method = ConsensusMethod::plegma;
+    opts.consensus.keep_homopolymer_lengths = false;
+    opts.consensus.homopolymer_min_run = 0;
+    const Called called = call_graph(make_graph, panel, reads, opts);
+    CAPTURE(called.report, called.records);
+    // Snarl 1 must NOT swallow node 6 (snarl 2's homopolymer bound).
+    for (const string& rec : called.records) {
+        const string id = field(rec, 2);
+        REQUIRE(id.find(">1>6") == string::npos);
+    }
+}
+
+TEST_CASE("read consensus widens across compound tandem repeat and long anchor node",
+          "[read_consensus]") {
+    // Models chr20:22756400 / chr20:6274299: a ~148 bp start bound ending in (TCTTC)* followed
+    // by a snarl and a compound (TCTTC)*(TCTCT)* tail ending in a unique anchor node.
+    const string prefix130 =
+        "GCTAGCATCGATCGATGCTAGCATCGATGCTAGCATCGATGCTAGCATCGATGCTAGCATCGATG"
+        "CTAGCATCGATGCTAGCATCGATGCTAGCATCGATGCTAGCATCGATGCTAGCATCGATGCTAGC";
+    const string start_seq = prefix130 + "TCTTCTCTTCTCTTCT";  // 146 bp ending in TCTTC repeat
+    auto make_graph = [&](bdsg::HashGraph& g) {
+        g.create_handle("AAACCCGGGTTTAAACCCGG", 1);
+        g.create_handle(start_seq, 2);
+        g.create_handle("TCTTC", 3);
+        g.create_handle("TCTTCTCTTC", 4);
+        g.create_handle("TCTTC", 5);
+        g.create_handle("TCTCTCTCT", 6);  // chained compound repeat tract
+        g.create_handle("CCGGAATTCCGGAATTCCGG", 7);
+        g.create_edge(g.get_handle(1), g.get_handle(2));
+        g.create_edge(g.get_handle(2), g.get_handle(3));
+        g.create_edge(g.get_handle(2), g.get_handle(4));
+        g.create_edge(g.get_handle(3), g.get_handle(5));
+        g.create_edge(g.get_handle(4), g.get_handle(5));
+        g.create_edge(g.get_handle(5), g.get_handle(6));
+        g.create_edge(g.get_handle(6), g.get_handle(7));
+    };
+    bdsg::HashGraph g;
+    make_graph(g);
+    const vector<vector<nid_t>> panel = {
+        {1, 2, 3, 5, 6, 7},
+        {1, 2, 4, 5, 6, 7},
+        {1, 2, 3, 5, 6, 7},
+        {1, 2, 4, 5, 6, 7},
+    };
+    vector<Alignment> reads;
+    // 10 reads carry an extra TCTTC inside node 5 (outside the original 2->5 snarl).
+    for (int r = 0; r < 10; ++r) {
+        Alignment aln;
+        aln.set_name("rc" + std::to_string(r));
+        const vector<nid_t> walk = {1, 2, (r % 2 == 0) ? 3 : 4, 5, 6, 7};
+        string seq;
+        for (nid_t n : walk) {
+            const string ns = g.get_sequence(g.get_handle(n));
+            Mapping* m = aln.mutable_path()->add_mapping();
+            m->mutable_position()->set_node_id(n);
+            if (n == 5) {
+                Edit* e1 = m->add_edit();
+                e1->set_from_length(0);
+                e1->set_to_length(5);
+                e1->set_sequence("TCTTC");
+                Edit* e2 = m->add_edit();
+                e2->set_from_length((int32_t)ns.size());
+                e2->set_to_length((int32_t)ns.size());
+                seq += "TCTTC" + ns;
+            } else {
+                Edit* e = m->add_edit();
+                e->set_from_length((int32_t)ns.size());
+                e->set_to_length((int32_t)ns.size());
+                seq += ns;
+            }
+        }
+        aln.set_sequence(seq);
+        aln.set_mapping_quality(60);
+        reads.push_back(aln);
+    }
+    ReadConsensusOptions opts;
+    opts.enabled = true;
+    opts.consensus.method = ConsensusMethod::plegma;
+    opts.consensus.keep_homopolymer_lengths = false;
+    opts.consensus.homopolymer_min_run = 0;
+    const Called called = call_graph(make_graph, panel, reads, opts);
+    CAPTURE(called.report, called.records);
+    bool found_cr = false;
+    for (const string& rec : called.records) {
+        if (field(rec, 7).find("CR") != string::npos) {
+            found_cr = true;
+        }
+    }
+    REQUIRE(found_cr);
+}
+
+TEST_CASE("read consensus allows bounded STR stop at adjacent snarl bound", "[read_consensus]") {
+    // Models chr20:1268564 / chr20:11072319: a period-4 (TCTT)* repeat runs from snarl 1's end
+    // straight into snarl 2's start bound without hitting a non-repeat base first.
+    auto make_graph = [](bdsg::HashGraph& g) {
+        g.create_handle("CCGGTTAACCGGTTAACCG", 1);
+        g.create_handle("TCTT", 2);
+        g.create_handle("TCTTTCTT", 3);
+        g.create_handle("TCTT", 4);
+        g.create_handle("TCTT", 5);
+        g.create_handle("TCTT", 6);  // snarl 2 start bound (still inside TCTT repeat!)
+        g.create_handle("G", 7);
+        g.create_handle("A", 8);
+        g.create_handle("TTGGCCAATTGGCCAATTG", 9);
+        g.create_edge(g.get_handle(1), g.get_handle(2));
+        g.create_edge(g.get_handle(1), g.get_handle(3));
+        g.create_edge(g.get_handle(2), g.get_handle(4));
+        g.create_edge(g.get_handle(3), g.get_handle(4));
+        g.create_edge(g.get_handle(4), g.get_handle(5));
+        g.create_edge(g.get_handle(5), g.get_handle(6));
+        g.create_edge(g.get_handle(6), g.get_handle(7));
+        g.create_edge(g.get_handle(6), g.get_handle(8));
+        g.create_edge(g.get_handle(7), g.get_handle(9));
+        g.create_edge(g.get_handle(8), g.get_handle(9));
+    };
+    bdsg::HashGraph g;
+    make_graph(g);
+    const vector<vector<nid_t>> panel = {
+        {1, 2, 4, 5, 6, 7, 9},
+        {1, 3, 4, 5, 6, 8, 9},
+        {1, 2, 4, 5, 6, 8, 9},
+        {1, 3, 4, 5, 6, 7, 9},
+    };
+    vector<Alignment> reads;
+    // 10 reads carry a +4 bp TCTT insertion shifted into linear node 5.
+    for (int r = 0; r < 10; ++r) {
+        Alignment aln;
+        aln.set_name("rs" + std::to_string(r));
+        const vector<nid_t> walk = {1, 2, 4, 5, 6, (r % 2 == 0) ? 7 : 8, 9};
+        string seq;
+        for (nid_t n : walk) {
+            const string ns = g.get_sequence(g.get_handle(n));
+            Mapping* m = aln.mutable_path()->add_mapping();
+            m->mutable_position()->set_node_id(n);
+            if (n == 5) {
+                Edit* e1 = m->add_edit();
+                e1->set_from_length(0);
+                e1->set_to_length(4);
+                e1->set_sequence("TCTT");
+                Edit* e2 = m->add_edit();
+                e2->set_from_length((int32_t)ns.size());
+                e2->set_to_length((int32_t)ns.size());
+                seq += "TCTT" + ns;
+            } else {
+                Edit* e = m->add_edit();
+                e->set_from_length((int32_t)ns.size());
+                e->set_to_length((int32_t)ns.size());
+                seq += ns;
+            }
+        }
+        aln.set_sequence(seq);
+        aln.set_mapping_quality(60);
+        reads.push_back(aln);
+    }
+    ReadConsensusOptions opts;
+    opts.enabled = true;
+    opts.consensus.method = ConsensusMethod::plegma;
+    opts.consensus.keep_homopolymer_lengths = false;
+    opts.consensus.homopolymer_min_run = 0;
+    const Called called = call_graph(make_graph, panel, reads, opts);
+    CAPTURE(called.report, called.records);
+    bool found_cr = false;
+    for (const string& rec : called.records) {
+        if (field(rec, 7).find("CR") != string::npos) {
+            found_cr = true;
+        }
+    }
+    REQUIRE(found_cr);
+}
+
 }
 }

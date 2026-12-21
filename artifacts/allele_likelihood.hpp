@@ -505,7 +505,7 @@ struct AlleleLikelihoodParams {
     shared_ptr<const HomopolymerModel> hp_model;
 
     /// Align spanning reads directly against allele sequences on short pure-panel indel snarls
-    /// (length-differing alleles up to 250 bp, <= 8 walks, non-HP sites).
+    /// (length-differing alleles up to 1500 bp, <= 16 walks, non-HP sites).
     bool align_panel_indels = false;
 
     /**
