@@ -18,7 +18,8 @@ namespace {
 struct LinearRepeatExt;
 LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t start,
                                             handle_t end, size_t min_flank,
-                                            const unordered_set<nid_t>* snarl_bounds);
+                                            const unordered_set<nid_t>* snarl_bounds,
+                                            size_t start_gap = 0, size_t end_gap = 0);
 bool linear_repeat_extends(const HandleGraph& graph, handle_t start, handle_t end,
                            const unordered_set<nid_t>* snarl_bounds);
 }  // namespace
@@ -96,7 +97,8 @@ ReadConsensusStep::Alone ReadConsensusStep::measure(const Parts& parts,
     alone.can_disagree = alone.signal >= options.min_gain;
     if (!alone.can_disagree && options.consensus.method == ConsensusMethod::plegma
         && !options.consensus.keep_homopolymer_lengths) {
-        if (spans.start_gap >= 2 || spans.end_gap >= 2) {
+        if (alone.signal >= std::min(options.min_gain, 2.0)
+            || spans.start_gap >= 2 || spans.end_gap >= 2) {
             alone.can_disagree = true;
         } else if (site.placement.level == 0) {
             const unordered_set<nid_t>* bounds = snarl_bounds.empty() ? nullptr : &snarl_bounds;
@@ -349,6 +351,9 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
                         sig[i] = std::max(sig[i], threshold);
                         sig[next[i]] = std::max(sig[next[i]], threshold);
                     }
+                } else if (gap >= 2 && bases_after[i] <= 120) {
+                    sig[i] = std::max(sig[i], threshold);
+                    sig[next[i]] = std::max(sig[next[i]], threshold);
                 }
             }
         }
@@ -485,7 +490,8 @@ size_t detect_leading_period(const string& s) {
 
 LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t start,
                                             handle_t end, size_t min_flank,
-                                            const unordered_set<nid_t>* snarl_bounds) {
+                                            const unordered_set<nid_t>* snarl_bounds,
+                                            size_t start_gap, size_t end_gap) {
     LinearRepeatExt ext;
     ext.ext_start = start;
     ext.ext_end = end;
@@ -601,6 +607,15 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
             }
         }
     }
+    if (ext.left_nodes.empty() && start_gap >= 2 && graph.get_length(start) <= kMaxAnchorNodeLen) {
+        handle_t prev;
+        if (step_prev(start, prev) && prev != start && prev != end) {
+            ext.ext_start = prev;
+            ext.left_nodes = {prev, start};
+            ext.left_seq = graph.get_sequence(start);
+            ext.ext_before = graph.get_sequence(prev);
+        }
+    }
 
     // Walk forwards from `end` along unique linear nodes.
     {
@@ -673,6 +688,15 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
                 }
                 ext.ext_after = graph.get_sequence(ext.ext_end);
             }
+        }
+    }
+    if (ext.right_nodes.empty() && end_gap >= 2 && graph.get_length(end) <= kMaxAnchorNodeLen) {
+        handle_t next;
+        if (step_next(end, next) && next != start && next != end) {
+            ext.ext_end = next;
+            ext.right_nodes = {end, next};
+            ext.right_seq = graph.get_sequence(end);
+            ext.ext_after = graph.get_sequence(next);
         }
     }
 
@@ -1249,7 +1273,9 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
     if (allow_ext) {
         const unordered_set<nid_t>* bounds = snarl_bounds.empty() ? nullptr : &snarl_bounds;
         ext = extend_linear_repeat_bounds(*parts.graph, orig_start, orig_end,
-                                          options.consensus.plegma_flank, bounds);
+                                          options.consensus.plegma_flank, bounds,
+                                          first_site.score->spans.start_gap,
+                                          last_site.score->spans.end_gap);
         if (ext.extended() && ext.ext_start != ext.ext_end
             && ext.ext_start != orig_end && ext.ext_end != orig_start
             && on_ref_path(ext.ext_start) && on_ref_path(ext.ext_end)
