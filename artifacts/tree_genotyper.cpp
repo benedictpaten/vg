@@ -605,9 +605,11 @@ bool TreeGenotyper::regenotype(StagedSite& site, size_t first_added) const {
 
 optional<StagedSite> TreeGenotyper::merged_site(const StagedSite& first, const StagedSite& last,
                                                 CandidateAlleles alleles,
-                                                size_t first_added) const {
-    const handle_t start = parts.sites->get_site_start(first.net);
-    const handle_t end = parts.sites->get_site_end(last.net);
+                                                size_t first_added,
+                                                optional<handle_t> start_override,
+                                                optional<handle_t> end_override) const {
+    const handle_t start = start_override.value_or(parts.sites->get_site_start(first.net));
+    const handle_t end = end_override.value_or(parts.sites->get_site_end(last.net));
     optional<StagedSite> site(std::in_place);
     site->id = parts.site_id(start, end);
     site->record_key = record_key_of(site->id);

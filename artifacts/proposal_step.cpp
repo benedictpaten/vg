@@ -37,6 +37,9 @@ static optional<string> walk_interior(const HandleGraph& graph, const Traversal&
 optional<Traversal> join_walks(const vector<StagedSite*>& sites, const SiteRun& run,
                                const function<optional<int>(const StagedSite&)>& pick) {
     optional<Traversal> walk(std::in_place);
+    if (run.left_nodes.size() >= 2) {
+        walk->insert(walk->end(), run.left_nodes.begin(), run.left_nodes.end() - 1);
+    }
     for (size_t m = 0; m < run.members.size(); ++m) {
         const StagedSite& member = *sites[run.members[m]];
         const optional<int> allele = pick(member);
@@ -49,6 +52,9 @@ optional<Traversal> join_walks(const vector<StagedSite*>& sites, const SiteRun& 
             walk->insert(walk->end(), run.junctions[m - 1].begin() + 1, run.junctions[m - 1].end());
         }
         walk->insert(walk->end(), part.begin() + (m > 0 ? 1 : 0), part.end());
+    }
+    if (run.right_nodes.size() >= 2) {
+        walk->insert(walk->end(), run.right_nodes.begin() + 1, run.right_nodes.end());
     }
     return walk;
 }
@@ -97,33 +103,44 @@ bool edits_between(const HandleGraph& graph, const PhaseTable& phases,
                    const unordered_map<nid_t, vector<const StagedSite*>>& edits_on,
                    const SiteRun& run, vector<size_t>& found, size_t* unphased) {
     bool changed = false;
-    for (const vector<handle_t>& junction : run.junctions) {
-        for (const handle_t& node : junction) {
-            const auto on_node = edits_on.find(graph.get_id(node));
-            if (on_node == edits_on.end()) {
-                continue;
-            }
-            for (const StagedSite* edit : on_node->second) {
-                vector<int> carried = edit->genotype;
-                if (const LinkageCollector::PhaseCall* phase = phases.rendered(edit->record_key)) {
-                    carried = {phase->trav_first};
-                    if (phase->ploidy != 1) {
-                        carried.push_back(phase->trav_second);
-                    }
+    auto scan_node = [&](const handle_t& node, bool block_called) {
+        const auto on_node = edits_on.find(graph.get_id(node));
+        if (on_node == edits_on.end()) {
+            return;
+        }
+        for (const StagedSite* edit : on_node->second) {
+            vector<int> carried = edit->genotype;
+            if (const LinkageCollector::PhaseCall* phase = phases.rendered(edit->record_key)) {
+                carried = {phase->trav_first};
+                if (phase->ploidy != 1) {
+                    carried.push_back(phase->trav_second);
                 }
-                const bool called = std::ranges::any_of(carried, [&](int allele) {
-                    return allele != edit->alleles.ref_allele;
-                });
+            }
+            const bool called = std::ranges::any_of(carried, [&](int allele) {
+                return allele != edit->alleles.ref_allele;
+            });
+            if (block_called) {
                 changed = changed || called;
-                if (std::ranges::find(found, edit->record_key) == found.end()) {
-                    found.push_back(edit->record_key);
-                    if (unphased != nullptr && called
-                        && phases.rendered(edit->record_key) == nullptr) {
-                        ++*unphased;
-                    }
+            }
+            if (std::ranges::find(found, edit->record_key) == found.end()) {
+                found.push_back(edit->record_key);
+                if (unphased != nullptr && called
+                    && phases.rendered(edit->record_key) == nullptr) {
+                    ++*unphased;
                 }
             }
         }
+    };
+    for (const vector<handle_t>& junction : run.junctions) {
+        for (const handle_t& node : junction) {
+            scan_node(node, true);
+        }
+    }
+    for (size_t i = 1; i < run.left_nodes.size(); ++i) {
+        scan_node(run.left_nodes[i], false);
+    }
+    for (size_t i = 0; i + 1 < run.right_nodes.size(); ++i) {
+        scan_node(run.right_nodes[i], false);
     }
     return changed;
 }
@@ -248,12 +265,16 @@ void ProposalStep::build_site(const Parts& parts, const AlleleSplicer& splicer,
     for (const AlleleProposal& proposal : proposed.proposals) {
         enter(proposal, true);
     }
-    if (across.walks.size() == first_proposal) {
+    if (across.walks.size() == first_proposal && !run.extended()) {
         // Each proposal is what a strand is called as, or the reference.
         return;
     }
+    const optional<handle_t> start_override =
+        run.left_nodes.size() >= 2 ? optional<handle_t>(run.left_nodes.front()) : std::nullopt;
+    const optional<handle_t> end_override =
+        run.right_nodes.size() >= 2 ? optional<handle_t>(run.right_nodes.back()) : std::nullopt;
     proposed.site = parts.tree_genotyper->merged_site(first, last, std::move(across),
-                                                      first_proposal);
+                                                      first_proposal, start_override, end_override);
     if (proposed.site) {
         // The proposals of one site come from one proposer.
         (assembled ? proposed.site->first_assembled_allele
@@ -318,6 +339,28 @@ void ProposalStep::spell_called(const Parts& parts, const AlleleSplicer& splicer
             }
             if (crosses[strand]) {
                 called[strand] += junction + *interior;
+            }
+        }
+    }
+    if (run.left_nodes.size() >= 2) {
+        string left_seq;
+        for (size_t i = 1; i < run.left_nodes.size(); ++i) {
+            left_seq += graph.get_sequence(run.left_nodes[i]);
+        }
+        for (int strand = 0; strand < 2; ++strand) {
+            if (crosses[strand]) {
+                called[strand].insert(0, left_seq);
+            }
+        }
+    }
+    if (run.right_nodes.size() >= 2) {
+        string right_seq;
+        for (size_t i = 0; i + 1 < run.right_nodes.size(); ++i) {
+            right_seq += graph.get_sequence(run.right_nodes[i]);
+        }
+        for (int strand = 0; strand < 2; ++strand) {
+            if (crosses[strand]) {
+                called[strand] += right_seq;
             }
         }
     }
@@ -636,7 +679,11 @@ void ProposalStep::report(ostream& out, const ReadConsensusCounts& proposed) con
         << " of them called with a consensus allele; consensus alleles: " << counted.threaded
         << " as a walk with changes, " << counted.unspelled
         << " as bases where a strand has no walk across the site; left alone: " << proposed.over_cap
-        << " snarls over a limit of the scorer" << endl;
+        << " snarls over a limit of the scorer";
+    if (proposed.deep_tail_edits > 0) {
+        out << "; deep tail edits: " << proposed.deep_tail_edits;
+    }
+    out << endl;
 }
 
 size_t ProposalStep::commit(const Parts& parts, const vector<StagedSite*>& sites,
