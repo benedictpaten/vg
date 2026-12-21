@@ -46,6 +46,7 @@ struct LargeIndelParams {
     uint32_t min_clip = 20;
 };
 
+class HomopolymerModel;
 struct EditCallBar;
 
 /// The floors a candidate must pass to be kept, which are lower than the call bar.
@@ -159,6 +160,13 @@ struct EditCallBar {
     /// No indel is called whose tract starts with a run of this many of one base or more; 0 for
     /// no limit, and 1 calls no indel.
     uint32_t indel_max_homopolymer = 0;
+    /// Optional empirical homopolymer error model (nullptr on ONT or when --hp-model is unset).
+    /// When set, pure HP indels diluted below `indel_min_fraction` by stutter / -1bp bias are
+    /// admitted if `hp_indel_llr(candidate, *hp_model) >= hp_min_llr`.
+    const HomopolymerModel* hp_model = nullptr;
+    /// Minimum natural-log likelihood ratio (vs homozygous REF) for `hp_model` to rescue a
+    /// diluted pure homopolymer indel candidate.
+    double hp_min_llr = 3.0;
 
     /// Lower each fewest-fragments floor to what a sample read at `coverage`, both copies of a
     /// diploid region together, can show: a floor K with fraction F becomes
@@ -187,10 +195,16 @@ struct EditCallBar {
             return true;
         }
         if (candidate.is_indel()) {
-            return candidate.alt_fragments >= indel_min_alt_fragments
-                   && candidate.fraction() >= indel_min_fraction
-                   && (indel_max_homopolymer == 0
-                       || candidate.homopolymer < indel_max_homopolymer);
+            if (candidate.alt_fragments < indel_min_alt_fragments) {
+                return false;
+            }
+            if (indel_max_homopolymer != 0 && candidate.homopolymer >= indel_max_homopolymer) {
+                return false;
+            }
+            if (candidate.fraction() >= indel_min_fraction) {
+                return true;
+            }
+            return hp_model != nullptr && hp_admits_indel(candidate);
         }
         return candidate.alt_fragments >= min_alt_fragments
                && candidate.fraction() >= min_fraction;
@@ -201,7 +215,22 @@ struct EditCallBar {
     /// pgphase's Poisson/binomial foreign-copy count test).
     bool fails_foreign_copy_depth_gate(double depth_ratio, int ref_reads, int alt_reads,
                                        double expected_depth) const;
+
+    /// Return true if `hp_model` rescues `candidate` (a pure HP indel whose raw fraction is
+    /// diluted below `indel_min_fraction` by stutter or -1bp bias).
+    bool hp_admits_indel(const EditCandidate& candidate) const;
 };
+
+/// Return true if `candidate` is a pure homopolymer indel (all bases in `sequence` are the same
+/// A/C/G/T base, case-insensitive) on a run of length at least 2.
+bool is_pure_hp_indel(const EditCandidate& candidate);
+
+/// Compute the natural-log likelihood ratio favoring a heterozygous `(n_ref, n_alt)` or
+/// homozygous `(n_alt, n_alt)` homopolymer indel over homozygous reference `(n_ref, n_ref)` under
+/// `model`, using `candidate.alt_fragments` and `candidate.ref_fragments` with unknown flanks and
+/// strand-averaged probabilities. Returns 0.0 if `candidate` is not a pure HP indel covered by
+/// `model`.
+double hp_indel_llr(const EditCandidate& candidate, const HomopolymerModel& model);
 
 /// Significance threshold for Poisson/binomial foreign-copy tests (pgphase union_gates.mojo).
 inline constexpr double kForeignCopyAlpha = 1e-3;

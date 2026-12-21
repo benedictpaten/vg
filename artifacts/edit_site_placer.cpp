@@ -15,22 +15,170 @@ EditOutcome unplaced_outcome(const EditCandidate& c, const string& why) {
     return outcome;
 }
 
+static bool hp_indel_touches_branch(const HandleGraph& graph, const EditCandidate& c);
+static bool str_indel_touches_branch(const HandleGraph& graph, const EditCandidate& c);
+
+/// Merge 2+ admitted indels anchored at the same `(node, offset)` into a single multi-allelic
+/// 'M' candidate whose `sequence` starts at the anchor base. Returns false if walks are
+/// incompatible, a member touches a branching repeat snarl, or fewer than 2 distinct ALTs remain.
+static bool merge_anchor_indels(const HandleGraph& graph, const vector<EditCandidate>& indels,
+                                EditCandidate& out) {
+    if (indels.size() < 2) {
+        return false;
+    }
+    const nid_t node = indels.front().node;
+    const uint32_t offset = indels.front().offset;
+    const vector<nid_t>* longest_walk = &indels.front().walk;
+    size_t max_del = 0;
+    for (const EditCandidate& c : indels) {
+        if (!c.is_indel() || c.node != node || c.offset != offset || c.walk.empty()
+            || c.walk.front() != node) {
+            return false;
+        }
+        if (hp_indel_touches_branch(graph, c) || str_indel_touches_branch(graph, c)) {
+            return false;
+        }
+        if (c.walk.size() > longest_walk->size()) {
+            longest_walk = &c.walk;
+        }
+        if (c.kind == 'D') {
+            max_del = std::max(max_del, c.sequence.size());
+        }
+    }
+    for (const EditCandidate& c : indels) {
+        if (!std::equal(c.walk.begin(), c.walk.end(), longest_walk->begin())) {
+            return false;
+        }
+    }
+    string walk_seq;
+    for (nid_t id : *longest_walk) {
+        if (!graph.has_node(id)) {
+            return false;
+        }
+        walk_seq += graph.get_sequence(graph.get_handle(id));
+    }
+    for (char& ch : walk_seq) {
+        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    }
+    const size_t span = max_del + 1;
+    if ((size_t)offset + span > walk_seq.size()) {
+        return false;
+    }
+    const string ref_seq = walk_seq.substr(offset, span);
+    const char anchor = ref_seq[0];
+    vector<string> alts;
+    alts.reserve(indels.size());
+    uint32_t alt_sum = 0;
+    uint32_t ref_min = indels.front().ref_fragments;
+    uint32_t total_max = 0;
+    uint32_t disc_max = 0;
+    uint32_t max_hp = 0;
+    double mapq_sum = 0.0;
+    for (const EditCandidate& c : indels) {
+        string seq_up = c.sequence;
+        for (char& ch : seq_up) {
+            ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        }
+        string alt;
+        if (c.kind == 'I') {
+            alt = string(1, anchor) + seq_up + ref_seq.substr(1);
+        } else {
+            if (seq_up.size() > max_del) {
+                return false;
+            }
+            alt = string(1, anchor) + ref_seq.substr(1 + seq_up.size());
+        }
+        if (alt != ref_seq && std::find(alts.begin(), alts.end(), alt) == alts.end()) {
+            alts.push_back(std::move(alt));
+        }
+        alt_sum += c.alt_fragments;
+        ref_min = std::min(ref_min, c.ref_fragments);
+        total_max = std::max(total_max, c.alt_fragments + c.ref_fragments + c.other_fragments);
+        disc_max = std::max(disc_max, c.discordant_fragments);
+        max_hp = std::max(max_hp, c.homopolymer);
+        mapq_sum += (double)c.mean_alt_mapq * (double)c.alt_fragments;
+    }
+    if (alts.size() < 2) {
+        return false;
+    }
+    out = EditCandidate{};
+    out.node = node;
+    out.offset = offset;
+    out.ref = anchor;
+    out.alt = 0;
+    out.kind = 'M';
+    out.sequence = ref_seq;
+    out.alts = std::move(alts);
+    out.walk = *longest_walk;
+    out.span = static_cast<uint32_t>(span);
+    out.homopolymer = max_hp;
+    out.alt_fragments = alt_sum;
+    out.ref_fragments = ref_min;
+    out.other_fragments = total_max > alt_sum + ref_min ? total_max - alt_sum - ref_min : 0;
+    out.discordant_fragments = disc_max;
+    out.mean_alt_mapq = alt_sum == 0 ? 0.0f : static_cast<float>(mapq_sum / (double)alt_sum);
+    return true;
+}
+
 vector<EditCandidate> EditSitePlacer::admitted(const vector<EditCandidate>& candidates) const {
-    // The candidates of each base, substitutions and indels separately, are consecutive. Keep one
-    // of each.
+    // The candidates of each base, substitutions and indels separately, are consecutive.
+    // On ONT (suppress_branch_hp_edits == false), keep one candidate per (node, offset, is_indel).
+    // On HiFi (--hp-model, suppress_branch_hp_edits == true), merge the top 2 admitted indels at
+    // the same anchor into a multi-allelic 'M' candidate so compound hets (1|2) are preserved.
     vector<EditCandidate> chosen;
-    for (const EditCandidate& c : candidates) {
-        if (!bar.admits(c)) {
+    size_t i = 0;
+    while (i < candidates.size()) {
+        if (!bar.admits(candidates[i])) {
+            ++i;
             continue;
         }
-        if (!chosen.empty() && chosen.back().node == c.node && chosen.back().offset == c.offset
-            && chosen.back().is_indel() == c.is_indel()) {
-            if (c.alt_fragments > chosen.back().alt_fragments) {
-                chosen.back() = c;
+        const nid_t node = candidates[i].node;
+        const uint32_t offset = candidates[i].offset;
+        const bool is_indel = candidates[i].is_indel();
+        vector<EditCandidate> group;
+        group.push_back(candidates[i]);
+        size_t j = i + 1;
+        while (j < candidates.size() && candidates[j].node == node
+               && candidates[j].offset == offset && candidates[j].is_indel() == is_indel) {
+            if (bar.admits(candidates[j])) {
+                group.push_back(candidates[j]);
+            }
+            ++j;
+        }
+        i = j;
+        if (is_indel && parts.suppress_branch_hp_edits && parts.graph != nullptr
+            && group.size() >= 2) {
+            std::stable_sort(group.begin(), group.end(),
+                             [](const EditCandidate& a, const EditCandidate& b) {
+                                 if (a.alt_fragments != b.alt_fragments) {
+                                     return a.alt_fragments > b.alt_fragments;
+                                 }
+                                 if (a.fraction() != b.fraction()) {
+                                     return a.fraction() > b.fraction();
+                                 }
+                                 if (a.kind != b.kind) {
+                                     return a.kind < b.kind;
+                                 }
+                                 return a.sequence < b.sequence;
+                             });
+            if (group.size() > 2) {
+                group.resize(2);
+            }
+            EditCandidate merged;
+            if (merge_anchor_indels(*parts.graph, group, merged)) {
+                chosen.push_back(std::move(merged));
+            } else {
+                chosen.push_back(std::move(group.front()));
             }
             continue;
         }
-        chosen.push_back(c);
+        EditCandidate best = std::move(group.front());
+        for (size_t k = 1; k < group.size(); ++k) {
+            if (group[k].alt_fragments > best.alt_fragments) {
+                best = std::move(group[k]);
+            }
+        }
+        chosen.push_back(std::move(best));
     }
     return chosen;
 }

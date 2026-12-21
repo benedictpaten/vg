@@ -250,5 +250,106 @@ TEST_CASE("STR insertion touching an unrelated SNP bubble is preserved",
     REQUIRE(run_free_edits(g, {str_ins}, true, &outcomes).size() == 1);
 }
 
+
+TEST_CASE("Compound-het STR insertions at one anchor merge when HiFi-gated",
+          "[edit_site_placer]") {
+    // Pattern of chr20:23744631 T -> TAC,TACACAC (1|2) along a linear CA repeat.
+    bdsg::HashGraph g;
+    g.create_handle("GGGTGATCCT", 1);
+    g.create_handle("CACACACACACACACACTTT", 2);
+    g.create_edge(g.get_handle(1), g.get_handle(2));
+
+    EditCandidate ins2 = make_indel(1, 9, 'I', "AC", {1, 2});
+    ins2.ref = 'T';
+    ins2.alt_fragments = 24;
+    ins2.ref_fragments = 2;
+    ins2.other_fragments = 24;
+    ins2.homopolymer = 1;
+
+    EditCandidate ins6 = make_indel(1, 9, 'I', "ACACAC", {1, 2});
+    ins6.ref = 'T';
+    ins6.alt_fragments = 24;
+    ins6.ref_fragments = 2;
+    ins6.other_fragments = 24;
+    ins6.homopolymer = 1;
+
+    // ONT (suppress_branch_hp_edits = false): keeps only one indel candidate.
+    vector<EditOutcome> outcomes;
+    const auto ont_placed = run_free_edits(g, {ins2, ins6}, false, &outcomes);
+    REQUIRE(ont_placed.size() == 1);
+    REQUIRE(ont_placed[0].candidate.kind == 'I');
+
+    // HiFi (suppress_branch_hp_edits = true): merges both into a single multi-allelic 'M' site.
+    const auto hifi_placed = run_free_edits(g, {ins2, ins6}, true, &outcomes);
+    REQUIRE(hifi_placed.size() == 1);
+    REQUIRE(hifi_placed[0].candidate.kind == 'M');
+    REQUIRE(hifi_placed[0].candidate.sequence == "T");
+    REQUIRE(hifi_placed[0].candidate.alts == vector<string>{"TAC", "TACACAC"});
+    REQUIRE(hifi_placed[0].alleles.sequence(g, 0) == "GGGTGATCCTCACACACACACACACACTTT");
+    REQUIRE(hifi_placed[0].alleles.sequence(g, 1) == "GGGTGATCCTACCACACACACACACACACTTT");
+    REQUIRE(hifi_placed[0].alleles.sequence(g, 2) == "GGGTGATCCTACACACCACACACACACACACACTTT");
+}
+
+TEST_CASE("Compound-het +1bp/-1bp HP and -2bp/-4bp STR indels merge into multi-allelic sites",
+          "[edit_site_placer]") {
+    SECTION("chr20:34626083 pattern: CA -> CAA,C (+1bp ins and -1bp del)") {
+        bdsg::HashGraph g;
+        g.create_handle("GAGACTCCGTCTC", 1);
+        g.create_handle("AAAAAAAAAAAAAAA", 2);
+        g.create_edge(g.get_handle(1), g.get_handle(2));
+
+        EditCandidate ins1 = make_indel(1, 12, 'I', "A", {1, 2});
+        ins1.alt_fragments = 21;
+        ins1.ref_fragments = 5;
+        ins1.other_fragments = 18;
+        ins1.homopolymer = 15;
+
+        EditCandidate del1 = make_indel(1, 12, 'D', "A", {1, 2});
+        del1.alt_fragments = 18;
+        del1.ref_fragments = 5;
+        del1.other_fragments = 21;
+        del1.homopolymer = 15;
+
+        vector<EditOutcome> outcomes;
+        const auto placed = run_free_edits(g, {del1, ins1}, true, &outcomes);
+        REQUIRE(placed.size() == 1);
+        REQUIRE(placed[0].candidate.kind == 'M');
+        REQUIRE(placed[0].candidate.sequence == "CA");
+        REQUIRE(placed[0].candidate.alts == vector<string>{"CAA", "C"});
+    }
+
+    SECTION("chr20:37565520 pattern: CCACA -> CCA,C (-2bp and -4bp del) capped at top 2") {
+        bdsg::HashGraph g;
+        g.create_handle("ATCATC", 1);
+        g.create_handle("CACACACACACACTTT", 2);
+        g.create_edge(g.get_handle(1), g.get_handle(2));
+
+        EditCandidate del2 = make_indel(1, 5, 'D', "CA", {1, 2});
+        del2.alt_fragments = 27;
+        del2.ref_fragments = 3;
+        del2.other_fragments = 30;
+        del2.homopolymer = 1;
+
+        EditCandidate del4 = make_indel(1, 5, 'D', "CACA", {1, 2});
+        del4.alt_fragments = 30;
+        del4.ref_fragments = 3;
+        del4.other_fragments = 27;
+        del4.homopolymer = 1;
+
+        EditCandidate del6 = make_indel(1, 5, 'D', "CACACA", {1, 2});
+        del6.alt_fragments = 8;
+        del6.ref_fragments = 3;
+        del6.other_fragments = 57;
+        del6.homopolymer = 1;
+
+        vector<EditOutcome> outcomes;
+        const auto placed = run_free_edits(g, {del2, del4, del6}, true, &outcomes);
+        REQUIRE(placed.size() == 1);
+        REQUIRE(placed[0].candidate.kind == 'M');
+        REQUIRE(placed[0].candidate.sequence == "CCACA");
+        REQUIRE(placed[0].candidate.alts == vector<string>{"C", "CCA"});
+    }
+}
+
 }  // namespace unittest
 }  // namespace vg

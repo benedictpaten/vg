@@ -15,6 +15,9 @@
 
 #include "../../src/unittest/catch.hpp"
 #include "../../src/alignment.hpp"
+#include <cstdio>
+#include <fstream>
+#include "../hp_likelihood.hpp"
 #include "../limit_counts.hpp"
 #include "../off_panel.hpp"
 #include "../site_values.hpp"
@@ -471,6 +474,151 @@ TEST_CASE("Foreign-copy Poisson/binomial counts and depth-anomaly gate", "[off_p
         bar.collapsed_depth_ratio = 0.0;
         REQUIRE(!bar.fails_foreign_copy_depth_gate(2.0, 80, 20, 50.0));
     }
+}
+
+
+TEST_CASE("HP-model off-panel discovery rescues stutter-diluted +1bp HPs without ONT changes",
+          "[off_panel]") {
+    // Write a minimal shasta2 CSV matching HiFi Revio T homopolymer rates around n=27,28.
+    const string csv_path = "/tmp/vg_test_off_panel_hp_model.csv";
+    {
+        ofstream out(csv_path);
+        out << "base,strand,left,right,n,m,count,probability,logProbabilityDb\n";
+        for (int strand : {0, 1}) {
+            out << "T," << strand << ",*,*,27,26,348,0.348,-4.58\n";
+            out << "T," << strand << ",*,*,27,27,433,0.433,-3.63\n";
+            out << "T," << strand << ",*,*,27,28,128,0.128,-8.93\n";
+            out << "T," << strand << ",*,*,28,26,67,0.067,-11.74\n";
+            out << "T," << strand << ",*,*,28,27,304,0.304,-5.17\n";
+            out << "T," << strand << ",*,*,28,28,405,0.405,-3.93\n";
+        }
+    }
+    string err;
+    shared_ptr<const HomopolymerModel> model = HomopolymerModel::load(csv_path, err);
+    std::remove(csv_path.c_str());
+    REQUIRE(model != nullptr);
+    REQUIRE(err.empty());
+
+    // Pure HP indel predicate rejects STRs, SNVs, and runs < 2.
+    EditCandidate ins_hp;
+    ins_hp.node = 1;
+    ins_hp.offset = 0;
+    ins_hp.kind = 'I';
+    ins_hp.sequence = "T";
+    ins_hp.homopolymer = 27;
+    REQUIRE(is_pure_hp_indel(ins_hp));
+
+    EditCandidate str_cand = ins_hp;
+    str_cand.sequence = "CA";
+    REQUIRE(!is_pure_hp_indel(str_cand));
+
+    EditCandidate snv_cand = ins_hp;
+    snv_cand.kind = 'S';
+    REQUIRE(!is_pure_hp_indel(snv_cand));
+
+    // Diluted +1bp het on 27bp T run: alt=14, ref=27, other=32 -> fraction = 14/73 = 0.192 < 0.20.
+    ins_hp.alt_fragments = 14;
+    ins_hp.ref_fragments = 27;
+    ins_hp.other_fragments = 32;
+    REQUIRE(ins_hp.fraction() < 0.20);
+    const double llr_het = hp_indel_llr(ins_hp, *model);
+    REQUIRE(llr_het > 5.0);
+
+    EditCallBar bar;
+    bar.indel_min_alt_fragments = 4;
+    bar.indel_min_fraction = 0.20;
+    bar.indel_max_homopolymer = 0;
+    // Without hp_model (ONT / default), the diluted candidate is rejected.
+    REQUIRE(!bar.admits(ins_hp));
+
+    // With hp_model enabled (HiFi), the strongly supported +1bp het is admitted.
+    bar.hp_model = model.get();
+    bar.hp_min_llr = 3.0;
+    REQUIRE(bar.admits(ins_hp));
+
+    // Typical hom-ref noise (9 alt, 32 ref, 32 other) has low LLR and is NOT rescued.
+    EditCandidate noise_hp = ins_hp;
+    noise_hp.alt_fragments = 9;
+    noise_hp.ref_fragments = 32;
+    noise_hp.other_fragments = 32;
+    REQUIRE(hp_indel_llr(noise_hp, *model) < 3.0);
+    REQUIRE(!bar.admits(noise_hp));
+
+    // count_edits also rescues the stutter-diluted +1bp HP when params.bar->hp_model is set,
+    // and leaves it dropped when hp_model is nullptr.
+    bdsg::HashGraph g;
+    const string t27(27, 'T');
+    const string full = "ACGA" + t27 + "CGTA";
+    g.create_handle(full, 1);
+    vector<Alignment> reads;
+    auto make_read = [&](const string& name, int delta) {
+        Alignment aln;
+        aln.set_name(name);
+        aln.set_mapping_quality(60);
+        Mapping* m = aln.mutable_path()->add_mapping();
+        m->mutable_position()->set_node_id(1);
+        m->mutable_position()->set_offset(0);
+        if (delta == 0) {
+            Edit* e = m->add_edit();
+            e->set_from_length(full.size());
+            e->set_to_length(full.size());
+            aln.set_sequence(full);
+        } else if (delta > 0) {
+            Edit* e1 = m->add_edit();
+            e1->set_from_length(4);
+            e1->set_to_length(4);
+            Edit* e2 = m->add_edit();
+            e2->set_from_length(0);
+            e2->set_to_length(delta);
+            e2->set_sequence(string(delta, 'T'));
+            Edit* e3 = m->add_edit();
+            e3->set_from_length(full.size() - 4);
+            e3->set_to_length(full.size() - 4);
+            aln.set_sequence(full.substr(0, 4) + string(delta, 'T') + full.substr(4));
+        } else {
+            const int d = -delta;
+            Edit* e1 = m->add_edit();
+            e1->set_from_length(4);
+            e1->set_to_length(4);
+            Edit* e2 = m->add_edit();
+            e2->set_from_length(d);
+            e2->set_to_length(0);
+            Edit* e3 = m->add_edit();
+            e3->set_from_length(full.size() - 4 - d);
+            e3->set_to_length(full.size() - 4 - d);
+            aln.set_sequence(full.substr(0, 4) + full.substr(4 + d));
+        }
+        return aln;
+    };
+    int rid = 0;
+    for (int i = 0; i < 14; ++i) reads.push_back(make_read("alt" + to_string(rid++), 1));
+    for (int i = 0; i < 27; ++i) reads.push_back(make_read("ref" + to_string(rid++), 0));
+    for (int i = 0; i < 32; ++i) reads.push_back(make_read("oth" + to_string(rid++), -1));
+
+    auto each_read = [&](const function<void(const Alignment&)>& visit) {
+        for (const Alignment& a : reads) visit(a);
+    };
+    EditCountParams params;
+    params.min_fraction = 0.20;
+    EditCallBar no_hp_bar = bar;
+    no_hp_bar.hp_model = nullptr;
+    params.bar = &no_hp_bar;
+    // Without hp_model, the +1bp indel (14/73 = 0.192 < 0.20) is dropped.
+    const auto without_hp = count_edits(g, each_read, [](nid_t) { return true; }, params);
+    REQUIRE(std::ranges::none_of(without_hp, [](const EditCandidate& c) {
+        return c.kind == 'I' && c.sequence == "T";
+    }));
+    // With hp_model, the +1bp indel is rescued with full counts.
+    params.bar = &bar;
+    const auto with_hp = count_edits(g, each_read, [](nid_t) { return true; }, params);
+    auto it = std::ranges::find_if(with_hp, [](const EditCandidate& c) {
+        return c.kind == 'I' && c.sequence == "T";
+    });
+    REQUIRE(it != with_hp.end());
+    REQUIRE(it->alt_fragments == 14);
+    REQUIRE(it->ref_fragments == 27);
+    REQUIRE(it->other_fragments == 32);
+    REQUIRE(it->homopolymer == 27);
 }
 
 }

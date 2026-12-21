@@ -1,4 +1,5 @@
 #include "off_panel.hpp"
+#include "hp_likelihood.hpp"
 #include "limit_counts.hpp"
 
 #include <algorithm>
@@ -157,6 +158,73 @@ bool EditCallBar::fails_foreign_copy_depth_gate(double depth_ratio, int ref_read
         return false;
     }
     return is_foreign_copy_counts(ref_reads, alt_reads, expected_depth);
+}
+
+bool is_pure_hp_indel(const EditCandidate& candidate) {
+    if (!candidate.is_indel() || candidate.sequence.empty() || candidate.homopolymer < 2) {
+        return false;
+    }
+    const char first = (char)std::toupper((unsigned char)candidate.sequence[0]);
+    if (first != 'A' && first != 'C' && first != 'G' && first != 'T') {
+        return false;
+    }
+    for (char ch : candidate.sequence) {
+        if ((char)std::toupper((unsigned char)ch) != first) {
+            return false;
+        }
+    }
+    return true;
+}
+
+double hp_indel_llr(const EditCandidate& candidate, const HomopolymerModel& model) {
+    if (!is_pure_hp_indel(candidate)) {
+        return 0.0;
+    }
+    const int base = hp_base_code(candidate.sequence[0]);
+    if (base < 0) {
+        return 0.0;
+    }
+    const int n_ref = (int)candidate.homopolymer;
+    const int delta = (candidate.kind == 'I' ? 1 : -1) * (int)candidate.sequence.size();
+    const int n_alt = n_ref + delta;
+    if (n_ref < 2 || n_alt < 2) {
+        return 0.0;
+    }
+    if (!model.covers(base, n_ref) || !model.covers(base, n_alt)) {
+        return 0.0;
+    }
+    const double k_alt = (double)candidate.alt_fragments;
+    const double k_ref = (double)candidate.ref_fragments;
+    if (k_alt <= 0.0) {
+        return 0.0;
+    }
+    const double ln_p_rr = model.ln_prob(base, HP_FLANK_UNKNOWN, HP_FLANK_UNKNOWN,
+                                         n_ref, n_ref, HP_STRAND_UNKNOWN);
+    const double ln_p_ra = model.ln_prob(base, HP_FLANK_UNKNOWN, HP_FLANK_UNKNOWN,
+                                         n_ref, n_alt, HP_STRAND_UNKNOWN);
+    const double ln_p_ar = model.ln_prob(base, HP_FLANK_UNKNOWN, HP_FLANK_UNKNOWN,
+                                         n_alt, n_ref, HP_STRAND_UNKNOWN);
+    const double ln_p_aa = model.ln_prob(base, HP_FLANK_UNKNOWN, HP_FLANK_UNKNOWN,
+                                         n_alt, n_alt, HP_STRAND_UNKNOWN);
+
+    const double p_rr = std::exp(ln_p_rr);
+    const double p_ra = std::exp(ln_p_ra);
+    const double p_ar = std::exp(ln_p_ar);
+    const double p_aa = std::exp(ln_p_aa);
+
+    const double ln_het_ref = std::log(std::max(1e-300, 0.5 * (p_rr + p_ar)));
+    const double ln_het_alt = std::log(std::max(1e-300, 0.5 * (p_ra + p_aa)));
+
+    const double llr_het = k_alt * (ln_het_alt - ln_p_ra) + k_ref * (ln_het_ref - ln_p_rr);
+    const double llr_hom = k_alt * (ln_p_aa - ln_p_ra) + k_ref * (ln_p_ar - ln_p_rr);
+    return std::max(llr_het, llr_hom);
+}
+
+bool EditCallBar::hp_admits_indel(const EditCandidate& candidate) const {
+    if (hp_model == nullptr || candidate.homopolymer < 5 || !is_pure_hp_indel(candidate)) {
+        return false;
+    }
+    return hp_indel_llr(candidate, *hp_model) >= hp_min_llr;
 }
 
 namespace {
@@ -921,8 +989,13 @@ public:
             if (!c.walk.empty()) {
                 count_floors(c, params);
             }
+            const bool hp_rescued =
+                params.bar != nullptr && params.bar->hp_model != nullptr
+                && c.homopolymer >= 5 && is_pure_hp_indel(c)
+                && hp_indel_llr(c, *params.bar->hp_model) >= params.bar->hp_min_llr;
             if (c.walk.empty() || c.alt_fragments < params.min_fragments
-                || c.fraction() < params.min_fraction || spelled_by_panel(graph, c)) {
+                || (c.fraction() < params.min_fraction && !hp_rescued)
+                || spelled_by_panel(graph, c)) {
                 continue;
             }
             c.mean_alt_mapq = tally.mapq_count == 0
