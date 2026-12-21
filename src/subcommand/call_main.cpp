@@ -199,6 +199,7 @@ struct CallOptions {
     int linkage_haplotypes = (int)LinkageModel::Params().haplotypes;
     double hp_prior = 0.0;
     int hp_prior_run = 11;
+    string hp_model_path;
     bool flat_mixture = false;
     double depth_weight = 0.1;
     bool depth_count_raw = false;
@@ -510,6 +511,8 @@ void help_call(char** argv) {
          << "                            allele differs from the reference only in the" << endl
          << "                            length of a homopolymer run; 0 disables it [0]" << endl
          << "      --hp-prior-run N      shortest homopolymer run for --hp-prior [11]" << endl
+         << "      --hp-model=FILE       shasta2 CSV homopolymer model for read-likelihood" << endl
+         << "                            genotyping, off-panel indels, and consensus scoring" << endl
          << "      --no-phased           write unphased genotypes, without FORMAT/PS" << endl
          << "      --phased              write phased genotypes, failing if the linkage" << endl
          << "                            model cannot run [on when the linkage model runs]" << endl
@@ -849,6 +852,7 @@ constexpr int OPT_CONSENSUS_MAX_READS = 1156;
 constexpr int OPT_CONSENSUS_FLANK = 1157;
 constexpr int OPT_CONSENSUS_NO_BACKBONE = 1158;
 constexpr int OPT_CONSENSUS_RUN_MIN_GAIN = 1159;
+constexpr int OPT_HP_MODEL = 1160;
 
 /// Return the long options of vg call, grouped by the subsystem they configure, by its name.
 /// Every subsystem with a switch is part of the read-likelihood genotyper.
@@ -945,6 +949,7 @@ static map<string, OptionGroup> call_option_groups() {
             {"no-off-panel", no_argument, nullptr, OPT_NO_OFF_PANEL},
             {"hp-prior", required_argument, nullptr, OPT_HP_PRIOR},
             {"hp-prior-run", required_argument, nullptr, OPT_HP_PRIOR_RUN},
+            {"hp-model", required_argument, nullptr, OPT_HP_MODEL},
             {"enumerate-support", no_argument, nullptr, OPT_ENUMERATE_SUPPORT},
             {"dist-name", required_argument, nullptr, OPT_DIST_NAME},
             {"nested", no_argument, nullptr, OPT_NESTED},
@@ -1252,6 +1257,9 @@ static void apply_call_option(CallOptions& opts, int c, const char* optarg,
         break;
     case OPT_CONSENSUS_HP_MODEL:
         opts.read_consensus.consensus.hp_model_path = optarg;
+        break;
+    case OPT_HP_MODEL:
+        opts.hp_model_path = optarg;
         break;
     case OPT_CONSENSUS_HP_MIN_RUN: {
         const int64_t min_run = parse<int64_t>(optarg);
@@ -2414,6 +2422,13 @@ static void build_read_likelihood_genotyper(ReadLikelihoodGenotyper& built, Call
     likelihood_params.max_mismap_prob = opts.max_mismap_prob;
     likelihood_params.min_mismap_prob = opts.min_mismap_prob;
     likelihood_params.insertion_gap_nats = opts.insertion_gap_nats;
+    if (!opts.hp_model_path.empty()) {
+        string model_error;
+        likelihood_params.hp_model = HomopolymerModel::load(opts.hp_model_path, model_error);
+        if (!likelihood_params.hp_model) {
+            logger.error() << model_error << endl;
+        }
+    }
     likelihood_params.optimal_pairing = opts.optimal_pairing;
     likelihood_params.collect_anchors = opts.anchor_params.enabled;
     // The likelihood calculator and the anchor writer count into the same counters.
@@ -3341,6 +3356,10 @@ int main_call(int argc, char** argv) {
             opts.read_consensus.consensus.method = ConsensusMethod::plegma;
         }
         if (opts.read_consensus.consensus.method == ConsensusMethod::plegma) {
+            if (!opts.hp_model_path.empty()
+                && !opts.is_explicit("consensus-hp-model")) {
+                opts.read_consensus.consensus.hp_model_path = opts.hp_model_path;
+            }
             if (!opts.is_explicit("consensus-max-reads")) {
                 opts.read_consensus.consensus.max_reads = 64;
             }
@@ -3351,6 +3370,10 @@ int main_call(int argc, char** argv) {
                 opts.read_consensus.consensus.plegma_include_backbone = false;
             }
         }
+    }
+    if (!opts.hp_model_path.empty() && opts.preset == "hifi"
+        && !opts.is_explicit("insertion-nats")) {
+        opts.insertion_gap_nats = 0.0;
     }
     // Only a run with --read-likelihood has a MultiPassCaller.
     resolve_call_settings(opts, opts.read_likelihood ? &multipass_settings : nullptr);
