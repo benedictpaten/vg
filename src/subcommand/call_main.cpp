@@ -3013,6 +3013,10 @@ static void set_up_linkage(CallOptions& opts, const CallGraph& loaded,
             linkage_params.weight = opts.linkage_weight;
             linkage_params.scale = opts.linkage_scale;
             linkage_params.freq_prior = opts.linkage_freq_prior;
+            if (hap_index.size() < 8 && opts.preset == "hifi"
+                && !opts.is_explicit("linkage-prior")) {
+                linkage_params.freq_prior = 0.0;
+            }
             linkage_params.mutation = opts.linkage_mutation;
             linkage_params.haplotypes = (size_t)opts.linkage_haplotypes;
             linkage_params.hp_prior = opts.hp_prior;
