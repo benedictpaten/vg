@@ -532,6 +532,7 @@ private:
                                                         ScaffoldCounters& count) const;
     char out_of_line(const Item& item, bool left, int64_t at, int strand);
     bool flank_anchored(const Item& item, int strand) const;
+    void to_own_length(Item& item, int strand) const;
     Walk walk(int strand, int64_t start, int64_t end, const vector<const Item*>& items, bool first_pass);
     optional<pair<int64_t, int64_t>> pick_pair(int strand, const Item& item, bool left,
                                                const vector<int64_t>& bounds, optional<size_t> agreeing);
@@ -904,6 +905,25 @@ bool Scaffolder::flank_anchored(const Item& item, int strand) const {
            || (end_flank && item.projected_start < end && item.projected_start > start - landing)
            || (start_flank && !end_flank && head_end > start && head_end < end + landing)
            || (end_flank && !start_flank && tail_start < end && tail_start > start - landing);
+}
+
+void Scaffolder::to_own_length(Item& item, int strand) const {
+    // A contig landing in one flank whose end, projected from a later landing, lies past the other
+    // bound, but projected from that flank landing by its own length lies inside the site, ends
+    // there: the later landing is on a copy of a repeat the walk holds more of.
+    const int64_t start = site_start[strand];
+    const int64_t end = site_end[strand];
+    const int64_t landing = SCAFFOLD_KMER + SCAFFOLD_MIN_ANCHORS - 1;
+    if (item.end_flank.empty() && item.head_end && item.projected_end >= end + landing
+        && *item.head_end > start && *item.head_end < end + landing) {
+        item.projected_end = *item.head_end;
+        item.span_end = std::min(item.span_end, *item.head_end);
+    }
+    if (item.start_flank.empty() && item.tail_start && item.projected_start <= start - landing
+        && *item.tail_start < end && *item.tail_start > start - landing) {
+        item.projected_start = *item.tail_start;
+        item.span_start = std::max(item.span_start, *item.tail_start);
+    }
 }
 
 optional<Item> Scaffolder::make_item(size_t contig, int strand) {
@@ -1654,9 +1674,11 @@ ScaffoldResult Scaffolder::run() {
             const array<optional<Placed>, 2> was = placed[c];
             for (int strand = 0; strand < 2; ++strand) {
                 if (placed[c][strand]) {
-                    const optional<Item>& item = item_of(c, strand);
+                    optional<Item>& item = item_of(c, strand);
                     if (!item || !flank_anchored(*item, strand)) {
                         placed[c][strand].reset();
+                    } else {
+                        to_own_length(*item, strand);
                     }
                 }
             }
