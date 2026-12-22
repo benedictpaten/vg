@@ -1293,6 +1293,8 @@ Walk Scaffolder::walk(int strand, int64_t start, int64_t end, const vector<const
         // The previous contig used, and where it ends.
         const Item* previous = nullptr;
         int64_t previous_end = 0;
+        // How many bases the previous contig holds beyond the guide stretch its anchors span.
+        int64_t surplus = 0;
         for (size_t k = 0; k < kept.size(); ++k) {
             const Item& item = *kept[k];
             const string& bases = oriented(item.contig, item.reverse);
@@ -1396,6 +1398,16 @@ Walk Scaffolder::walk(int strand, int64_t start, int64_t end, const vector<const
             if (to <= from) {
                 continue;
             }
+            if (previous != nullptr && fill_to > reached) {
+                // The previous contig already holds `surplus` bases more than the guide has where it
+                // lies: a walk shorter there is longer elsewhere, as a panel that sizes or orders
+                // a repeat array differently is, and called bases from the gap after it would give
+                // them twice. They are left out of the fill there.
+                reached = std::min(fill_to, reached + surplus);
+                if (reached == fill_to && junction == ScaffoldJunction::fill) {
+                    junction = ScaffoldJunction::abut;
+                }
+            }
             fill(reached, fill_to);
             if (first) {
                 out.first = &item;
@@ -1411,6 +1423,12 @@ Walk Scaffolder::walk(int strand, int64_t start, int64_t end, const vector<const
             reached = std::max(reached, next);
             previous = &item;
             previous_end = to;
+            surplus = 0;
+            if (!item.anchors.empty()) {
+                const Anchor& head = item.anchors.front();
+                const Anchor& tail = item.anchors.back();
+                surplus = std::max<int64_t>(0, (int64_t(tail.second) - head.second) - (int64_t(tail.first) - head.first));
+            }
             ended_inside = cut_inside;
             out.last = &item;
             out.last_out = passes && !cut_inside ? end_out : 0;

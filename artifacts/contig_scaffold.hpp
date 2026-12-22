@@ -238,7 +238,10 @@ struct ScaffoldResult {
  *    without one, or where that cut is not before where it ends for the walk, called bases fill
  *    to its first anchor wholly inside the site and it is used from there (`fill`); a contig
  *    with neither is not used. Each later contig: where it projects
- *    to start at or past the position reached, called bases fill to there (`fill`); otherwise,
+ *    to start at or past the position reached, called bases fill to there (`fill`), less as many
+ *    of the first as the previous contig holds beyond the guide stretch its anchors span (its
+ *    bases between its first and last anchor less the guide's); `abut` where none are left;
+ *    otherwise,
  *    by the chain of the previous contig against it, of the segments that are end-to-end
  *    overlaps, neither unanchored tail longer than the segment's span, the last anchor before the
  *    previous contig's end puts the base it is used from (`dovetail`), and without one it is used

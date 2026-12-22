@@ -625,6 +625,37 @@ TEST_CASE("A first contig that does not reach the start of the site is not cut t
     REQUIRE(junction_names(*result.alleles[0]) == vector<string>{"fill", "bound"});
 }
 
+TEST_CASE("Called bases between two contigs are cut by what the first holds beyond its guide stretch",
+          "[contig_scaffold]") {
+    const string before = scaffold_bases(3000, 101);
+    const string called = scaffold_bases(6000, 102);
+    const string after = scaffold_bases(3000, 103);
+    const array<optional<ScaffoldGuide>, 2> one{ScaffoldGuide{before, called, after}, nullopt};
+    const string inserted = scaffold_bases(300, 104);
+    // The first contig holds 300 bases the guide lacks; the guide has 600 bases between the two
+    // contigs that neither holds.
+    const string a = before.substr(2000) + called.substr(0, 1000) + inserted + called.substr(1000, 1000);
+    const string z = called.substr(2600) + after.substr(0, 1000);
+    SECTION("A gap no longer than the surplus is not filled") {
+        // Here the first contig holds 700 bases the guide lacks.
+        const ScaffoldResult result = scaffold_alleles(
+            one, {{"a", before.substr(2000) + called.substr(0, 1000) + scaffold_bases(700, 105)
+                            + called.substr(1000, 1000), nullopt},
+                  {"z", z, nullopt}}, {});
+        REQUIRE(result.alleles[0]->contigs == vector<string>{"a+", "z+"});
+        REQUIRE(result.alleles[0]->fill_bases == 0);
+        REQUIRE(junction_names(*result.alleles[0]) == vector<string>{"bound", "abut", "bound"});
+    }
+    SECTION("A longer gap is filled past the surplus") {
+        const ScaffoldResult result = scaffold_alleles(one, {{"a", a, nullopt}, {"z", z, nullopt}}, {});
+        REQUIRE(result.alleles[0]->contigs == vector<string>{"a+", "z+"});
+        REQUIRE(result.alleles[0]->fill_bases == 300);
+        REQUIRE(result.alleles[0]->bases
+                == called.substr(0, 1000) + inserted + called.substr(1000, 1000) + called.substr(2300));
+        REQUIRE(junction_names(*result.alleles[0]) == vector<string>{"bound", "fill", "bound"});
+    }
+}
+
 TEST_CASE("Prefix edits are those of the whole alignment table", "[contig_scaffold]") {
     // The fewest edits of all of `x` against each prefix of `y`, by the whole table, and the
     // prefix taken: nearest `x`'s length, the shorter on a tie.
