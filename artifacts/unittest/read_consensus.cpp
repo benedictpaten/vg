@@ -449,5 +449,22 @@ TEST_CASE("plegma diploid consensus preserves empty deletion reads when padded",
     REQUIRE(ok);
 }
 
+TEST_CASE("collapsed_non_hp_het_reads detects non-HP het support", "[read_consensus][plegma]") {
+    const string fl = "ACGTACGTAC";
+    const string fr = "TGCATGCATG";
+    // Non-HP het: 3 of 10 reads disagree (>= 2 and >= 0.18).
+    vector<string> non_hp_het = {"GTCA", "GTCA", "GTCA", "GTCA", "GTCA",
+                                 "GTCA", "GTCA", "GACA", "GACA", "GACA"};
+    REQUIRE(collapsed_non_hp_het_reads(non_hp_het, "GTCA", fl, fr, 0.18, 10));
+    // Below AF floor: 1 of 10 reads disagrees (< 2).
+    vector<string> hom = {"GTCA", "GTCA", "GTCA", "GTCA", "GTCA",
+                          "GTCA", "GTCA", "GTCA", "GTCA", "GACA"};
+    REQUIRE(!collapsed_non_hp_het_reads(hom, "GTCA", fl, fr, 0.18, 10));
+    // Homopolymer region is excluded.
+    vector<string> hp_het = {"AAAAAAAA", "AAAAAAAA", "AAAAAAAA", "AAAAAAAA", "AAAAAAAA",
+                             "AAAAAAAA", "AAAAAAAA", "AAAAAAA", "AAAAAAA", "AAAAAAA"};
+    REQUIRE(!collapsed_non_hp_het_reads(hp_het, "AAAAAAAA", fl, fr, 0.18, 10));
+}
+
 }
 }

@@ -50,6 +50,13 @@ bool uneven_cluster_split(size_t a, size_t b);
 /// pgphaseMojo's `msa.mojo:_is_homopolymer`).
 bool is_homopolymer_region(const string& seq, size_t flank = 10);
 
+/// Whether a collapsed single-allele consensus over a non-homopolymer region still has
+/// heterozygous read support (`disagree >= 2` and `disagree >= min_af * reads.size()`, matching
+/// pgphaseMojo's `msa_passes.mojo:_collapsed_non_hp_het`).
+bool collapsed_non_hp_het_reads(const vector<string>& reads, const string& called,
+                                const string& flank_left, const string& flank_right,
+                                double min_af, size_t hp_flank = 10);
+
 /// Default plegma POA scoring constants matching pgphaseMojo's `msa.mojo:_options` /
 /// `pairwise.mojo` (MATCH=2, MISMATCH=6, GAP_OPEN1=6, GAP_EXT1=2, GAP_OPEN2=24, GAP_EXT2=1).
 inline constexpr int32_t PLEGMA_VG_MATCH = 2;
@@ -92,7 +99,8 @@ PlegmaDiploidResult plegma_phased_consensus_vg(const vector<string>& reads,
                                                const string& flank_left,
                                                const string& flank_right,
                                                size_t max_per_hap,
-                                               const PlegmaModel* model = nullptr);
+                                               const PlegmaModel* model = nullptr,
+                                               const vector<int32_t>* anchors = nullptr);
 
 /**
  * Build 1 or 2 consensus sequences from unphased reads using
@@ -109,7 +117,8 @@ PlegmaDiploidResult plegma_clustered_consensus_vg(const vector<string>& reads,
                                                   size_t max_per_hap,
                                                   const PlegmaModel* model = nullptr,
                                                   int max_clusters = 2,
-                                                  float min_freq = 0.25f);
+                                                  float min_freq = 0.25f,
+                                                  const vector<int32_t>* anchors = nullptr);
 
 }
 

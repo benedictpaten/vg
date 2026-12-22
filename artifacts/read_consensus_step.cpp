@@ -2018,6 +2018,51 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                     : plegma_clustered_consensus_vg(
                           read_bases, read_rev, flank_l, flank_r, options.consensus.max_reads,
                           options.consensus.hp_model.get(), 2, min_freq);
+            bool use_phased = phased_ok;
+            // HiFi-only port of pgphaseMojo's msa_passes.mojo:_collapsed_non_hp_het fallback:
+            // when phased consensus returns empty/single-part, or collapses a non-homopolymer
+            // heterozygous locus back to the same called sequence despite heterozygous read
+            // support, try unphased clustering with the _uneven check.
+            if (use_phased && !options.consensus.keep_homopolymer_lengths) {
+                const bool phased_empty = !res.strand[0] && !res.strand[1];
+                const bool phased_single = res.strand[0].has_value() != res.strand[1].has_value();
+                const bool phased_collapsed_het =
+                    res.strand[0] && res.strand[1] && *res.strand[0] == *res.strand[1]
+                    && win_called[0] == win_called[1] && *res.strand[0] == win_called[0]
+                    && collapsed_non_hp_het_reads(read_bases, win_called[0], flank_l, flank_r,
+                                                  (double)min_freq, 10);
+                if (phased_empty || phased_single || phased_collapsed_het) {
+                    PlegmaDiploidResult cl = plegma_clustered_consensus_vg(
+                        read_bases, read_rev, flank_l, flank_r, options.consensus.max_reads,
+                        options.consensus.hp_model.get(), 2, min_freq);
+                    if (cl.strand[0] && cl.strand[1]) {
+                        size_t c0 = 0;
+                        size_t c1 = 0;
+                        for (int c : cl.read_cluster) {
+                            if (c == 0) {
+                                ++c0;
+                            } else if (c == 1) {
+                                ++c1;
+                            }
+                        }
+                        if (uneven_cluster_split(c0, c1)) {
+                            cl = plegma_clustered_consensus_vg(
+                                read_bases, read_rev, flank_l, flank_r,
+                                options.consensus.max_reads, options.consensus.hp_model.get(), 1,
+                                min_freq);
+                        } else if (*cl.strand[0] != *cl.strand[1]
+                                   && !suppress_unphased_het_cluster(c0, read_bases.size())
+                                   && !suppress_unphased_het_cluster(c1, read_bases.size())) {
+                            res = std::move(cl);
+                            use_phased = false;
+                        }
+                    }
+                    if (use_phased && phased_empty && cl.strand[0]) {
+                        res = std::move(cl);
+                        use_phased = false;
+                    }
+                }
+            }
             // Port of pgphaseMojo's msa.mojo:_uneven: when unphased clustering returns 2
             // clusters with P(Bin(a+b, 0.5) >= max(a, b)) < 0.01, re-run with max_clusters=1
             // so spurious minor error clusters cannot produce false hets.
@@ -2040,7 +2085,7 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
             // Match returned consensus part(s) to strands 0 and 1.
             optional<string> cand[2];
             int part_for_strand[2] = {-1, -1};
-            if (phased_ok) {
+            if (use_phased) {
                 cand[0] = res.strand[0];
                 cand[1] = res.strand[1];
                 part_for_strand[0] = 0;
@@ -2069,7 +2114,7 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                 vector<string> s_bases;
                 vector<bool> s_rev;
                 for (size_t i = 0; i < read_bases.size(); ++i) {
-                    const bool take = phased_ok ? (read_hap[i] == strand)
+                    const bool take = use_phased ? (read_hap[i] == strand)
                                                 : (!res.strand[1]
                                                    || res.read_cluster[i] == part_for_strand[strand]);
                     if (take) {
@@ -2080,7 +2125,7 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                 found.strands[strand].reads = s_bases.size();
                 // Port of pgphaseMojo's msa_genotypes.mojo min-AF floor: suppress an unphased
                 // het consensus allele supported by < 15% of total spanning reads when depth >= 12.
-                if (!phased_ok && res.strand[1]
+                if (!use_phased && res.strand[1]
                     && suppress_unphased_het_cluster(s_bases.size(), read_bases.size())) {
                     continue;
                 }
@@ -2131,7 +2176,7 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                 }
                 if (allele_idx[0] >= 0 && allele_idx[1] >= 0) {
                     vector<int> gt = {allele_idx[0], allele_idx[1]};
-                    if (!phased_ok && gt[0] > gt[1]) {
+                    if (!use_phased && gt[0] > gt[1]) {
                         std::swap(gt[0], gt[1]);
                     }
                     found.homopolymer_genotype = std::move(gt);

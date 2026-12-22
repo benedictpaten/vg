@@ -69,6 +69,29 @@ bool is_homopolymer_region(const string& seq, size_t flank) {
     return hp_len >= 5;
 }
 
+bool collapsed_non_hp_het_reads(const vector<string>& reads, const string& called,
+                                const string& flank_left, const string& flank_right,
+                                double min_af, size_t hp_flank) {
+    if (reads.size() < 2) {
+        return false;
+    }
+    string ref_ctx;
+    ref_ctx.reserve(flank_left.size() + called.size() + flank_right.size());
+    ref_ctx += flank_left;
+    ref_ctx += called;
+    ref_ctx += flank_right;
+    if (is_homopolymer_region(ref_ctx, hp_flank)) {
+        return false;
+    }
+    size_t disagree = 0;
+    for (const string& r : reads) {
+        if (r != called) {
+            ++disagree;
+        }
+    }
+    return disagree >= 2 && (double)disagree >= min_af * (double)reads.size();
+}
+
 using namespace std;
 
 #ifdef VG_PLEGMA
@@ -134,13 +157,17 @@ PlegmaDiploidResult extract_diploid_result(plegma_result* result,
         size_t len = 0;
         const uint8_t* bases = plegma_result_sequence(result, p, &len);
         if (bases == nullptr) {
-            return PlegmaDiploidResult{};
+            PlegmaDiploidResult fail;
+            fail.read_cluster.assign(total_reads, -1);
+            return fail;
         }
         string raw(reinterpret_cast<const char*>(bases), len);
         if (strip) {
             optional<string> stripped = strip_flanks(raw, flank_left, flank_right);
             if (!stripped) {
-                return PlegmaDiploidResult{};
+                PlegmaDiploidResult fail;
+                fail.read_cluster.assign(total_reads, -1);
+                return fail;
             }
             out.strand[p] = std::move(*stripped);
         } else {
@@ -159,6 +186,23 @@ PlegmaDiploidResult extract_diploid_result(plegma_result* result,
     }
     ok = true;
     return out;
+}
+
+vector<size_t> pick_longest_evenly(const vector<size_t>& pool, const vector<string>& reads,
+                                   size_t limit) {
+    if (pool.size() <= limit) {
+        return pool;
+    }
+    vector<size_t> sorted = pool;
+    std::stable_sort(sorted.begin(), sorted.end(), [&](size_t a, size_t b) {
+        return reads[a].size() > reads[b].size();
+    });
+    vector<size_t> chosen;
+    chosen.reserve(limit);
+    for (size_t i = 0; i < limit; ++i) {
+        chosen.push_back(sorted[(i * sorted.size()) / limit]);
+    }
+    return chosen;
 }
 
 vector<size_t> pick_evenly(const vector<size_t>& pool, size_t limit) {
@@ -228,7 +272,8 @@ PlegmaDiploidResult plegma_phased_consensus_vg(const vector<string>& reads,
                                                const string& flank_left,
                                                const string& flank_right,
                                                size_t max_per_hap,
-                                               const PlegmaModel* model) {
+                                               const PlegmaModel* model,
+                                               const vector<int32_t>* anchors) {
     PlegmaDiploidResult empty;
     empty.read_cluster.assign(reads.size(), -1);
     if (reads.empty() || haplotypes.size() != reads.size() || max_per_hap == 0) {
@@ -257,14 +302,14 @@ PlegmaDiploidResult plegma_phased_consensus_vg(const vector<string>& reads,
         }
         const size_t cap_total = max_per_hap * 2;
         vector<size_t> chosen;
-        for (size_t idx : pick_evenly(h0, max_per_hap)) {
+        for (size_t idx : pick_longest_evenly(h0, reads, max_per_hap)) {
             chosen.push_back(idx);
         }
-        for (size_t idx : pick_evenly(h1, max_per_hap)) {
+        for (size_t idx : pick_longest_evenly(h1, reads, max_per_hap)) {
             chosen.push_back(idx);
         }
         if (chosen.size() < cap_total && !hu.empty()) {
-            for (size_t idx : pick_evenly(hu, cap_total - chosen.size())) {
+            for (size_t idx : pick_longest_evenly(hu, reads, cap_total - chosen.size())) {
                 chosen.push_back(idx);
             }
         }
@@ -310,8 +355,17 @@ PlegmaDiploidResult plegma_phased_consensus_vg(const vector<string>& reads,
                 lens.push_back(reads[idx].size());
             }
         }
+        vector<int32_t> chosen_anchors;
+        const int32_t* anchor_data = nullptr;
+        if (anchors != nullptr && anchors->size() == reads.size()) {
+            chosen_anchors.reserve(chosen.size());
+            for (size_t idx : chosen) {
+                chosen_anchors.push_back((*anchors)[idx]);
+            }
+            anchor_data = chosen_anchors.data();
+        }
         plegma_result* result = plegma_phased_consensus_with_scratch(
-            thread_scratch(), chosen.size(), ptrs.data(), lens.data(), nullptr, strand_data,
+            thread_scratch(), chosen.size(), ptrs.data(), lens.data(), anchor_data, strand_data,
             haps.data(), model_handle, &options);
         PlegmaDiploidResult out = extract_diploid_result(
             result, chosen, reads.size(), flank_left, flank_right, padded, ok);
@@ -337,7 +391,8 @@ PlegmaDiploidResult plegma_clustered_consensus_vg(const vector<string>& reads,
                                                   size_t max_per_hap,
                                                   const PlegmaModel* model,
                                                   int max_clusters,
-                                                  float min_freq) {
+                                                  float min_freq,
+                                                  const vector<int32_t>* anchors) {
     PlegmaDiploidResult empty;
     empty.read_cluster.assign(reads.size(), -1);
     if (reads.empty() || max_per_hap == 0 || max_clusters < 1) {
@@ -358,7 +413,7 @@ PlegmaDiploidResult plegma_clustered_consensus_vg(const vector<string>& reads,
             }
         }
         const size_t cap = max_per_hap * (size_t)std::max(1, max_clusters);
-        vector<size_t> chosen = pick_evenly(all, cap);
+        vector<size_t> chosen = pick_longest_evenly(all, reads, cap);
         if (chosen.empty()) {
             return empty;
         }
@@ -397,8 +452,17 @@ PlegmaDiploidResult plegma_clustered_consensus_vg(const vector<string>& reads,
                 lens.push_back(reads[idx].size());
             }
         }
+        vector<int32_t> chosen_anchors;
+        const int32_t* anchor_data = nullptr;
+        if (anchors != nullptr && anchors->size() == reads.size()) {
+            chosen_anchors.reserve(chosen.size());
+            for (size_t idx : chosen) {
+                chosen_anchors.push_back((*anchors)[idx]);
+            }
+            anchor_data = chosen_anchors.data();
+        }
         plegma_result* result = plegma_clustered_consensus_with_scratch(
-            thread_scratch(), chosen.size(), ptrs.data(), lens.data(), nullptr, strand_data,
+            thread_scratch(), chosen.size(), ptrs.data(), lens.data(), anchor_data, strand_data,
             model_handle, &options, max_clusters, min_freq);
         PlegmaDiploidResult out = extract_diploid_result(
             result, chosen, reads.size(), flank_left, flank_right, padded, ok);
@@ -442,7 +506,8 @@ PlegmaDiploidResult plegma_phased_consensus_vg(const vector<string>& reads,
                                                const string& /*flank_left*/,
                                                const string& /*flank_right*/,
                                                size_t /*max_per_hap*/,
-                                               const PlegmaModel* /*model*/) {
+                                               const PlegmaModel* /*model*/,
+                                               const vector<int32_t>* /*anchors*/) {
     PlegmaDiploidResult out;
     out.read_cluster.assign(reads.size(), -1);
     return out;
@@ -455,7 +520,8 @@ PlegmaDiploidResult plegma_clustered_consensus_vg(const vector<string>& reads,
                                                   size_t /*max_per_hap*/,
                                                   const PlegmaModel* /*model*/,
                                                   int /*max_clusters*/,
-                                                  float /*min_freq*/) {
+                                                  float /*min_freq*/,
+                                                  const vector<int32_t>* /*anchors*/) {
     PlegmaDiploidResult out;
     out.read_cluster.assign(reads.size(), -1);
     return out;
