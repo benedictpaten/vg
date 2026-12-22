@@ -1172,19 +1172,27 @@ protected:
      * aligns it.
      */
     struct SpannedBases {
-        /// The read's bases between the bounds, in upper case.
+        /// The read's bases between the bounds (plus any widened boundary-node flanks), in upper case.
         string bases;
-        /// The read's score on the two boundary nodes, in nats.
+        /// The read's score on the un-widened portions of the two boundary nodes, in nats.
         double boundary = 0.0;
         /// Strand of the oriented read relative to the snarl (for `HomopolymerModel`).
         int read_strand = HP_STRAND_UNKNOWN;
+        /// Number of leading bases of each widened allele interior not covered by this read.
+        size_t start_trim = 0;
+        /// Number of trailing bases of each widened allele interior not covered by this read.
+        size_t end_trim = 0;
     };
 
-    /// Return what a read that spans a snarl with a sequence allele has between the bounds, or
-    /// nothing if it has more bases there than `sequence_allele_max_bases`.
+    /// Return what a read that spans a snarl with a sequence allele has between the bounds (plus
+    /// the widened tail of `start` and head of `end` when `start_flank` / `end_flank` are non-zero),
+    /// or nothing if it has more bases there than `sequence_allele_max_bases` or cannot be split
+    /// cleanly at the flank boundary.
     optional<SpannedBases> spanned_bases(const Alignment& aln, const vector<ReadStep>& read_steps,
                                          const EditAlignmentScorer& read_scorer,
-                                         int read_strand = HP_STRAND_UNKNOWN) const;
+                                         int read_strand = HP_STRAND_UNKNOWN,
+                                         size_t start_len = 0, size_t start_flank = 0,
+                                         size_t end_flank = 0) const;
 
     /// Fill `row` with the ln-likelihood of the read whose bases between the bounds are
     /// `spanned` under each allele of `sequences`. Return false, leaving `row` as it was, if an

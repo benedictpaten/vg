@@ -625,5 +625,211 @@ TEST_CASE("A read's row at a snarl with a sequence allele does not depend on the
     }
 }
 
+
+TEST_CASE("Boundary-node CIGAR insertion shifted into start node is scored accurately when align_panel_indels is on",
+          "[sequence_allele]") {
+    // 1-bp G deletion (like chr20:64364942): start ends in ...CTG (run of 1 G), node 2 is G,
+    // end starts with CCAG. A REF read mapped to ALT (1 -> 3) with a 1-bp G insertion at offset
+    // start_len - 1 (1 bp before the snarl edge) spells exact REF across the boundary.
+    bdsg::HashGraph graph;
+    const handle_t h1 = graph.create_handle("ACGTTGCAAGGCCTG", 1);
+    const handle_t h2 = graph.create_handle("G", 2);
+    const handle_t h3 = graph.create_handle("CCAGGCGCCGCCTCCT", 3);
+    graph.create_edge(h1, h2);
+    graph.create_edge(h2, h3);
+    graph.create_edge(h1, h3);
+    Snarl snarl;
+    snarl.mutable_start()->set_node_id(1);
+    snarl.mutable_end()->set_node_id(3);
+    vector<SnarlTraversal> traversals(2);
+    for (nid_t id : {1, 2, 3}) {
+        traversals[0].add_visit()->set_node_id(id);
+    }
+    for (nid_t id : {1, 3}) {
+        traversals[1].add_visit()->set_node_id(id);
+    }
+    const CandidateAlleles alleles{walks_of(graph, traversals), 0};
+
+    const Alignment ref_shifted = read_of(graph, "000000:ref_shifted_in_start",
+                                          {{1, {{14, 14, ""}, {0, 1, "G"}, {1, 1, ""}}},
+                                           {3, {{16, 16, ""}}}});
+    const Alignment alt_clean = read_of(graph, "000001:alt_clean",
+                                        {{1, {{15, 15, ""}}},
+                                         {3, {{16, 16, ""}}}});
+
+    auto run_with = [&](bool align_panel_indels) {
+        InMemorySiteReadSource source;
+        source.add(ref_shifted);
+        source.add(alt_clean);
+        QualAdjAlignmentScorer qual_scorer;
+        MatrixAlignmentScorer plain_scorer;
+        AlleleLikelihoodParams params;
+        params.align_panel_indels = align_panel_indels;
+        GraphAlignedAlleleLikelihoodCalculator calculator(graph, source, qual_scorer,
+                                                          plain_scorer, params);
+        return calculator.compute(materialized_of(graph, snarl, alleles), {}, 2);
+    };
+
+    const AlleleReadLikelihoods off = run_with(false);
+    REQUIRE(off.num_reads() == 2);
+    REQUIRE(off.rel(0, 1) > off.rel(0, 0));
+
+    const AlleleReadLikelihoods on = run_with(true);
+    REQUIRE(on.num_reads() == 2);
+    REQUIRE(on.rel(0, 0) == Approx(1.0));
+    REQUIRE(on.rel(0, 1) < 1e-3);
+    REQUIRE(on.rel(1, 1) == Approx(1.0));
+    REQUIRE(on.rel(1, 0) < 1e-3);
+}
+
+TEST_CASE("Boundary-node CIGAR insertion shifted into end node is scored accurately when align_panel_indels is on",
+          "[sequence_allele]") {
+    // 1-bp C deletion (like chr20:58228996 / 34611818): end starts with CAAG (run of 1 C),
+    // node 2 is C. A REF read mapped to ALT (1 -> 3) with +C at offset 1 in end spells exact REF.
+    bdsg::HashGraph graph;
+    const handle_t h1 = graph.create_handle("ACGTTGCAAAGGGTTG", 1);
+    const handle_t h2 = graph.create_handle("C", 2);
+    const handle_t h3 = graph.create_handle("CAAGGGCATTTAGAGC", 3);
+    graph.create_edge(h1, h2);
+    graph.create_edge(h2, h3);
+    graph.create_edge(h1, h3);
+    Snarl snarl;
+    snarl.mutable_start()->set_node_id(1);
+    snarl.mutable_end()->set_node_id(3);
+    vector<SnarlTraversal> traversals(2);
+    for (nid_t id : {1, 2, 3}) {
+        traversals[0].add_visit()->set_node_id(id);
+    }
+    for (nid_t id : {1, 3}) {
+        traversals[1].add_visit()->set_node_id(id);
+    }
+    const CandidateAlleles alleles{walks_of(graph, traversals), 0};
+
+    const Alignment ref_shifted = read_of(graph, "000000:ref_shifted_in_end",
+                                          {{1, {{16, 16, ""}}},
+                                           {3, {{1, 1, ""}, {0, 1, "C"}, {15, 15, ""}}}});
+    const Alignment alt_clean = read_of(graph, "000001:alt_clean",
+                                        {{1, {{16, 16, ""}}},
+                                         {3, {{16, 16, ""}}}});
+
+    InMemorySiteReadSource source;
+    source.add(ref_shifted);
+    source.add(alt_clean);
+    QualAdjAlignmentScorer qual_scorer;
+    MatrixAlignmentScorer plain_scorer;
+    AlleleLikelihoodParams params;
+    params.align_panel_indels = true;
+    GraphAlignedAlleleLikelihoodCalculator calculator(graph, source, qual_scorer,
+                                                      plain_scorer, params);
+    const AlleleReadLikelihoods on =
+        calculator.compute(materialized_of(graph, snarl, alleles), {}, 2);
+    REQUIRE(on.num_reads() == 2);
+    REQUIRE(on.rel(0, 0) == Approx(1.0));
+    REQUIRE(on.rel(0, 1) < 1e-3);
+    REQUIRE(on.rel(1, 1) == Approx(1.0));
+    REQUIRE(on.rel(1, 0) < 1e-3);
+}
+
+TEST_CASE("Boundary-node CIGAR deletion at offset 0 of end node is scored accurately when align_panel_indels is on",
+          "[sequence_allele]") {
+    // 1-bp T insertion (like chr20:53373814): node 2 is T, end starts with TAAC (run of 1 T).
+    // A REF read mapped to ALT (1 -> 2 -> 3) with a 1-bp T deletion at offset 0 of end spells REF.
+    bdsg::HashGraph graph;
+    const handle_t h1 = graph.create_handle("GGGGCGTGAGGGGGTTGTCA", 1);
+    const handle_t h2 = graph.create_handle("T", 2);
+    const handle_t h3 = graph.create_handle("TAACTGAAAGTTTCCCCCAG", 3);
+    graph.create_edge(h1, h2);
+    graph.create_edge(h2, h3);
+    graph.create_edge(h1, h3);
+    Snarl snarl;
+    snarl.mutable_start()->set_node_id(1);
+    snarl.mutable_end()->set_node_id(3);
+    vector<SnarlTraversal> traversals(2);
+    for (nid_t id : {1, 3}) {
+        traversals[0].add_visit()->set_node_id(id);
+    }
+    for (nid_t id : {1, 2, 3}) {
+        traversals[1].add_visit()->set_node_id(id);
+    }
+    const CandidateAlleles alleles{walks_of(graph, traversals), 0};
+
+    const Alignment ref_shifted = read_of(graph, "000000:ref_del_in_end",
+                                          {{1, {{20, 20, ""}}},
+                                           {2, {{1, 1, ""}}},
+                                           {3, {{1, 0, ""}, {19, 19, ""}}}});
+    const Alignment alt_clean = read_of(graph, "000001:alt_clean",
+                                        {{1, {{20, 20, ""}}},
+                                         {2, {{1, 1, ""}}},
+                                         {3, {{20, 20, ""}}}});
+
+    InMemorySiteReadSource source;
+    source.add(ref_shifted);
+    source.add(alt_clean);
+    QualAdjAlignmentScorer qual_scorer;
+    MatrixAlignmentScorer plain_scorer;
+    AlleleLikelihoodParams params;
+    params.align_panel_indels = true;
+    GraphAlignedAlleleLikelihoodCalculator calculator(graph, source, qual_scorer,
+                                                      plain_scorer, params);
+    const AlleleReadLikelihoods on =
+        calculator.compute(materialized_of(graph, snarl, alleles), {}, 2);
+    REQUIRE(on.num_reads() == 2);
+    REQUIRE(on.rel(0, 0) == Approx(1.0));
+    REQUIRE(on.rel(0, 1) < 1e-3);
+    REQUIRE(on.rel(1, 1) == Approx(1.0));
+    REQUIRE(on.rel(1, 0) < 1e-3);
+}
+
+TEST_CASE("Boundary-node flank widening skips unrelated indels and long homopolymer runs",
+          "[sequence_allele]") {
+    // 1-bp T insertion where end begins with a long T_6 homopolymer: widening must NOT trigger
+    // so homopolymer jitter stays isolated from the site scoring.
+    bdsg::HashGraph graph;
+    const handle_t h1 = graph.create_handle("ACGTTGCAAGGCTTAACCGG", 1);
+    const handle_t h2 = graph.create_handle("T", 2);
+    const handle_t h3 = graph.create_handle("TTTTTTCCGTAGGCATCGAT", 3);
+    graph.create_edge(h1, h2);
+    graph.create_edge(h2, h3);
+    graph.create_edge(h1, h3);
+    Snarl snarl;
+    snarl.mutable_start()->set_node_id(1);
+    snarl.mutable_end()->set_node_id(3);
+    vector<SnarlTraversal> traversals(2);
+    for (nid_t id : {1, 3}) {
+        traversals[0].add_visit()->set_node_id(id);
+    }
+    for (nid_t id : {1, 2, 3}) {
+        traversals[1].add_visit()->set_node_id(id);
+    }
+    const CandidateAlleles alleles{walks_of(graph, traversals), 0};
+
+    const Alignment hp_shifted = read_of(graph, "000000:hp_del_in_end",
+                                         {{1, {{20, 20, ""}}},
+                                          {2, {{1, 1, ""}}},
+                                          {3, {{1, 0, ""}, {19, 19, ""}}}});
+    const Alignment alt_clean = read_of(graph, "000001:alt_clean",
+                                        {{1, {{20, 20, ""}}},
+                                         {2, {{1, 1, ""}}},
+                                         {3, {{20, 20, ""}}}});
+
+    auto run_with = [&](bool align_panel_indels) {
+        InMemorySiteReadSource source;
+        source.add(hp_shifted);
+        source.add(alt_clean);
+        QualAdjAlignmentScorer qual_scorer;
+        MatrixAlignmentScorer plain_scorer;
+        AlleleLikelihoodParams params;
+        params.align_panel_indels = align_panel_indels;
+        GraphAlignedAlleleLikelihoodCalculator calculator(graph, source, qual_scorer,
+                                                          plain_scorer, params);
+        return calculator.compute(materialized_of(graph, snarl, alleles), {}, 2);
+    };
+
+    const AlleleReadLikelihoods off = run_with(false);
+    const AlleleReadLikelihoods on = run_with(true);
+    REQUIRE(on.num_reads() == 2);
+    REQUIRE(on.rel(0, 0) == Approx(off.rel(0, 0)));
+    REQUIRE(on.rel(0, 1) == Approx(off.rel(0, 1)));
+}
 }
 }
