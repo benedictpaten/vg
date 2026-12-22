@@ -2034,7 +2034,7 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                                             -clamp, clamp);
                                     }
                                     const double need_gain =
-                                        (s_idx.size() >= 6) ? std::min(options.min_gain, 0.2)
+                                        (s_idx.size() >= 6) ? std::min(options.min_gain, 2.5)
                                                             : options.min_gain;
                                     if (gain >= need_gain) {
                                         chosen_n[strand] = best_n;
