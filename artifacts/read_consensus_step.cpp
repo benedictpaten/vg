@@ -2126,11 +2126,15 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                             found.fetched = true;
                             read_count = obs.size();
                             if (single_site_hp
-                                && (found.strands[0].candidate || found.strands[1].candidate)) {
+                                && (found.strands[0].candidate || found.strands[1].candidate
+                                    || obs.size() >= 12)) {
                                 // Alleles the site has may already spell the chosen lengths.
                                 // `drop_spelled` then leaves the site without a new allele, and
                                 // the genotype the linkage model chose from the panel would
                                 // stand against the reads, so the site takes these alleles.
+                                // Also pin when the HP model confirmed the linkage-informed
+                                // lengths (at sufficient depth) so the final pass does not revert
+                                // them to a low-GQ raw-GL call.
                                 found.homopolymer_genotype = homopolymer_alleles_of_lengths(
                                     hp_site.hp, interiors, chosen_n);
                             }
