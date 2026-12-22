@@ -707,4 +707,43 @@ TEST_CASE("Large off-panel insertions with poly-A length jitter cluster when gat
     }
 }
 
+
+TEST_CASE("EditCallBar HiFi low-depth SNV rescue preserves ONT and normal-depth gating",
+          "[off_panel]") {
+    EditCallBar bar;
+    EditCandidate low_snv;
+    low_snv.node = 1;
+    low_snv.offset = 0;
+    low_snv.kind = 'S';
+    low_snv.ref = 'A';
+    low_snv.alt = 'G';
+    low_snv.alt_fragments = 5;
+    low_snv.ref_fragments = 4;  // 5/9 = 0.556 (chr20:40820914 pattern)
+
+    // Without hp_model (ONT), fixed floor of 7 still applies.
+    REQUIRE_FALSE(bar.admits(low_snv));
+
+    HomopolymerModel dummy_hp;
+    bar.hp_model = &dummy_hp;
+    // With hp_model (HiFi), low-depth high-AF SNV is rescued.
+    REQUIRE(bar.admits(low_snv));
+
+    // Low-depth SNV with frac < 0.40 is still rejected.
+    EditCandidate low_af = low_snv;
+    low_af.alt_fragments = 4;
+    low_af.ref_fragments = 7;  // 4/11 = 0.364
+    REQUIRE_FALSE(bar.admits(low_af));
+
+    // Normal-depth SNV (covering > 16) with alt < 7 is still rejected.
+    EditCandidate norm_depth = low_snv;
+    norm_depth.alt_fragments = 6;
+    norm_depth.ref_fragments = 11;  // covering = 17
+    REQUIRE_FALSE(bar.admits(norm_depth));
+
+    // Low-depth SNV with alt < 4 is still rejected.
+    EditCandidate too_few = low_snv;
+    too_few.alt_fragments = 3;
+    too_few.ref_fragments = 2;  // 3/5 = 0.60
+    REQUIRE_FALSE(bar.admits(too_few));
+}
 }

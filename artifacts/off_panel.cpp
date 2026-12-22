@@ -1096,9 +1096,16 @@ public:
                 params.bar != nullptr && params.bar->hp_model != nullptr
                 && c.homopolymer >= 5 && is_pure_hp_indel(c)
                 && hp_indel_llr(c, *params.bar->hp_model) >= params.bar->hp_min_llr;
+            // On HiFi (cluster_large_indels), a well-supported large indel (>= 50 bp) carried
+            // linearly across the reference walk by >= 10 fragments at >= 30% AF can be dropped
+            // by spelled_by_panel even when the panel bubble walk failed to attract those reads
+            // (e.g. chr20:65025604, 75 bp INS with 32/59 reads).
+            const bool allow_large_panel_cigar =
+                params.cluster_large_indels && c.sequence.size() >= LARGE_INDEL_MIN_LENGTH
+                && c.alt_fragments >= 10 && c.fraction() >= 0.30;
             if (c.walk.empty() || c.alt_fragments < params.min_fragments
                 || (c.fraction() < params.min_fraction && !hp_rescued)
-                || spelled_by_panel(graph, c)) {
+                || (!allow_large_panel_cigar && spelled_by_panel(graph, c))) {
                 continue;
             }
             c.mean_alt_mapq = tally.mapq_count == 0

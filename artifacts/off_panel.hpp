@@ -213,8 +213,20 @@ struct EditCallBar {
             }
             return hp_model != nullptr && hp_admits_indel(candidate);
         }
-        return candidate.alt_fragments >= min_alt_fragments
-               && candidate.fraction() >= min_fraction;
+        if (candidate.alt_fragments >= min_alt_fragments
+            && candidate.fraction() >= min_fraction) {
+            return true;
+        }
+        // HiFi-gated low-depth SNV rescue: in low-coverage pockets (<= 16 fragments), a true het
+        // SNV cannot clear the fixed 30x floor of 7 ALT fragments.
+        if (hp_model != nullptr) {
+            const uint32_t covering = candidate.alt_fragments + candidate.ref_fragments
+                                      + candidate.other_fragments;
+            if (covering <= 16 && candidate.alt_fragments >= 4 && candidate.fraction() >= 0.40) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// Return true if a genotyped off-panel edit site looks like a low-AF foreign-copy / paralog
