@@ -147,6 +147,9 @@ struct EditCallBar {
     double min_fraction = 0.25;
     /// The lowest GQ at which a site called with the ALT is staged.
     double min_gq = 0.0;
+    /// The lowest QUAL (phred-scaled probability that the site is not variant) at which an
+    /// off-panel indel site called with the ALT is staged; 0 disables.
+    double indel_min_qual = 0.0;
     /// The highest depth ratio (DR) at which a site called with the ALT is staged, or 0 for no
     /// limit.
     ///

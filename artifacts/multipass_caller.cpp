@@ -977,6 +977,38 @@ RecordRenderer::WrittenAlleles MultiPassCaller::write_site(StagedSite& site,
     }
     consensus_called = consensus_called && read_consensus.enabled();
     assembled_called = assembled_called && assembly.enabled();
+    if (sites.is_edit(site.net) && off_panel_indel_min_qual > 0.0 && spelled.size() >= 2) {
+        const auto* score = dynamic_cast<const SiteScore*>(site.call_info.get());
+        const string ref_seq = allele_sequence(graph, spelled[0], own_sequences(&steps, 0));
+        bool has_indel = false;
+        if (score != nullptr && !score->pinned) {
+            for (size_t a = 1; a < spelled.size(); ++a) {
+                if (allele_sequence(graph, spelled[a], own_sequences(&steps, a)).size()
+                    != ref_seq.size()) {
+                    has_indel = true;
+                    break;
+                }
+            }
+        }
+        if (has_indel) {
+            const vector<int> ref_gt(site.ploidy, 0);
+            const auto ref_it = score->genotype_lls.find(ref_gt);
+            if (ref_it != score->genotype_lls.end()) {
+                double total_ll = -std::numeric_limits<double>::infinity();
+                bool first = true;
+                for (const auto& entry : score->genotype_lls) {
+                    total_ll = first ? entry.second : add_log(total_ll, entry.second);
+                    first = false;
+                }
+                if (std::isfinite(total_ll)
+                    && logprob_to_phred(ref_it->second - total_ll) < off_panel_indel_min_qual) {
+                    site.spliced.reset();
+                    site.flat.reset();
+                    return {};
+                }
+            }
+        }
+    }
     RecordRenderer::WrittenAlleles written;
     const SiteEmitter::Outcome outcome = site_emitter.emit(
         graph,

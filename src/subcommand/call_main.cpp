@@ -3606,6 +3606,7 @@ int main_call(int argc, char** argv) {
                 }
                 if (opts.preset == "hifi" && genotyper.likelihood_calculator->hp_model() != nullptr) {
                     opts.off_panel_bar.hp_model = genotyper.likelihood_calculator->hp_model();
+                    opts.off_panel_bar.indel_min_qual = 15.0;
                 }
                 count_params.bar = &opts.off_panel_bar;
                 genotyper.read_source->count_edits(loaded.graph, count_params);

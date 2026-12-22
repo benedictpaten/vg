@@ -383,6 +383,7 @@ private:
     /// `SiteReadSource::count_edits`).
     void set_off_panel(const SiteReadSource* reads, const EditCallBar& bar) {
         off_panel.configure(reads, bar);
+        off_panel_indel_min_qual = bar.indel_min_qual;
     }
 
     /// Set where and how to write the mosaic.
@@ -804,6 +805,7 @@ private:
 
     /// Records what became of each off-panel candidate, and writes the summary.
     OffPanelLedger off_panel;
+    double off_panel_indel_min_qual = 0.0;
 
     /// Finds each site's reference path and candidate traversals. Declared after the members it
     /// reads.
