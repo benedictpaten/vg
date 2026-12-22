@@ -505,6 +505,25 @@ TEST_CASE("By the flank partition a contig serves a site only where it lands in 
         REQUIRE(ends.alleles[0]->bases == called);
         REQUIRE(ends.counters.flankless_contigs == 0);
     }
+    SECTION("A contig landing only inside the site, between two contigs that land in the flanks, is used") {
+        const ScaffoldResult result = scaffold_alleles(
+            one, {{"a", before.substr(2000) + called.substr(0, 800), nullopt},
+                  {"m", called.substr(1200, 1600), nullopt},
+                  {"z", called.substr(3200) + after.substr(0, 1000), nullopt}}, {});
+        REQUIRE(result.flankless.empty());
+        REQUIRE(result.counters.between_contigs == 1);
+        REQUIRE(result.alleles[0]->contigs == vector<string>{"a+", "m+", "z+"});
+        REQUIRE(result.alleles[0]->bases == called);
+        REQUIRE(result.alleles[0]->fill_bases == 800);
+    }
+    SECTION("A contig landing only inside the site under a contig that lands in a flank is left out") {
+        const ScaffoldResult result = scaffold_alleles(
+            one, {{"a", before.substr(2000) + called.substr(0, 3000), nullopt},
+                  {"p", paralog, nullopt},
+                  {"z", called.substr(3200) + after.substr(0, 1000), nullopt}}, {});
+        REQUIRE(result.flankless == vector<string>{"p"});
+        REQUIRE(result.alleles[0]->contigs == vector<string>{"a+", "z+"});
+    }
     SECTION("A contig landing in a flank but not reaching the site is left out") {
         const ScaffoldResult result = scaffold_alleles(
             one, {{"a", before.substr(2000) + called + after.substr(0, 1000), nullopt},

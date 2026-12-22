@@ -1605,13 +1605,17 @@ ScaffoldResult Scaffolder::run() {
         return made[c][strand];
     };
     vector<size_t> on_guide;
+    // The contigs landing in no flank, with where they were placed on each strand.
+    vector<pair<size_t, array<optional<Placed>, 2>>> unanchored;
     for (const size_t c : order) {
         if (!placed[c][0] && !placed[c][1]) {
             continue;
         }
         if (options.flank_partition) {
             // A contig serves a strand only where it lands in the site's flanks there; one that
-            // does on neither is a paralog or of another site, and is left out.
+            // does on neither is a paralog or of another site, and is left out, unless it lands
+            // between two contigs that do (below).
+            const array<optional<Placed>, 2> was = placed[c];
             for (int strand = 0; strand < 2; ++strand) {
                 if (placed[c][strand]) {
                     const optional<Item>& item = item_of(c, strand);
@@ -1621,9 +1625,7 @@ ScaffoldResult Scaffolder::run() {
                 }
             }
             if (!placed[c][0] && !placed[c][1]) {
-                ++counted.flankless_contigs;
-                counted.flankless_bases += contigs[c].bases.size();
-                flankless.push_back(contigs[c].name);
+                unanchored.emplace_back(c, was);
                 continue;
             }
         }
@@ -1704,6 +1706,54 @@ ScaffoldResult Scaffolder::run() {
         for (const size_t c : on_guide) {
             strand_of[c] = *contigs[c].strand;
         }
+    }
+    // A contig landing in no flank still serves a strand where it lands in line inside the site
+    // between the anchors of two contigs that serve the strand, overlapping none of theirs: it
+    // stands in the gap their chain leaves, which called bases would fill otherwise. A paralog
+    // of a stretch they cover lands under one of them, and one of another site lands nowhere
+    // between them. Where it does so on both strands, it serves the one its 31-mers favour.
+    for (const auto& [c, was] : unanchored) {
+        array<bool, 2> between{false, false};
+        for (int strand = 0; strand < 2; ++strand) {
+            if (!was[strand] || !guides[strand] || (contigs[c].strand && *contigs[c].strand != strand)) {
+                continue;
+            }
+            const optional<Item>& item = item_of(c, strand);
+            if (!item || !item->in_line) {
+                continue;
+            }
+            bool before = false, after = false, overlaps = false;
+            for (const size_t d : on_guide) {
+                if (strand_of[d] != strand || !placed[d][strand]) {
+                    continue;
+                }
+                const optional<Item>& other = item_of(d, strand);
+                if (!other) {
+                    continue;
+                }
+                before = before || other->span_end < item->span_start;
+                after = after || other->span_start > item->span_end;
+                overlaps = overlaps || !(other->span_end < item->span_start || other->span_start > item->span_end);
+            }
+            between[strand] = before && after && !overlaps;
+        }
+        int strand = between[0] ? 0 : 1;
+        if (between[0] && between[1]) {
+            const vector<uint64_t> codes = both_orientations(contigs[c].bases);
+            strand = hits_of(codes, memo.specific[0]) >= hits_of(codes, memo.specific[1]) ? 0 : 1;
+        }
+        if (!between[0] && !between[1]) {
+            ++counted.flankless_contigs;
+            counted.flankless_bases += contigs[c].bases.size();
+            flankless.push_back(contigs[c].name);
+            continue;
+        }
+        ++counted.between_contigs;
+        counted.between_bases += contigs[c].bases.size();
+        placed[c][strand] = was[strand];
+        placed[c][1 - strand].reset();
+        strand_of[c] = strand;
+        on_guide.push_back(c);
     }
     // 3 and 4. Each strand's contigs, as its walk takes them.
     array<vector<Item>, 2> items;

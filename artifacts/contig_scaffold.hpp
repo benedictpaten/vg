@@ -117,6 +117,10 @@ struct ScaffoldCounters {
     /// contig's own end flank cut where a later contig would have joined it.
     size_t flankless_contigs = 0;
     size_t flankless_bases = 0;
+    /// Under `ScaffoldOptions::flank_partition`: contigs landing in no flank that serve a strand
+    /// for landing between two contigs that do, and their bases.
+    size_t between_contigs = 0;
+    size_t between_bases = 0;
     size_t end_flank_stops = 0;
     /// The limits of the scaffolder that fired (see `limit_counts.hpp`): contigs with no 31-mer
     /// anchor on any guide they may serve, and their bases; chain pieces and landing pieces set
@@ -143,7 +147,10 @@ struct ScaffoldOptions {
     /// where it lands in one flank and its other end is projected inside the site, or past the
     /// other bound by fewer than `SCAFFOLD_KMER + SCAFFOLD_MIN_ANCHORS - 1` bases, too few to
     /// land. At a chromosome's end, where a flank is shorter than `SCAFFOLD_SHORT_FLANK`, a
-    /// contig may run past that bound without landing. Any other contig is left out. A walk then
+    /// contig may run past that bound without landing. A contig that serves the site in neither
+    /// way still serves a strand where it is in line and its span lies between the spans of two
+    /// contigs that serve that strand, overlapping neither's (on both strands, the strand its
+    /// 31-mers favour, as in 2.). Any other contig is left out. A walk then
     /// ends at the first contig with an end flank landing, at its own cut, which no overlap join
     /// to a later contig overrides.
     bool flank_partition = true;
@@ -189,9 +196,10 @@ struct ScaffoldResult {
  *    run of its chain against `before` alone (a start flank landing) and against `after` alone
  *    (an end flank landing), and each segment of its chain against the guide cut to the anchors
  *    inside the site, where at least `SCAFFOLD_MIN_ANCHORS` remain (a site landing). The contig
- *    is taken in the orientation of its flank candidate with the most anchors; where the largest
- *    flank candidates of the two orientations share contig bases (a fold-back), or there is no
- *    flank candidate, in that of its placement. Flank candidates of the other orientation are
+ *    is taken in the orientation of its flank candidate with the most anchors left once all the
+ *    candidates of both orientations are taken as below, each contig base landing once; where
+ *    the largest flank candidates of the two orientations share contig bases (a fold-back), or
+ *    no flank candidate is left, in that of its placement. Flank candidates of the other orientation are
  *    dropped. Candidates are taken by anchors, most first; where one shares contig bases with a
  *    landing taken, the one with more anchors on the shared bases keeps them (the landing taken on
  *    a tie), and the other loses its anchors there and is split there, keeping pieces with at
@@ -217,7 +225,9 @@ struct ScaffoldResult {
  *    its placement, as a contig anchored in no flank, where that projects into the site, and else
  *    left out. Then, in the order of their span starts, a contig whose span does not end past
  *    those before it is left out as contained. The allele is walked
- *    from the start of the site. A contig's cut at a bound is made by its chain against the
+ *    from the start of the site. A first contig that has no start flank landing and does not
+ *    project to start at or before the start of the site is not cut there. A contig's cut at a
+ *    bound is made by its chain against the
  *    `SCAFFOLD_NEAR_FLANK` guide bases beyond the bound: where the contig equals the guide base
  *    for base from an anchor of that chain to the bound, the nearest such anchor puts the cut
  *    (`bound`); otherwise the candidates are its anchors nearest the bound, one per diagonal, back
@@ -225,8 +235,9 @@ struct ScaffoldResult {
  *    whole to the contig from the anchor, the contig's end free, at unit costs, and the candidate
  *    with the fewest edits per guide base, the nearest on a tie, cuts where its alignment ends
  *    (`flank`). The first contig used starts the allele at its cut at the start of the site;
- *    without one, called bases fill to its first anchor wholly inside the site and it is used
- *    from there (`fill`); a contig with neither is not used. Each later contig: where it projects
+ *    without one, or where that cut is not before where it ends for the walk, called bases fill
+ *    to its first anchor wholly inside the site and it is used from there (`fill`); a contig
+ *    with neither is not used. Each later contig: where it projects
  *    to start at or past the position reached, called bases fill to there (`fill`); otherwise,
  *    by the chain of the previous contig against it, of the segments that are end-to-end
  *    overlaps, neither unanchored tail longer than the segment's span, the last anchor before the

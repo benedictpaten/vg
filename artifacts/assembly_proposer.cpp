@@ -606,6 +606,8 @@ static void add_counters(ScaffoldCounters& into, const ScaffoldCounters& more) {
     into.skipped_bridge_bases += more.skipped_bridge_bases;
     into.flankless_contigs += more.flankless_contigs;
     into.flankless_bases += more.flankless_bases;
+    into.between_contigs += more.between_contigs;
+    into.between_bases += more.between_bases;
     into.end_flank_stops += more.end_flank_stops;
     into.no_anchor += more.no_anchor;
     into.min_anchors += more.min_anchors;
