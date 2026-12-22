@@ -2138,8 +2138,9 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                                 found.homopolymer_genotype = homopolymer_alleles_of_lengths(
                                     hp_site.hp, interiors, chosen_n);
                             }
-                            if (phased_ok && found.strands[0].reads >= 6
-                                && found.strands[1].reads >= 6
+                            if (((phased_ok && found.strands[0].reads >= 6
+                                  && found.strands[1].reads >= 6)
+                                 || (!phased_ok && !single_site_hp && obs.size() >= 12))
                                 && (found.strands[0].candidate || found.strands[1].candidate)) {
                                 tl_phased_hp_strands = std::array<string, 2>{
                                     hp_site.hp.common_prefix

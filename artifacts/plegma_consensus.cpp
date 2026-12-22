@@ -302,18 +302,24 @@ PlegmaDiploidResult plegma_phased_consensus_vg(const vector<string>& reads,
         }
         const size_t cap_total = max_per_hap * 2;
         vector<size_t> chosen;
-        for (size_t idx : pick_longest_evenly(h0, reads, max_per_hap)) {
+        const vector<size_t> chosen0 = pick_longest_evenly(h0, reads, max_per_hap);
+        const vector<size_t> chosen1 = pick_longest_evenly(h1, reads, max_per_hap);
+        chosen.reserve(cap_total);
+        for (size_t idx : chosen0) {
             chosen.push_back(idx);
         }
-        for (size_t idx : pick_longest_evenly(h1, reads, max_per_hap)) {
+        for (size_t idx : chosen1) {
             chosen.push_back(idx);
         }
-        if (chosen.size() < cap_total && !hu.empty()) {
+        // Match plegma/region.mojo phased_region: only top up with unlabelled reads when a
+        // haplotype has fewer than MIN_LABELLED_PER_HAP (8) labelled reads.
+        static constexpr size_t kMinLabelledPerHap = 8;
+        if (chosen.size() < cap_total && !hu.empty()
+            && std::min(chosen0.size(), chosen1.size()) < kMinLabelledPerHap) {
             for (size_t idx : pick_longest_evenly(hu, reads, cap_total - chosen.size())) {
                 chosen.push_back(idx);
             }
         }
-        std::ranges::sort(chosen);
         if (chosen.empty()) {
             return empty;
         }
