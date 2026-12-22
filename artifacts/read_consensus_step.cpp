@@ -117,15 +117,52 @@ ReadConsensusStep::Alone ReadConsensusStep::measure(const Parts& parts,
     if (graph.get_id(start) == graph.get_id(end)) {
         return alone;
     }
-    size_t shortest = std::numeric_limits<size_t>::max();
-    for (int strand = 0; strand < 2; ++strand) {
-        optional<string> called;
-        if (const optional<string> spelled = splicer.strand_sequence(site, strand)) {
-            called = bases_between(*spelled, graph.get_length(start), graph.get_length(end));
+    auto has_hp_run = [](const string& before, const string& mid, const string& after,
+                         size_t min_run) -> bool {
+        if (mid.size() > 64) {
+            return false;
         }
-        if (called) {
-            alone.longest = std::max(alone.longest, called->size());
-            shortest = std::min(shortest, called->size());
+        char prev = 0;
+        size_t run = 0;
+        auto scan = [&](char c) -> bool {
+            if (c == prev && (c == 'A' || c == 'C' || c == 'G' || c == 'T')) {
+                if (++run >= min_run) {
+                    return true;
+                }
+            } else {
+                prev = c;
+                run = 1;
+            }
+            return false;
+        };
+        const size_t b_start = before.size() > 8 ? before.size() - 8 : 0;
+        for (size_t i = b_start; i < before.size(); ++i) {
+            if (scan(before[i])) {
+                return true;
+            }
+        }
+        for (char c : mid) {
+            if (scan(c)) {
+                return true;
+            }
+        }
+        const size_t a_end = std::min<size_t>(after.size(), 8);
+        for (size_t i = 0; i < a_end; ++i) {
+            if (scan(after[i])) {
+                return true;
+            }
+        }
+        return false;
+    };
+    size_t shortest = std::numeric_limits<size_t>::max();
+    optional<string> called_seq[2];
+    for (int strand = 0; strand < 2; ++strand) {
+        if (const optional<string> spelled = splicer.strand_sequence(site, strand)) {
+            called_seq[strand] = bases_between(*spelled, graph.get_length(start), graph.get_length(end));
+        }
+        if (called_seq[strand]) {
+            alone.longest = std::max(alone.longest, called_seq[strand]->size());
+            shortest = std::min(shortest, called_seq[strand]->size());
         }
     }
     if (shortest == std::numeric_limits<size_t>::max()) {
@@ -145,7 +182,17 @@ ReadConsensusStep::Alone ReadConsensusStep::measure(const Parts& parts,
         && !options.consensus.keep_homopolymer_lengths) {
         if (spans.start_gap >= 2 || spans.end_gap >= 2) {
             alone.can_disagree = true;
-        } else if (site.placement.level == 0) {
+        } else if (alone.signal >= 2.0 && (spans.start_gap >= 1 || spans.end_gap >= 1)) {
+            alone.can_disagree = true;
+        } else if (alone.signal >= 2.0) {
+            const string start_seq = graph.get_sequence(start);
+            const string end_seq = graph.get_sequence(end);
+            if ((called_seq[0] && has_hp_run(start_seq, *called_seq[0], end_seq, 6))
+                || (called_seq[1] && has_hp_run(start_seq, *called_seq[1], end_seq, 6))) {
+                alone.can_disagree = true;
+            }
+        }
+        if (!alone.can_disagree && site.placement.level == 0) {
             const unordered_set<nid_t>* bounds = snarl_bounds.empty() ? nullptr : &snarl_bounds;
             if (linear_repeat_extends(graph, start, end, bounds)) {
                 alone.can_disagree = true;
@@ -1601,7 +1648,17 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                         }
                         phased_ok = phased_ok && !obs.empty() && (2 * told >= obs.size());
                     }
-                    if (obs.size() >= options.reads_needed(clamp)) {
+                    const size_t total_span_reads =
+                        single_site_hp && first_site.score != nullptr
+                            ? (size_t)first_site.score->spans.reads
+                            : obs.size();
+                    const size_t non_hp_reads =
+                        total_span_reads > obs.size() ? (total_span_reads - obs.size()) : 0;
+                    const bool has_non_hp_alt =
+                        single_site_hp
+                        && non_hp_reads >= options.reads_needed(clamp)
+                        && non_hp_reads * 5 >= total_span_reads;
+                    if (!has_non_hp_alt && obs.size() >= options.reads_needed(clamp)) {
                         const int called_n[2] = {*called_n0, *called_n1};
                         // The run length chosen for each strand: what it is called as, until
                         // its reads gain enough by another.
@@ -1982,6 +2039,36 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                     continue;
                 }
                 found.strands[strand].consensus = std::move(*cand[strand]);
+            }
+            if (!options.consensus.keep_homopolymer_lengths && hp_model != nullptr
+                && effective_run.members.size() == 1 && !effective_run.extended()
+                && found.treats() && first_site.alleles.walks.size() >= 2) {
+                const string chosen[2] = {
+                    found.strands[0].consensus ? *found.strands[0].consensus : win_called[0],
+                    found.strands[1].consensus ? *found.strands[1].consensus : win_called[1]
+                };
+                const size_t bl = parts.graph->get_length(orig_start);
+                const size_t al = parts.graph->get_length(orig_end);
+                int allele_idx[2] = {-1, -1};
+                for (size_t a = 0; a < first_site.alleles.walks.size(); ++a) {
+                    const optional<string> spelled =
+                        bases_between(first_site.alleles.sequence(*parts.graph, a), bl, al);
+                    if (!spelled) {
+                        continue;
+                    }
+                    for (int s = 0; s < 2; ++s) {
+                        if (allele_idx[s] < 0 && *spelled == chosen[s]) {
+                            allele_idx[s] = (int)a;
+                        }
+                    }
+                }
+                if (allele_idx[0] >= 0 && allele_idx[1] >= 0) {
+                    vector<int> gt = {allele_idx[0], allele_idx[1]};
+                    if (!phased_ok && gt[0] > gt[1]) {
+                        std::swap(gt[0], gt[1]);
+                    }
+                    found.homopolymer_genotype = std::move(gt);
+                }
             }
         }
     } else {
