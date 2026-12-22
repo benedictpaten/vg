@@ -901,24 +901,63 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
                     out.push_back(std::move(candidate));
                     return;
                 }
+                // Tier-2 fallback (HiFi-only): when an oversized run contains an SV-sized member
+                // (>=200 bp) merged with small sites (e.g. a poly-A/T indel merged into a >2 kb SV
+                // window), split across a junction holding a >=60 bp repeat-free interior anchor
+                // strictly between edge gaps. Dense small-variant clusters are left untouched.
+                constexpr size_t kSvMemberMinBases = 200;
+                bool has_sv_member = false;
+                for (size_t m : candidate.members) {
+                    if (alone[m].longest >= kSvMemberMinBases) {
+                        has_sv_member = true;
+                        break;
+                    }
+                }
+                auto is_interior_clean_junction = [&](size_t left, size_t right) -> bool {
+                    if (!has_sv_member) {
+                        return false;
+                    }
+                    const size_t min_clean = 2 * static_cast<size_t>(pgphase_noisy::kDefaultSplitFlank);
+                    const size_t left_gap = std::max(alone[left].end_gap, alone[left].run_end_gap);
+                    const size_t right_gap = std::max(alone[right].start_gap, alone[right].run_start_gap);
+                    if (bases_after[left] < left_gap + right_gap + min_clean) {
+                        return false;
+                    }
+                    string jseq;
+                    for (const handle_t& h : nodes_after[left]) {
+                        jseq += graph.get_sequence(h);
+                    }
+                    if (jseq.size() < left_gap + right_gap + min_clean) {
+                        return false;
+                    }
+                    const auto ivs = pgphase_noisy::extension_intervals(jseq);
+                    return pgphase_noisy::has_uncovered_stretch(
+                        ivs, static_cast<int>(left_gap),
+                        static_cast<int>(jseq.size() - right_gap),
+                        static_cast<int>(min_clean));
+                };
                 size_t best_k = none;
                 size_t best_diff = std::numeric_limits<size_t>::max();
                 size_t best_jlen = 0;
-                for (size_t k = 1; k < n; ++k) {
-                    const size_t ml = candidate.members[k - 1];
-                    const size_t mr = candidate.members[k];
-                    if (!is_clean_non_repeat_junction(ml, mr)) {
-                        continue;
-                    }
-                    const size_t lspan = left_spans[k - 1];
-                    const size_t jlen = bases_after[ml];
-                    const size_t rspan = total_span > lspan + jlen ? total_span - lspan - jlen : 0;
-                    const size_t diff = lspan > rspan ? lspan - rspan : rspan - lspan;
-                    if (best_k == none || diff < best_diff
-                        || (diff == best_diff && jlen > best_jlen)) {
-                        best_k = k;
-                        best_diff = diff;
-                        best_jlen = jlen;
+                for (int tier = 0; tier < 2 && best_k == none; ++tier) {
+                    for (size_t k = 1; k < n; ++k) {
+                        const size_t ml = candidate.members[k - 1];
+                        const size_t mr = candidate.members[k];
+                        const bool ok = (tier == 0) ? is_clean_non_repeat_junction(ml, mr)
+                                                    : is_interior_clean_junction(ml, mr);
+                        if (!ok) {
+                            continue;
+                        }
+                        const size_t lspan = left_spans[k - 1];
+                        const size_t jlen = bases_after[ml];
+                        const size_t rspan = total_span > lspan + jlen ? total_span - lspan - jlen : 0;
+                        const size_t diff = lspan > rspan ? lspan - rspan : rspan - lspan;
+                        if (best_k == none || diff < best_diff
+                            || (diff == best_diff && jlen > best_jlen)) {
+                            best_k = k;
+                            best_diff = diff;
+                            best_jlen = jlen;
+                        }
                     }
                 }
                 if (best_k == none) {
