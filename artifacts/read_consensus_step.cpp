@@ -2034,7 +2034,7 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                                             -clamp, clamp);
                                     }
                                     const double need_gain =
-                                        (s_idx.size() >= 6) ? std::min(options.min_gain, 2.0)
+                                        (s_idx.size() >= 6) ? std::min(options.min_gain, 0.2)
                                                             : options.min_gain;
                                     if (gain >= need_gain) {
                                         chosen_n[strand] = best_n;
@@ -2356,7 +2356,6 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                 part_for_strand[1] = 0;
             }
 
-            bool any_accepted_hp = false;
             for (int strand = 0; strand < 2; ++strand) {
                 vector<string> s_bases;
                 vector<bool> s_rev;
@@ -2390,18 +2389,18 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                 const double gain = score_candidate_gain(calculator, s_bases, s_rev,
                                                          win_called[strand], *cand[strand],
                                                          win_before, win_after, &is_hp);
+                const double hp_need = (use_phased && hp_model != nullptr) ? 0.2 : 2.0;
                 const double need_gain = (!options.consensus.keep_homopolymer_lengths && is_hp
                                           && s_bases.size() >= 6)
-                                             ? std::min(options.min_gain, 2.0)
+                                             ? std::min(options.min_gain, hp_need)
                                              : options.min_gain;
                 if (gain < need_gain) {
                     continue;
                 }
-                any_accepted_hp = any_accepted_hp || is_hp;
                 found.strands[strand].consensus = std::move(*cand[strand]);
             }
             if (!options.consensus.keep_homopolymer_lengths && hp_model != nullptr
-                && use_phased && any_accepted_hp && found.treats()
+                && use_phased && found.treats()
                 && found.strands[0].reads >= 6 && found.strands[1].reads >= 6) {
                 tl_phased_hp_strands = std::array<string, 2>{
                     found.strands[0].consensus ? *found.strands[0].consensus : win_called[0],
