@@ -316,6 +316,9 @@ public:
     /// Set the selected gRef fragments that `route_flat` makes parents for, which must outlive
     /// the writer's use, or none.
     void set_route_fragments(const RouteFragments* fragments) { route_fragments = fragments; }
+    /// Enable or disable dropping degenerate flat SV records (DP <= 1 or >= 50% N ALT).
+    void set_drop_degenerate_sv(bool enable) { drop_degenerate_sv = enable; }
+    bool drops_degenerate_sv() const { return drop_degenerate_sv; }
 
     /// Return whether gRef fragments are selected, so that records can have routes.
     bool has_route_fragments() const {
@@ -471,6 +474,9 @@ private:
     mutable std::condition_variable flat_wide_ended;
     /// The selected gRef fragments, if any.
     const RouteFragments* route_fragments = nullptr;
+    /// When true (enabled on HiFi), `write_flat` drops SV records (|ALT - REF| >= 50 bp) backed
+    /// by at most one read (DP <= 1) or carrying an SV ALT allele that is at least 50% N bases.
+    bool drop_degenerate_sv = false;
     /// What the writer has done with flat records, for the report.
     mutable FlatCounters flat_counters;
 };

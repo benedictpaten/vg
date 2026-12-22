@@ -1326,6 +1326,56 @@ void BlockRecordWriter::cut_flat(const PathPositionHandleGraph& graph, const Fla
     }
 }
 
+namespace {
+
+/// Return true if `line` is a flat SV record (|ALT - REF| >= 50 bp for a non-`*` ALT) that is
+/// backed by at most one read (DP <= 1) or carries an SV ALT allele that is at least 50% N bases.
+bool is_degenerate_sv_record(const vcflib::Variant& line, const string& sample_name) {
+    if (line.alt.empty()) {
+        return false;
+    }
+    const size_t ref_len = line.ref.size();
+    bool is_sv = false;
+    for (const string& alt : line.alt) {
+        if (alt == "*") {
+            continue;
+        }
+        const size_t diff = alt.size() > ref_len ? alt.size() - ref_len : ref_len - alt.size();
+        if (diff >= 50) {
+            is_sv = true;
+            size_t n_count = 0;
+            for (char c : alt) {
+                if (c == 'N' || c == 'n') {
+                    ++n_count;
+                }
+            }
+            if (n_count * 2 >= alt.size()) {
+                return true;
+            }
+        }
+    }
+    if (!is_sv) {
+        return false;
+    }
+    const auto sample_it = line.samples.find(sample_name);
+    if (sample_it == line.samples.end()) {
+        return false;
+    }
+    const auto dp_it = sample_it->second.find("DP");
+    if (dp_it == sample_it->second.end() || dp_it->second.empty()) {
+        return false;
+    }
+    const string& dp_str = dp_it->second.front();
+    if (dp_str.empty() || dp_str == ".") {
+        return false;
+    }
+    char* end = nullptr;
+    const long dp = std::strtol(dp_str.c_str(), &end, 10);
+    return end != dp_str.c_str() && *end == '\0' && dp <= 1;
+}
+
+}
+
 int BlockRecordWriter::write_flat(const PathPositionHandleGraph& graph, const FlatSite& flat,
                                   const string& sample_name, const NodeTranslation* translation,
                                   const SiteRecord& record, GLLayout gl_layout,
@@ -1355,6 +1405,9 @@ int BlockRecordWriter::write_flat(const PathPositionHandleGraph& graph, const Fl
     // A record on a fragment is ordered after the run's records.
     size_t on_fragment = run.cuts.size();
     for (size_t i = 0; i < built.size(); ++i) {
+        if (drop_degenerate_sv && is_degenerate_sv_record(built[i], sample_name)) {
+            continue;
+        }
         const bool routed = cut_of[i] == none;
         if (add_line(built[i], routed ? on_fragment++ : cut_of[i])) {
             ++added;
