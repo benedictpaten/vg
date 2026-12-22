@@ -1044,7 +1044,7 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
         }
     }
     if (ext.left_nodes.empty() && start_gap >= 2 && graph.get_length(start) <= kMaxAnchorNodeLen) {
-        static constexpr size_t kMaxGapExtNodes = 16;
+        static constexpr size_t kMaxGapExtNodes = 64;
         const size_t want_len = start_gap + 12;
         vector<handle_t> chain{start};
         string acc = graph.get_sequence(start);
@@ -1175,7 +1175,7 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
         }
     }
     if (ext.right_nodes.empty() && end_gap >= 2 && graph.get_length(end) <= kMaxAnchorNodeLen) {
-        static constexpr size_t kMaxGapExtNodes = 16;
+        static constexpr size_t kMaxGapExtNodes = 64;
         const size_t want_len = end_gap + 12;
         vector<handle_t> chain{end};
         string acc = graph.get_sequence(end);
