@@ -2485,7 +2485,9 @@ bool ReadConsensusStep::can_merge(const Parts& parts, const vector<StagedSite*>&
     // as it is where one has a change called.
     const bool blocked = edits_between(*parts.graph, *parts.phase_table, edit_sites_on, run,
                                        found.edits_between);
-    return placed_alike(snarls, run) && (!blocked || run.extended());
+    const bool hifi_allow_edits = !options.consensus.keep_homopolymer_lengths
+                                  && options.consensus.method == ConsensusMethod::plegma;
+    return placed_alike(snarls, run) && (!blocked || run.extended() || hifi_allow_edits);
 }
 
 void ReadConsensusStep::index_edit_sites(const Parts& parts) {
