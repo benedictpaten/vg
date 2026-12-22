@@ -390,6 +390,11 @@ struct Item {
     vector<Landing> landings;
     bool in_line = true;
     bool flank = false;
+    /// Where it ends projected from its first landing by its own length, where that landing is a
+    /// start flank landing in the orientation it is taken in; and where it starts projected from
+    /// its last landing, where that is an end flank landing.
+    optional<int64_t> head_end;
+    optional<int64_t> tail_start;
     /// The contig taken by its placement, where it has one.
     unique_ptr<Item> plain;
 };
@@ -889,9 +894,16 @@ bool Scaffolder::flank_anchored(const Item& item, int strand) const {
     const bool short_after = guides[strand]->after.size() < SCAFFOLD_SHORT_FLANK;
     const bool reaches_start = start_flank || (short_before && item.projected_start < start);
     const bool reaches_end = end_flank || (short_after && item.projected_end > end);
+    // Or so projected from its start flank landing by its own length, where a later landing
+    // puts it past the end bound (a walk holding more copies of a repeat than the contig can do
+    // so), and the mirror image.
+    const int64_t head_end = item.head_end.value_or(item.projected_end);
+    const int64_t tail_start = item.tail_start.value_or(item.projected_start);
     return (reaches_start && reaches_end)
            || (start_flank && item.projected_end > start && item.projected_end < end + landing)
-           || (end_flank && item.projected_start < end && item.projected_start > start - landing);
+           || (end_flank && item.projected_start < end && item.projected_start > start - landing)
+           || (start_flank && !end_flank && head_end > start && head_end < end + landing)
+           || (end_flank && !start_flank && tail_start < end && tail_start > start - landing);
 }
 
 optional<Item> Scaffolder::make_item(size_t contig, int strand) {
@@ -976,6 +988,14 @@ optional<Item> Scaffolder::make_item(size_t contig, int strand) {
         }
     }
     item.flank = !item.start_flank.empty() || !item.end_flank.empty();
+    if (!landed.empty() && landed.front().kind == 'L' && !landed.front().reversed) {
+        const Anchor& head = landed.front().anchors.front();
+        item.head_end = int64_t(head.first) - int64_t(head.second) + n;
+    }
+    if (!landed.empty() && landed.back().kind == 'R' && !landed.back().reversed) {
+        const Anchor& tail = landed.back().anchors.back();
+        item.tail_start = int64_t(tail.first) - int64_t(tail.second);
+    }
     if (where) {
         auto plain = std::make_unique<Item>();
         plain->contig = contig;
@@ -1399,9 +1419,9 @@ Walk Scaffolder::walk(int strand, int64_t start, int64_t end, const vector<const
                 continue;
             }
             if (previous != nullptr && fill_to > reached) {
-                // The previous contig already holds `surplus` bases more than the guide has where it
-                // lies: a walk shorter there is longer elsewhere, as a panel that sizes or orders
-                // a repeat array differently is, and called bases from the gap after it would give
+                // The previous contig gave `surplus` bases more than the guide it took the walk
+                // over: a walk shorter there is longer elsewhere, as a panel that sizes or orders a
+                // repeat array differently is, and called bases from the gap after it would give
                 // them twice. They are left out of the fill there.
                 reached = std::min(fill_to, reached + surplus);
                 if (reached == fill_to && junction == ScaffoldJunction::fill) {
@@ -1409,6 +1429,8 @@ Walk Scaffolder::walk(int strand, int64_t start, int64_t end, const vector<const
                 }
             }
             fill(reached, fill_to);
+            // Where on the guide the contig's bases start.
+            const int64_t started_at = std::max(reached, fill_to);
             if (first) {
                 out.first = &item;
                 out.first_out = out_at_start;
@@ -1423,12 +1445,8 @@ Walk Scaffolder::walk(int strand, int64_t start, int64_t end, const vector<const
             reached = std::max(reached, next);
             previous = &item;
             previous_end = to;
-            surplus = 0;
-            if (!item.anchors.empty()) {
-                const Anchor& head = item.anchors.front();
-                const Anchor& tail = item.anchors.back();
-                surplus = std::max<int64_t>(0, (int64_t(tail.second) - head.second) - (int64_t(tail.first) - head.first));
-            }
+            // What the contig gave beyond the guide it took the walk over.
+            surplus = std::max<int64_t>(0, int64_t(allele.bases.size() - had) - (reached - started_at));
             ended_inside = cut_inside;
             out.last = &item;
             out.last_out = passes && !cut_inside ? end_out : 0;
@@ -1749,9 +1767,12 @@ ScaffoldResult Scaffolder::run() {
                 if (!other) {
                     continue;
                 }
-                before = before || other->span_end < item->span_start;
-                after = after || other->span_start > item->span_end;
-                overlaps = overlaps || !(other->span_end < item->span_start || other->span_start > item->span_end);
+                // Its extent: its span, no further from a flank landing at its end than its length.
+                const int64_t from = std::max(other->span_start, other->tail_start.value_or(other->span_start));
+                const int64_t to = std::min(other->span_end, other->head_end.value_or(other->span_end));
+                before = before || to < item->span_start;
+                after = after || from > item->span_end;
+                overlaps = overlaps || !(to < item->span_start || from > item->span_end);
             }
             between[strand] = before && after && !overlaps;
         }

@@ -146,11 +146,14 @@ struct ScaffoldOptions {
     /// taken in. A contig serves the site where it lands in both flanks. It also serves the site
     /// where it lands in one flank and its other end is projected inside the site, or past the
     /// other bound by fewer than `SCAFFOLD_KMER + SCAFFOLD_MIN_ANCHORS - 1` bases, too few to
-    /// land. At a chromosome's end, where a flank is shorter than `SCAFFOLD_SHORT_FLANK`, a
+    /// land; or where that end, projected instead from a flank landing at the contig's own end by
+    /// the contig's length, is (a later landing on a repeat the walk holds more copies of can
+    /// project it past the other bound). At a chromosome's end, where a flank is shorter than `SCAFFOLD_SHORT_FLANK`, a
     /// contig may run past that bound without landing. A contig that serves the site in neither
     /// way still serves a strand where it is in line and its span lies between the spans of two
     /// contigs that serve that strand, overlapping neither's (on both strands, the strand its
-    /// 31-mers favour, as in 2.). Any other contig is left out. A walk then
+    /// 31-mers favour, as in 2.); a contig's span here goes no further from a flank landing at its
+    /// own end than its length. Any other contig is left out. A walk then
     /// ends at the first contig with an end flank landing, at its own cut, which no overlap join
     /// to a later contig overrides.
     bool flank_partition = true;
@@ -239,8 +242,9 @@ struct ScaffoldResult {
  *    to its first anchor wholly inside the site and it is used from there (`fill`); a contig
  *    with neither is not used. Each later contig: where it projects
  *    to start at or past the position reached, called bases fill to there (`fill`), less as many
- *    of the first as the previous contig holds beyond the guide stretch its anchors span (its
- *    bases between its first and last anchor less the guide's); `abut` where none are left;
+ *    of the first as the previous contig gave beyond the guide it took the walk over (its bases
+ *    used less the guide from where it started to where the walk resumed); `abut` where none
+ *    are left;
  *    otherwise,
  *    by the chain of the previous contig against it, of the segments that are end-to-end
  *    overlaps, neither unanchored tail longer than the segment's span, the last anchor before the

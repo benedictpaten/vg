@@ -625,6 +625,26 @@ TEST_CASE("A first contig that does not reach the start of the site is not cut t
     REQUIRE(junction_names(*result.alleles[0]) == vector<string>{"fill", "bound"});
 }
 
+TEST_CASE("A contig whose own length from its start flank landing ends inside the site serves it",
+          "[contig_scaffold][partition]") {
+    const string before = scaffold_bases(3000, 111);
+    const string called = scaffold_bases(200000, 112);
+    const string after = scaffold_bases(3000, 113);
+    const array<optional<ScaffoldGuide>, 2> one{ScaffoldGuide{before, called, after}, nullopt};
+    // Past its first 2 kb inside the site the contig holds a longer copy of a stretch near the
+    // end of the site, its largest site landing, which projects its end past the end bound.
+    const string contig = before.substr(2000) + called.substr(0, 2000) + called.substr(190000, 8000)
+                          + scaffold_bases(5000, 114);
+    const ScaffoldResult result = scaffold_alleles(one, {{"c", contig, nullopt}}, {});
+    REQUIRE(result.flankless.empty());
+    REQUIRE(result.alleles[0]->contigs == vector<string>{"c+"});
+    REQUIRE(result.alleles[0]->bases.substr(0, 2000) == called.substr(0, 2000));
+    // A contig whose own length from there runs past the end bound is still left out.
+    const ScaffoldResult longer = scaffold_alleles(
+        one, {{"c", contig + scaffold_bases(200000, 115), nullopt}}, {});
+    REQUIRE(longer.flankless == vector<string>{"c"});
+}
+
 TEST_CASE("Called bases between two contigs are cut by what the first holds beyond its guide stretch",
           "[contig_scaffold]") {
     const string before = scaffold_bases(3000, 101);
