@@ -58,13 +58,14 @@ bool boundary_ends_in_hp(const string& anchor, const string& interior, bool left
     return in_interior > 0 && (in_anchor + in_interior) >= 4;
 }
 
-size_t noisy_leading_repeat_len(const string& seq) {
+size_t noisy_leading_repeat_len(const string& seq, size_t max_lead = 1) {
     if (seq.size() < 3) {
         return 0;
     }
+    const int end = static_cast<int>(std::min<size_t>(seq.size(), std::max<size_t>(1, max_lead)));
     const auto ivs = pgphase_noisy::extension_intervals(seq);
-    const auto w = pgphase_noisy::widen_interval(ivs, 0, 1);
-    return (w.end > 1) ? static_cast<size_t>(w.end) : 0;
+    const auto w = pgphase_noisy::widen_interval(ivs, 0, end);
+    return (w.end > end) ? static_cast<size_t>(w.end) : 0;
 }
 
 LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t start,
@@ -974,6 +975,8 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
 namespace {
 
 constexpr size_t kMaxRepeatExtBases = 400;
+constexpr size_t kMaxNoisyRepeatExtBases = 700;
+constexpr size_t kNoisyRepeatMaxLead = 16;
 constexpr size_t kMaxRepeatExtNodes = 96;
 constexpr size_t kMaxAnchorNodeLen = 400;
 
@@ -1158,6 +1161,7 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
     if (start == end) {
         return ext;
     }
+    const size_t max_ext_bases = use_noisy_intervals ? kMaxNoisyRepeatExtBases : kMaxRepeatExtBases;
 
     auto step_prev = [&](handle_t cur, handle_t& prev) -> bool {
         if (graph.get_degree(cur, true) != 1) {
@@ -1192,7 +1196,7 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
             rev.assign(s0.rbegin(), s0.rend());
         }
         handle_t cur = start;
-        while (rev.size() < kMaxRepeatExtBases && chain.size() < kMaxRepeatExtNodes) {
+        while (rev.size() < max_ext_bases && chain.size() < kMaxRepeatExtNodes) {
             handle_t prev;
             if (!step_prev(cur, prev)
                 || std::find(chain.begin(), chain.end(), prev) != chain.end()) {
@@ -1210,7 +1214,7 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
         bool used_off = false;
         auto [p, run_len] = detect_leading_repeat(rev, &used_off);
         if (use_noisy_intervals) {
-            const size_t noisy_len = noisy_leading_repeat_len(rev);
+            const size_t noisy_len = noisy_leading_repeat_len(rev, for_trigger ? 1 : kNoisyRepeatMaxLead);
             if (!for_trigger && noisy_len > run_len) {
                 run_len = std::min(noisy_len, rev.size());
                 if (p == 0) {
@@ -1240,11 +1244,11 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
                         || !snarl_bounds->contains(graph.get_id(chain[stop_idx])));
                 if (can_step_past) {
                     if (stop_idx + 1 < chain.size()
-                        && node_end_off[stop_idx] <= kMaxRepeatExtBases + kMaxAnchorNodeLen) {
+                        && node_end_off[stop_idx] <= max_ext_bases + kMaxAnchorNodeLen) {
                         ++stop_idx;
                     } else if (chain.size() < kMaxRepeatExtNodes
                                && node_end_off[stop_idx]
-                                      <= kMaxRepeatExtBases + kMaxAnchorNodeLen) {
+                                      <= max_ext_bases + kMaxAnchorNodeLen) {
                         handle_t prev;
                         if (step_prev(chain[stop_idx], prev)
                             && std::find(chain.begin(), chain.end(), prev) == chain.end()
@@ -1320,7 +1324,7 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
                 }
                 break;
             }
-            if (ps.size() > kMaxAnchorNodeLen || acc.size() + ps.size() > kMaxRepeatExtBases) {
+            if (ps.size() > kMaxAnchorNodeLen || acc.size() + ps.size() > max_ext_bases) {
                 break;
             }
             chain.push_back(prev);
@@ -1341,7 +1345,7 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
         vector<size_t> node_end_off{graph.get_sequence(end).size()};
         string fwd = graph.get_sequence(end);
         handle_t cur = end;
-        while (fwd.size() < kMaxRepeatExtBases && chain.size() < kMaxRepeatExtNodes) {
+        while (fwd.size() < max_ext_bases && chain.size() < kMaxRepeatExtNodes) {
             handle_t next;
             if (!step_next(cur, next)
                 || std::find(chain.begin(), chain.end(), next) != chain.end()) {
@@ -1359,7 +1363,7 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
         bool used_off = false;
         auto [p, run_len] = detect_leading_repeat(fwd, &used_off);
         if (use_noisy_intervals) {
-            const size_t noisy_len = noisy_leading_repeat_len(fwd);
+            const size_t noisy_len = noisy_leading_repeat_len(fwd, for_trigger ? 1 : kNoisyRepeatMaxLead);
             if (!for_trigger && noisy_len > run_len) {
                 run_len = std::min(noisy_len, fwd.size());
                 if (p == 0) {
@@ -1386,11 +1390,11 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
                         || !snarl_bounds->contains(graph.get_id(chain[stop_idx])));
                 if (can_step_past) {
                     if (stop_idx + 1 < chain.size()
-                        && node_end_off[stop_idx] <= kMaxRepeatExtBases + kMaxAnchorNodeLen) {
+                        && node_end_off[stop_idx] <= max_ext_bases + kMaxAnchorNodeLen) {
                         ++stop_idx;
                     } else if (chain.size() < kMaxRepeatExtNodes
                                && node_end_off[stop_idx]
-                                      <= kMaxRepeatExtBases + kMaxAnchorNodeLen) {
+                                      <= max_ext_bases + kMaxAnchorNodeLen) {
                         handle_t next;
                         if (step_next(chain[stop_idx], next)
                             && std::find(chain.begin(), chain.end(), next) == chain.end()
@@ -1463,7 +1467,7 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
                 }
                 break;
             }
-            if (ns.size() > kMaxAnchorNodeLen || acc.size() + ns.size() > kMaxRepeatExtBases) {
+            if (ns.size() > kMaxAnchorNodeLen || acc.size() + ns.size() > max_ext_bases) {
                 break;
             }
             chain.push_back(next);
