@@ -3,6 +3,7 @@
 #include <limits>
 #include <memory>
 #include <tuple>
+#include <array>
 
 #include "pgphase_noisy.hpp"
 #include "plegma_consensus.hpp"
@@ -215,6 +216,10 @@ ReadConsensusStep::Alone ReadConsensusStep::measure(const Parts& parts,
     return alone;
 }
 
+namespace {
+thread_local optional<std::array<string, 2>> tl_phased_hp_strands;
+}  // namespace
+
 ReadConsensusStep::RunFinding ReadConsensusStep::treat_run(const Parts& parts,
                                                            const AlleleSplicer& splicer,
                                                            const vector<StagedSite*>& snarls,
@@ -230,12 +235,38 @@ ReadConsensusStep::RunFinding ReadConsensusStep::treat_run(const Parts& parts,
         }
         ~Holding() { calculator.hold_first_fetch(false); }
     } holding(parts.genotyper->calculator());
+    tl_phased_hp_strands.reset();
     Run effective_run = run;
     RunFinding found = examine_run(parts, splicer, snarls, run, &effective_run, widen);
     if (found.treats()) {
         proposed = proposals_of(parts, splicer, snarls, effective_run, found);
         build(*proposed);
+        if (tl_phased_hp_strands && proposed && proposed->site
+            && proposed->site->score != nullptr && proposed->site->ploidy == 2) {
+            const StagedSite& site = *proposed->site;
+            const handle_t s_node = parts.sites->get_site_start(site.net);
+            const handle_t e_node = parts.sites->get_site_end(site.net);
+            const size_t bl = parts.graph->get_length(s_node);
+            const size_t al = parts.graph->get_length(e_node);
+            int allele_idx[2] = {-1, -1};
+            for (size_t a = 0; a < site.alleles.walks.size(); ++a) {
+                const optional<string> spelled =
+                    bases_between(site.alleles.sequence(*parts.graph, a), bl, al);
+                if (!spelled) {
+                    continue;
+                }
+                for (int st = 0; st < 2; ++st) {
+                    if (allele_idx[st] < 0 && *spelled == (*tl_phased_hp_strands)[st]) {
+                        allele_idx[st] = (int)a;
+                    }
+                }
+            }
+            if (allele_idx[0] >= 0 && allele_idx[1] >= 0) {
+                ProposalStep::pin_genotype(*proposed->site, {allele_idx[0], allele_idx[1]});
+            }
+        }
     }
+    tl_phased_hp_strands.reset();
     return found;
 }
 
@@ -2103,6 +2134,17 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                                 found.homopolymer_genotype = homopolymer_alleles_of_lengths(
                                     hp_site.hp, interiors, chosen_n);
                             }
+                            if (phased_ok && found.strands[0].reads >= 6
+                                && found.strands[1].reads >= 6
+                                && (found.strands[0].candidate || found.strands[1].candidate)) {
+                                tl_phased_hp_strands = std::array<string, 2>{
+                                    hp_site.hp.common_prefix
+                                        + string((size_t)(chosen_n[0] - min_interior_n), bc)
+                                        + hp_site.hp.common_suffix,
+                                    hp_site.hp.common_prefix
+                                        + string((size_t)(chosen_n[1] - min_interior_n), bc)
+                                        + hp_site.hp.common_suffix};
+                            }
                         } else {
                             for (RunFinding::Strand& on : found.strands) {
                                 on.candidate = false;
@@ -2310,6 +2352,7 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                 part_for_strand[1] = 0;
             }
 
+            bool any_accepted_hp = false;
             for (int strand = 0; strand < 2; ++strand) {
                 vector<string> s_bases;
                 vector<bool> s_rev;
@@ -2350,7 +2393,15 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                 if (gain < need_gain) {
                     continue;
                 }
+                any_accepted_hp = any_accepted_hp || is_hp;
                 found.strands[strand].consensus = std::move(*cand[strand]);
+            }
+            if (!options.consensus.keep_homopolymer_lengths && hp_model != nullptr
+                && use_phased && any_accepted_hp && found.treats()
+                && found.strands[0].reads >= 6 && found.strands[1].reads >= 6) {
+                tl_phased_hp_strands = std::array<string, 2>{
+                    found.strands[0].consensus ? *found.strands[0].consensus : win_called[0],
+                    found.strands[1].consensus ? *found.strands[1].consensus : win_called[1]};
             }
             if (!options.consensus.keep_homopolymer_lengths && hp_model != nullptr
                 && effective_run.members.size() == 1 && !effective_run.extended()
