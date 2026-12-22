@@ -6,6 +6,7 @@
  * alleles proposed for one site.
  */
 
+#include <array>
 #include <cstddef>
 #include <map>
 #include <optional>
@@ -75,6 +76,9 @@ struct SiteProposals {
     /// What each strand is called as across the run, where the proposer gives it, as the walk
     /// the strand takes with changes to its steps; otherwise the commit spells it.
     vector<AlleleProposal> called;
+    /// The strands whose assembled allele was refused: it took no contig base, or could not be
+    /// placed on the strand's called walk. Such a strand keeps its called bases whole.
+    array<bool, 2> refused{false, false};
     /// The site with the proposals as alleles, genotyped, once the commit has made it.
     optional<StagedSite> site;
     /// The proposals the site has as a walk with changes, and as bases alone.

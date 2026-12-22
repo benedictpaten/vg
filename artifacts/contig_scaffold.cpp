@@ -624,55 +624,19 @@ optional<pair<bool, vector<Landing>>> Scaffolder::landings(size_t contig, int st
             }
         }
     }
-    // The orientation: that of the largest flank candidate, but that of the placement where the
-    // largest of the two orientations share contig bases, or there is none.
-    array<optional<size_t>, 2> largest;
-    for (size_t i = 0; i < candidates_found.size(); ++i) {
-        const Landing& found = candidates_found[i];
-        if (found.kind != 'S'
-            && (!largest[found.reverse] || found.anchors.size() > candidates_found[*largest[found.reverse]].anchors.size())) {
-            largest[found.reverse] = i;
-        }
-    }
-    auto bases_of = [&](const Landing& found) {
-        const int64_t a = given(found.reverse, found.anchors.front().second);
-        const int64_t b = given(found.reverse, found.anchors.back().second) + kmer;
-        return make_pair(std::min(a, b), std::max(a, b));
-    };
-    const optional<Placed>& where = placed[contig][strand];
-    bool reverse = false;
-    if (largest[0] && largest[1] && where
-        && std::max(bases_of(candidates_found[*largest[0]]).first, bases_of(candidates_found[*largest[1]]).first)
-               < std::min(bases_of(candidates_found[*largest[0]]).second, bases_of(candidates_found[*largest[1]]).second)) {
-        reverse = where->reverse;
-        ++counted.fold_backs;
-    } else if (largest[0] || largest[1]) {
-        reverse = !(largest[0] && (!largest[1] || candidates_found[*largest[0]].anchors.size()
-                                                      >= candidates_found[*largest[1]].anchors.size()));
-    } else {
-        reverse = where ? where->reverse : false;
-    }
-    vector<Landing> ordered;
     for (Landing& found : candidates_found) {
-        if (found.kind != 'S' && found.reverse != reverse) {
-            ++counted.other_orientation_flank_landings;
-        } else {
-            for (const Anchor& anchor : found.anchors) {
-                found.at.push_back(given(found.reverse, anchor.second));
-            }
-            ordered.push_back(std::move(found));
+        for (const Anchor& anchor : found.anchors) {
+            found.at.push_back(given(found.reverse, anchor.second));
         }
     }
-    std::stable_sort(ordered.begin(), ordered.end(), [](const Landing& a, const Landing& b) {
-        return a.anchors.size() > b.anchors.size();
-    });
     // Each contig base lands once: a candidate overlapping a landing taken on the contig loses its
-    // anchors on the shared bases, or takes them, by the anchors each has there.
+    // anchors on the shared bases, or takes them, by the anchors each has there. Pieces set aside
+    // are counted where `count` is set.
     auto range_of = [](const Landing& landing) {
         const auto [low, high] = std::minmax_element(landing.at.begin(), landing.at.end());
         return make_pair(*low, *high);
     };
-    auto pieces = [&](const Landing& landing, int64_t low, int64_t high) {
+    auto pieces = [&](const Landing& landing, int64_t low, int64_t high, bool count) {
         const size_t m = landing.anchors.size();
         vector<Landing> out;
         size_t from = 0;
@@ -683,7 +647,7 @@ optional<pair<bool, vector<Landing>>> Scaffolder::landings(size_t contig, int st
             if (e < m && !dropped && !split) {
                 continue;
             }
-            if (e > from && e < from + SCAFFOLD_MIN_ANCHORS) {
+            if (count && e > from && e < from + SCAFFOLD_MIN_ANCHORS) {
                 counted.min_anchors.note(std::max(landing.at[from], landing.at[e - 1])
                                              - std::min(landing.at[from], landing.at[e - 1])
                                              + SCAFFOLD_KMER,
@@ -698,49 +662,107 @@ optional<pair<bool, vector<Landing>>> Scaffolder::landings(size_t contig, int st
         }
         return out;
     };
-    vector<Landing> taken;
-    for (Landing& found : ordered) {
-        vector<Landing> pending;
-        pending.push_back(std::move(found));
-        while (true) {
-            optional<pair<size_t, size_t>> hit;
-            for (size_t i = 0; i < pending.size() && !hit; ++i) {
-                const auto mine = range_of(pending[i]);
-                for (size_t j = 0; j < taken.size(); ++j) {
-                    const auto theirs = range_of(taken[j]);
-                    if (std::max(mine.first, theirs.first) <= std::min(mine.second, theirs.second)) {
-                        hit = make_pair(i, j);
-                        break;
+    // Candidates taken by anchors, most first.
+    auto resolve = [&](vector<Landing> ordered, bool count) {
+        std::stable_sort(ordered.begin(), ordered.end(), [](const Landing& a, const Landing& b) {
+            return a.anchors.size() > b.anchors.size();
+        });
+        vector<Landing> taken;
+        for (Landing& found : ordered) {
+            vector<Landing> pending;
+            pending.push_back(std::move(found));
+            while (true) {
+                optional<pair<size_t, size_t>> hit;
+                for (size_t i = 0; i < pending.size() && !hit; ++i) {
+                    const auto mine = range_of(pending[i]);
+                    for (size_t j = 0; j < taken.size(); ++j) {
+                        const auto theirs = range_of(taken[j]);
+                        if (std::max(mine.first, theirs.first) <= std::min(mine.second, theirs.second)) {
+                            hit = make_pair(i, j);
+                            break;
+                        }
                     }
                 }
+                if (!hit) {
+                    break;
+                }
+                const auto [i, j] = *hit;
+                const auto mine = range_of(pending[i]);
+                const auto theirs = range_of(taken[j]);
+                const int64_t low = std::max(mine.first, theirs.first), high = std::min(mine.second, theirs.second);
+                auto on = [&](const Landing& landing) {
+                    return std::count_if(landing.at.begin(), landing.at.end(),
+                                         [&](int64_t x) { return x >= low && x <= high; });
+                };
+                if (on(pending[i]) > on(taken[j])) {
+                    vector<Landing> split = pieces(taken[j], low, high, count);
+                    taken.erase(taken.begin() + j);
+                    taken.insert(taken.begin() + j, std::make_move_iterator(split.begin()),
+                                 std::make_move_iterator(split.end()));
+                } else {
+                    vector<Landing> split = pieces(pending[i], low, high, count);
+                    pending.erase(pending.begin() + i);
+                    pending.insert(pending.begin() + i, std::make_move_iterator(split.begin()),
+                                   std::make_move_iterator(split.end()));
+                }
             }
-            if (!hit) {
-                break;
-            }
-            const auto [i, j] = *hit;
-            const auto mine = range_of(pending[i]);
-            const auto theirs = range_of(taken[j]);
-            const int64_t low = std::max(mine.first, theirs.first), high = std::min(mine.second, theirs.second);
-            auto on = [&](const Landing& landing) {
-                return std::count_if(landing.at.begin(), landing.at.end(),
-                                     [&](int64_t x) { return x >= low && x <= high; });
-            };
-            if (on(pending[i]) > on(taken[j])) {
-                vector<Landing> split = pieces(taken[j], low, high);
-                taken.erase(taken.begin() + j);
-                taken.insert(taken.begin() + j, std::make_move_iterator(split.begin()),
-                             std::make_move_iterator(split.end()));
-            } else {
-                vector<Landing> split = pieces(pending[i], low, high);
-                pending.erase(pending.begin() + i);
-                pending.insert(pending.begin() + i, std::make_move_iterator(split.begin()),
-                               std::make_move_iterator(split.end()));
+            for (Landing& landing : pending) {
+                taken.push_back(std::move(landing));
             }
         }
-        for (Landing& landing : pending) {
-            taken.push_back(std::move(landing));
+        return taken;
+    };
+    // The orientation: that of the largest flank candidate, but that of the placement where the
+    // largest of the two orientations share contig bases. A flank candidate counts by what is
+    // left of it once every candidate of both orientations lands each contig base once: one
+    // whose bases land in the site with more anchors, as a repeat that reads the same both ways
+    // can make, does not choose the orientation. With no flank candidate left, the orientation
+    // is the placement's.
+    array<optional<size_t>, 2> largest;
+    for (size_t i = 0; i < candidates_found.size(); ++i) {
+        const Landing& found = candidates_found[i];
+        if (found.kind != 'S'
+            && (!largest[found.reverse] || found.anchors.size() > candidates_found[*largest[found.reverse]].anchors.size())) {
+            largest[found.reverse] = i;
         }
     }
+    array<size_t, 2> left_of_largest{0, 0};
+    if (largest[0] || largest[1]) {
+        for (const Landing& piece : resolve(candidates_found, false)) {
+            if (piece.kind != 'S') {
+                left_of_largest[piece.reverse] = std::max(left_of_largest[piece.reverse], piece.anchors.size());
+            }
+        }
+    }
+    auto bases_of = [&](const Landing& found) {
+        const int64_t a = given(found.reverse, found.anchors.front().second);
+        const int64_t b = given(found.reverse, found.anchors.back().second) + kmer;
+        return make_pair(std::min(a, b), std::max(a, b));
+    };
+    const optional<Placed>& where = placed[contig][strand];
+    bool reverse = false;
+    if (largest[0] && largest[1] && where
+        && std::max(bases_of(candidates_found[*largest[0]]).first, bases_of(candidates_found[*largest[1]]).first)
+               < std::min(bases_of(candidates_found[*largest[0]]).second, bases_of(candidates_found[*largest[1]]).second)) {
+        reverse = where->reverse;
+        ++counted.fold_backs;
+    } else if (left_of_largest[0] > 0 || left_of_largest[1] > 0) {
+        reverse = left_of_largest[1] > left_of_largest[0];
+    } else if (where) {
+        reverse = where->reverse;
+    } else if (largest[0] || largest[1]) {
+        reverse = !(largest[0] && (!largest[1] || candidates_found[*largest[0]].anchors.size()
+                                                      >= candidates_found[*largest[1]].anchors.size()));
+    }
+    vector<Landing> ordered;
+    for (Landing& found : candidates_found) {
+        if (found.kind != 'S' && found.reverse != reverse) {
+            ++counted.other_orientation_flank_landings;
+        } else {
+            ordered.push_back(std::move(found));
+        }
+    }
+    vector<Landing> taken = resolve(std::move(ordered), true);
     if (taken.empty()) {
         return nullopt;
     }
@@ -1284,10 +1306,15 @@ Walk Scaffolder::walk(int strand, int64_t start, int64_t end, const vector<const
             int64_t from = 0;
             ScaffoldJunction junction = ScaffoldJunction::fill;
             char out_at_start = 0;
+            // A first contig that neither lands in the start flank nor projects to reach the start
+            // of the site is not cut there: anchors a repeat gives it in the guide before the site
+            // would cut it where it does not run. Called bases fill to its first anchor inside.
+            const bool reaches_start = !item.start_flank.empty() || item.projected_start <= start;
             if (first && first_pass && !item.start_flank.empty() && (out_at_start = out_of_line(item, true, start, strand))) {
                 from = 0;
             } else if (first) {
-                if (const auto cut = item_flank_cut(item, strand, start, true, count)) {
+                const auto cut = reaches_start ? item_flank_cut(item, strand, start, true, count) : nullopt;
+                if (cut) {
                     from = cut->first;
                     junction = cut->second;
                 } else if (!inside.empty()) {
@@ -1358,6 +1385,13 @@ Walk Scaffolder::walk(int strand, int64_t start, int64_t end, const vector<const
                 to = bases.size();
                 next = item.in_line ? item.projected_end
                                     : covered_to(std::max({reached, fill_to, first ? start : item.span_start}));
+            }
+            if (to <= from && first && !out_at_start && junction != ScaffoldJunction::fill && !inside.empty()) {
+                // A start cut at or past where the contig ends for the walk is not where it runs:
+                // called bases fill to its first anchor inside the site instead.
+                fill_to = inside.front().first;
+                from = inside.front().second;
+                junction = ScaffoldJunction::fill;
             }
             if (to <= from) {
                 continue;

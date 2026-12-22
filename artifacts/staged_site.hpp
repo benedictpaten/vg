@@ -1,6 +1,7 @@
 #ifndef VG_STAGED_SITE_HPP_INCLUDED
 #define VG_STAGED_SITE_HPP_INCLUDED
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -201,6 +202,10 @@ struct StagedSite {
     /// The fill of each allele assembled from the reads of a strand, from
     /// `first_assembled_allele` on, in the order of the alleles.
     vector<AlleleFill> assembled_fill;
+
+    /// The strands whose assembled allele was refused (`SiteProposals::refused`): each keeps
+    /// its called bases whole, which are marked as fill.
+    std::array<bool, 2> assembly_refused{false, false};
 
     /// Return the fill of allele `allele`, or null where it is not assembled.
     const AlleleFill* fill_of(int allele) const {

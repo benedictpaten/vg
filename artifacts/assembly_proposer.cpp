@@ -2515,7 +2515,7 @@ optional<SpanRefusal> AssemblyProposer::file_run(
         parts, unit.name, span.label, first.record_key, span.sites,
         parts.sites->get_site_start(first.net),
         parts.sites->get_site_end(span.sites.back()->net), span.windows, built.alleles, counts,
-        unit.alleles, report, run_tasks);
+        unit.alleles, report, run_tasks, nullptr, &run.refused);
     SpanRefusal why = SpanRefusal::none_kept;
     if (!run.proposals.empty()) {
         // What each strand is called as across the run: its bases across the window, with
@@ -3026,15 +3026,17 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
             continue;
         }
         string why_none;
+        array<bool, 2> refused{false, false};
         vector<AlleleProposal> proposals = propose_strands(
             parts, unit.name, site.id, site.record_key, {&site},
             parts.sites->get_site_start(site.net), parts.sites->get_site_end(site.net),
             unit.windows[k], done[k].result.alleles, counts, unit.alleles, report, run_tasks,
-            &why_none);
+            &why_none, &refused);
         if (!proposals.empty()) {
             unit.claimed.insert(unit.top_members[k]);
             proposed.push_back(SiteProposals{.run = SiteRun{{unit.top_members[k]}, {}},
-                                             .proposals = std::move(proposals)});
+                                             .proposals = std::move(proposals),
+                                             .refused = refused});
         } else if (ran) {
             mark_unused(parts, site, why_none, counts);
         }
@@ -3118,9 +3120,12 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
         const array<optional<Window>, 2>& both,
         const array<optional<ScaffoldedAllele>, 2>& scaffolded, AssemblyCounts& counts,
         vector<ScaffoldedAllele>& offered, ostream& report,
-        const RealignRunner& run_tasks, string* why_none) const {
+        const RealignRunner& run_tasks, string* why_none, array<bool, 2>* refused) const {
     const PathPositionHandleGraph& graph = *parts.graph;
     vector<AlleleProposal> proposals;
+    if (refused != nullptr) {
+        *refused = {false, false};
+    }
     // Each strand's allele and where it is placed on the strand's called walk.
     array<optional<Placement>, 2> placements;
     string alleles[2];
@@ -3163,6 +3168,9 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
         }
         if (!placed) {
             ++counts.refused;
+            if (refused != nullptr) {
+                (*refused)[strand] = true;
+            }
         } else {
             ++counts.alleles;
             differs[strand] = built->bases != called;

@@ -1930,6 +1930,26 @@ void MultiPassCaller::collect_assembly_marks() {
         bool carried = false;
         for (int strand = 0; strand < 2; ++strand) {
             const optional<int> trav = splicer.strand_traversal(site, strand);
+            if (trav && !site.is_assembled_allele(*trav) && site.assembly_refused[strand]) {
+                // A strand whose assembled allele was refused keeps its called bases whole: all
+                // of them are fill.
+                Traversal walk;
+                StepSequences steps;
+                if (splicer.strand_walk(site, strand, walk, steps) && walk.size() >= 2) {
+                    size_t length = 0;
+                    for (size_t k = 1; k + 1 < walk.size(); ++k) {
+                        length += steps.empty() ? graph.get_length(walk[k]) : steps[k].size();
+                    }
+                    if (length > 0) {
+                        AlleleFill whole{.length = length, .stretches = {{0, length}}};
+                        fill_marks_of[site.record_key].push_back(marks.size());
+                        marks.push_back(RegionMark{.path = span->contig, .start = span->start,
+                                                   .end = span->end, .kind = MarkKind::fill,
+                                                   .strand = strand, .fill = std::move(whole)});
+                    }
+                }
+                continue;
+            }
             if (!trav || !site.is_assembled_allele(*trav)) {
                 continue;
             }

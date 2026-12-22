@@ -572,6 +572,40 @@ TEST_CASE("By the flank partition an overlap join does not override a contig's o
 }
 
 
+TEST_CASE("A flank candidate whose bases land in the site the other way does not choose the orientation",
+          "[contig_scaffold][partition]") {
+    // A stretch of the start flank that the site holds reverse complemented, as a repeat that
+    // reads the same both ways can: the contig carries it, in the site, where it lands with more
+    // anchors than its own flank landings have.
+    const string repeat = scaffold_bases(2000, 81);
+    const string before = scaffold_bases(1000, 82) + repeat + scaffold_bases(1000, 83);
+    const string called = scaffold_bases(2000, 84) + reverse_complement(repeat) + scaffold_bases(2000, 85);
+    const string after = scaffold_bases(4000, 86);
+    const array<optional<ScaffoldGuide>, 2> one{ScaffoldGuide{before, called, after}, nullopt};
+    const string contig = before.substr(3200) + called + after.substr(0, 800);
+    const ScaffoldResult result = scaffold_alleles(one, {{"c", contig, nullopt}}, {});
+    REQUIRE(result.flankless.empty());
+    REQUIRE(result.alleles[0]->contigs == vector<string>{"c+"});
+    REQUIRE(result.alleles[0]->bases == called);
+    REQUIRE(junction_names(*result.alleles[0]) == vector<string>{"bound", "bound"});
+}
+
+TEST_CASE("A first contig that does not reach the start of the site is not cut there",
+          "[contig_scaffold]") {
+    const string before = scaffold_bases(3000, 91);
+    const string called = scaffold_bases(6000, 92);
+    const string after = scaffold_bases(3000, 93);
+    const array<optional<ScaffoldGuide>, 2> one{ScaffoldGuide{before, called, after}, nullopt};
+    // The contig starts inside the site and lands in the end flank; past that it carries a copy
+    // of bases near the end of the start flank, which a cut at the start would chain to.
+    const string contig = called.substr(3000) + after.substr(0, 1000) + before.substr(2600, 300);
+    const ScaffoldResult result = scaffold_alleles(one, {{"c", contig, nullopt}}, {});
+    REQUIRE(result.alleles[0]->contigs == vector<string>{"c+"});
+    REQUIRE(result.alleles[0]->bases == called);
+    REQUIRE(result.alleles[0]->fill_bases == 3000);
+    REQUIRE(junction_names(*result.alleles[0]) == vector<string>{"fill", "bound"});
+}
+
 TEST_CASE("Prefix edits are those of the whole alignment table", "[contig_scaffold]") {
     // The fewest edits of all of `x` against each prefix of `y`, by the whole table, and the
     // prefix taken: nearest `x`'s length, the shorter on a tie.

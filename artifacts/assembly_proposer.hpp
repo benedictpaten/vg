@@ -841,7 +841,8 @@ private:
     /// `label` names the site in `report`; what it did goes to `counts`, and each allele
     /// offered for proposal to `offered`.
     /// Where none is returned and `why_none` is given, it is set to why, as `AssemblyCounts::unused`
-    /// names it.
+    /// names it. Where `refused` is given, it is set to the strands with a guide whose allele was
+    /// refused: it took no contig base, or could not be placed on the called walk.
     vector<AlleleProposal> propose_strands(const Parts& parts, const string& unit_name,
                                            const string& label, size_t record_key,
                                            const vector<const StagedSite*>& scored,
@@ -851,7 +852,8 @@ private:
                                            AssemblyCounts& counts,
                                            vector<ScaffoldedAllele>& offered, ostream& report,
                                            const RealignRunner& run_tasks,
-                                           string* why_none = nullptr) const;
+                                           string* why_none = nullptr,
+                                           array<bool, 2>* refused = nullptr) const;
 
     /// Add to `counts.unused` the mark of `site`, whose assembly is not used, for `reason`.
     void mark_unused(const Parts& parts, const StagedSite& site, const string& reason,

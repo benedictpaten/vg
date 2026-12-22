@@ -260,6 +260,7 @@ void ProposalStep::build_site(const Parts& parts, const AlleleSplicer& splicer,
                    : proposed.site->first_consensus_allele) = first_proposal;
         if (assembled) {
             proposed.site->assembled_fill = std::move(fills);
+            proposed.site->assembly_refused = proposed.refused;
         }
     }
     if (proposed.site && assembled && pin && proposed.site->score != nullptr) {
