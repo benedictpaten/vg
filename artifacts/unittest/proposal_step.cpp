@@ -24,6 +24,13 @@
 #include <vector>
 
 namespace vg {
+namespace multipass {
+bool edit_covered_by_merged(const HandleGraph& graph, const PhaseTable& phases,
+                            const StagedSite& edit, const StagedSite& merged);
+}
+}
+
+namespace vg {
 namespace unittest {
 
 using namespace vg::multipass;
@@ -312,6 +319,110 @@ TEST_CASE("A multi-site HiFi run recovering an existing allele distinct from a s
     REQUIRE_FALSE(ProposalStep::should_build_without_new_walk(false, single, true, true));
     REQUIRE_FALSE(ProposalStep::should_build_without_new_walk(true, multi, true, true));
     REQUIRE_FALSE(ProposalStep::should_build_without_new_walk(false, multi, true, false));
+}
+
+TEST_CASE("Called edits on widened run extensions are preserved when uncovered by the merged site",
+          "[proposal_step]") {
+    bdsg::HashGraph graph;
+    const string n1_seq(200, 'A');
+    const handle_t h0 = graph.create_handle("CCCCGGGG", 1);
+    const handle_t h1 = graph.create_handle(n1_seq, 2);
+    const handle_t h2 = graph.create_handle("TTTT", 3);
+    const handle_t h3 = graph.create_handle("ACGTACGT", 4);
+    graph.create_edge(h0, h1);
+    graph.create_edge(h1, h2);
+    graph.create_edge(h2, h3);
+
+    PhaseTable phases;
+    phases.freeze_for_render(true);
+
+    auto make_edit = [&](const string& id, handle_t step, size_t at, size_t removed,
+                         const string& added, const vector<int>& gt) {
+        StagedSite s;
+        s.id = id;
+        s.record_key = record_key_of(id);
+        s.genotype = gt;
+        s.ploidy = 2;
+        s.alleles.ref_allele = 0;
+        s.alleles.walks = {{step}, {step}};
+        s.alleles.edits.resize(2);
+        s.alleles.edits[1].push_back(AlleleEdit{.step = 0, .at = at, .removed = removed,
+                                                .added = added});
+        return s;
+    };
+
+    // Merged read-consensus run spanning h0 -> h1 -> h2 -> h3 with a single SNV on h0 only.
+    StagedSite merged;
+    merged.id = ">1>4";
+    merged.record_key = record_key_of(merged.id);
+    merged.genotype = {0, 1};
+    merged.ploidy = 2;
+    merged.alleles.ref_allele = 0;
+    merged.alleles.walks = {{h0, h1, h2, h3}, {h0, h1, h2, h3}};
+    merged.alleles.edits.resize(2);
+    merged.alleles.edits[1].push_back(AlleleEdit{.step = 0, .at = 2, .removed = 1, .added = "T"});
+
+    // 1. Uncalled edit on h1 is absorbed.
+    const StagedSite uncalled = make_edit("op2.164.IT.ref", h1, 164, 0, "T", {0, 0});
+    REQUIRE(edit_covered_by_merged(graph, phases, uncalled, merged));
+
+    // 2. Called 1bp insertion on h1 far from any edit in merged (like 53528051 A->AT) is preserved.
+    const StagedSite called_uncovered = make_edit("op2.164.IT", h1, 164, 0, "T", {0, 1});
+    REQUIRE_FALSE(edit_covered_by_merged(graph, phases, called_uncovered, merged));
+
+    // 3. Called edit directly overlapping merged edit on h0 is absorbed.
+    const StagedSite called_overlap = make_edit("op1.2.ST", h0, 2, 1, "T", {0, 1});
+    REQUIRE(edit_covered_by_merged(graph, phases, called_overlap, merged));
+
+    // 4. Called edit shifted onto an adjacent node (within 16 bp, identical change) is absorbed.
+    merged.alleles.edits[1].push_back(AlleleEdit{.step = 2, .at = 0, .removed = 1, .added = "A"});
+    const StagedSite shifted_neighbor = make_edit("op2.199.SA", h1, 199, 1, "A", {0, 1});
+    REQUIRE(edit_covered_by_merged(graph, phases, shifted_neighbor, merged));
+
+    // 5. Called insertion shifted inside a repeat on the same node (same delta, <=32 bp) is absorbed.
+    merged.alleles.edits[1].push_back(AlleleEdit{.step = 1, .at = 10, .removed = 0, .added = "A"});
+    const StagedSite shifted_indel = make_edit("op2.22.IA", h1, 22, 0, "A", {0, 1});
+    REQUIRE(edit_covered_by_merged(graph, phases, shifted_indel, merged));
+
+    // 6. Distinct edit far from the same-node indel is still preserved.
+    const StagedSite far_snv = make_edit("op2.180.SG", h1, 180, 1, "G", {0, 1});
+    REQUIRE_FALSE(edit_covered_by_merged(graph, phases, far_snv, merged));
+
+    // 7. Called edit on a reverse-orientation step matching forward merged edit is absorbed.
+    const StagedSite rev_overlap = make_edit("op1.rev.SA", graph.flip(h0), 5, 1, "A", {0, 1});
+    REQUIRE(edit_covered_by_merged(graph, phases, rev_overlap, merged));
+
+    // 8. Called edit on a node omitted from every called allele of merged is absorbed.
+    StagedSite del_merged;
+    del_merged.id = ">1>4.del";
+    del_merged.record_key = record_key_of(del_merged.id);
+    del_merged.genotype = {1, 1};
+    del_merged.ploidy = 2;
+    del_merged.alleles.ref_allele = 0;
+    del_merged.alleles.walks = {{h0, h1, h2, h3}, {h0, h3}};
+    del_merged.alleles.edits.resize(2);
+    REQUIRE(edit_covered_by_merged(graph, phases, called_uncovered, del_merged));
+
+    // 9. Called edit when merged carries a walkless sequence allele is absorbed.
+    StagedSite seq_merged;
+    seq_merged.id = ">1>4.seq";
+    seq_merged.record_key = record_key_of(seq_merged.id);
+    seq_merged.genotype = {0, 1};
+    seq_merged.ploidy = 2;
+    seq_merged.alleles.ref_allele = 0;
+    seq_merged.alleles.walks = {{h0, h1, h2, h3}, {}};
+    seq_merged.alleles.edits.resize(2);
+    REQUIRE(edit_covered_by_merged(graph, phases, called_uncovered, seq_merged));
+
+    // 10. edits_between records edits on right_nodes[..n-2] without blocking the merge.
+    SiteRun run;
+    run.members = {0};
+    run.right_nodes = {h1, h2};
+    unordered_map<nid_t, vector<const StagedSite*>> edits_on;
+    edits_on[graph.get_id(h1)].push_back(&called_uncovered);
+    vector<size_t> found;
+    REQUIRE_FALSE(edits_between(graph, phases, edits_on, run, found));
+    REQUIRE(found == vector<size_t>({called_uncovered.record_key}));
 }
 
 }

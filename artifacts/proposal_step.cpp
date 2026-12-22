@@ -739,6 +739,124 @@ void ProposalStep::report(ostream& out, const ReadConsensusCounts& proposed) con
     out << endl;
 }
 
+/// Return true if `edit` should be absorbed by `merged` (a read-consensus run that replaced its
+/// members): true when `edit` is uncalled, or when every explicit change on the called alt
+/// allele(s) of `edit` is covered by an edit on some called allele of `merged` (allowing
+/// same-edit shifts across neighboring steps/repeats, or same-delta indel shifts on the same
+/// node, or when the edited node is absent from every called allele of `merged`, or a called
+/// allele is a walkless sequence allele).
+bool edit_covered_by_merged(const HandleGraph& graph, const PhaseTable& phases,
+                                   const StagedSite& edit, const StagedSite& merged) {
+    vector<int> carried = edit.genotype;
+    if (const LinkageCollector::PhaseCall* phase = phases.rendered(edit.record_key)) {
+        carried = {phase->trav_first};
+        if (phase->ploidy != 1) {
+            carried.push_back(phase->trav_second);
+        }
+    }
+    const bool called = std::ranges::any_of(carried, [&](int allele) {
+        return allele != edit.alleles.ref_allele;
+    });
+    if (!called) {
+        return true;
+    }
+    for (const int allele : carried) {
+        if (allele == edit.alleles.ref_allele || allele < 0
+            || (size_t)allele >= edit.alleles.walks.size()
+            || (size_t)allele >= edit.alleles.edits.size()
+            || edit.alleles.edits[allele].empty()) {
+            continue;
+        }
+        const Traversal& edit_walk = edit.alleles.walks[allele];
+        for (const AlleleEdit& ae : edit.alleles.edits[allele]) {
+            if (ae.step >= edit_walk.size()) {
+                continue;
+            }
+            const handle_t edit_step = edit_walk[ae.step];
+            const nid_t nid = graph.get_id(edit_step);
+            const size_t node_len = graph.get_length(edit_step);
+            const bool e_rev = graph.get_is_reverse(edit_step);
+            const size_t e_begin = e_rev
+                ? node_len - std::min(node_len, ae.at + ae.removed)
+                : ae.at;
+            const size_t e_end = e_begin + ae.removed;
+            const int64_t e_delta = (int64_t)ae.added.size() - (int64_t)ae.removed;
+
+            bool covered = false;
+            bool node_visited = false;
+            for (const int m_allele : merged.genotype) {
+                if (m_allele < 0 || (size_t)m_allele >= merged.alleles.walks.size()) {
+                    continue;
+                }
+                const Traversal& m_walk = merged.alleles.walks[m_allele];
+                if (m_walk.empty()) {
+                    covered = true;
+                    break;
+                }
+                vector<size_t> step_start(m_walk.size(), 0);
+                for (size_t k = 1; k < m_walk.size(); ++k) {
+                    step_start[k] = step_start[k - 1] + graph.get_length(m_walk[k - 1]);
+                }
+                for (size_t s = 0; s < m_walk.size(); ++s) {
+                    if (graph.get_id(m_walk[s]) != nid) {
+                        continue;
+                    }
+                    node_visited = true;
+                    if ((size_t)m_allele >= merged.alleles.edits.size()) {
+                        continue;
+                    }
+                    const bool m_rev = graph.get_is_reverse(m_walk[s]);
+                    const size_t e_at_m = m_rev ? (node_len - std::min(node_len, e_end)) : e_begin;
+                    const size_t e_walk_pos = step_start[s] + e_at_m;
+                    const string e_added = (m_rev != e_rev) ? reverse_complement(ae.added) : ae.added;
+                    for (const AlleleEdit& me : merged.alleles.edits[m_allele]) {
+                        if (me.step >= m_walk.size()) {
+                            continue;
+                        }
+                        const int64_t m_delta = (int64_t)me.added.size() - (int64_t)me.removed;
+                        if (me.step == s) {
+                            const size_t m_begin = m_rev
+                                ? node_len - std::min(node_len, me.at + me.removed)
+                                : me.at;
+                            const size_t m_end = m_begin + me.removed;
+                            const bool overlap = (ae.removed == 0 && me.removed == 0)
+                                ? (e_begin == m_begin)
+                                : (m_begin <= e_end && e_begin <= m_end);
+                            if (overlap) {
+                                covered = true;
+                                break;
+                            }
+                            const size_t dist = m_begin > e_begin ? m_begin - e_begin : e_begin - m_begin;
+                            if (dist <= 32 && e_delta != 0 && e_delta == m_delta) {
+                                covered = true;
+                                break;
+                            }
+                        }
+                        const size_t m_walk_pos = step_start[me.step] + me.at;
+                        const size_t dist = m_walk_pos > e_walk_pos
+                            ? m_walk_pos - e_walk_pos
+                            : e_walk_pos - m_walk_pos;
+                        if (dist <= 16 && ae.removed == me.removed && e_added == me.added) {
+                            covered = true;
+                            break;
+                        }
+                    }
+                    if (covered) {
+                        break;
+                    }
+                }
+                if (covered) {
+                    break;
+                }
+            }
+            if (!covered && node_visited) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 size_t ProposalStep::commit(const Parts& parts, const vector<StagedSite*>& sites,
                             vector<SiteProposals>& proposed) {
     // Every treated run takes the place of its members, whatever is treated under it: the
@@ -751,6 +869,13 @@ size_t ProposalStep::commit(const Parts& parts, const vector<StagedSite*>& sites
     // File each site again, one at a time, in the order of the sites.
     LinkageCollector* model = parts.linker->collector();
     size_t filed = 0;
+    const bool has_edits_between = std::ranges::any_of(proposed, [](const SiteProposals& p) {
+        return !p.edits_between.empty();
+    });
+    unordered_map<size_t, StagedSite*> staged_by_key;
+    if (has_edits_between) {
+        staged_by_key = parts.staged_sites->by_key();
+    }
     // The record keys of the sites that a run made one site takes the place of.
     unordered_set<size_t> absorbed;
     for (size_t t = 0; t < tasks.size(); ++t) {
@@ -783,7 +908,42 @@ size_t ProposalStep::commit(const Parts& parts, const vector<StagedSite*>& sites
                 absorbed.insert(parts.staged_sites->nested()[kid].record_key);
             }
         }
-        absorbed.insert(treated.edits_between.begin(), treated.edits_between.end());
+        unordered_set<nid_t> junction_nodes;
+        unordered_set<nid_t> ext_nodes;
+        if (!assembled && !treated.edits_between.empty()
+            && (run.left_nodes.size() >= 2 || run.right_nodes.size() >= 2)) {
+            for (const vector<handle_t>& junction : run.junctions) {
+                for (const handle_t& h : junction) {
+                    junction_nodes.insert(parts.graph->get_id(h));
+                }
+            }
+            for (size_t i = 1; i < run.left_nodes.size(); ++i) {
+                ext_nodes.insert(parts.graph->get_id(run.left_nodes[i]));
+            }
+            for (size_t i = 0; i + 1 < run.right_nodes.size(); ++i) {
+                ext_nodes.insert(parts.graph->get_id(run.right_nodes[i]));
+            }
+        }
+        for (const size_t edit_key : treated.edits_between) {
+            if (!assembled && !ext_nodes.empty()) {
+                const auto found = staged_by_key.find(edit_key);
+                if (found != staged_by_key.end() && !found->second->alleles.walks.empty()) {
+                    bool on_ext = false;
+                    bool on_junc = false;
+                    for (const handle_t& h : found->second->alleles.walks.front()) {
+                        const nid_t id = parts.graph->get_id(h);
+                        on_ext = on_ext || ext_nodes.contains(id);
+                        on_junc = on_junc || junction_nodes.contains(id);
+                    }
+                    if (on_ext && !on_junc
+                        && !edit_covered_by_merged(*parts.graph, *parts.phase_table,
+                                                   *found->second, *treated.site)) {
+                        continue;
+                    }
+                }
+            }
+            absorbed.insert(edit_key);
+        }
         model->retract(site.record_key);
         site = std::move(*treated.site);
         (assembled ? changed_assembled : changed).push_back(site.record_key);
