@@ -334,5 +334,37 @@ bool is_split_flank_clean(const std::vector<Interval>& intervals,
     return std::prev(it)->end <= lo;
 }
 
+bool has_uncovered_stretch(const std::vector<Interval>& intervals,
+                           int lo,
+                           int hi,
+                           int min_len) {
+    if (min_len <= 0) {
+        return hi > lo;
+    }
+    if (hi - lo < min_len) {
+        return false;
+    }
+    int prev_end = lo;
+    auto it = std::lower_bound(intervals.begin(), intervals.end(), lo,
+                               [](const Interval& iv, int val) { return iv.beg < val; });
+    if (it != intervals.begin()) {
+        const auto prev = std::prev(it);
+        if (prev->end > lo) {
+            prev_end = std::min(hi, prev->end);
+        }
+    }
+    while (it != intervals.end() && it->beg < hi) {
+        if (it->beg > prev_end && it->beg - prev_end >= min_len) {
+            return true;
+        }
+        prev_end = std::max(prev_end, it->end);
+        if (prev_end >= hi) {
+            return false;
+        }
+        ++it;
+    }
+    return (hi - prev_end) >= min_len;
+}
+
 }  // namespace pgphase_noisy
 }  // namespace vg

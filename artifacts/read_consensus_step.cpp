@@ -309,6 +309,121 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
             bases_after[i] = bases;
         }
     }
+    // HiFi-only reference-path repeat-interval index (strictly gated off for ONT).
+    const bool hifi_ref_noisy = !options.consensus.keep_homopolymer_lengths
+                                && parts.graph != nullptr;
+    constexpr int kRefNoisyFlank = 10;
+    constexpr int kRefNoisyMaxLen = 500;
+    constexpr int kCleanAnchorMinLen = 30;
+    constexpr bool kEnableRuleA = true;
+    constexpr bool kEnableRuleB = false;
+    struct RefNoisyPath {
+        vector<pgphase_noisy::Interval> raw;
+        vector<pgphase_noisy::Interval> padded;
+        int length = 0;
+    };
+    struct SnarlRefSpan {
+        int path_idx = -1;
+        int beg = 0;
+        int end = 0;
+        int iv_idx = -1;
+    };
+    unordered_map<string, int> ref_path_idx;
+    vector<RefNoisyPath> ref_paths;
+    vector<SnarlRefSpan> ref_spans(snarls.size());
+    if (hifi_ref_noisy) {
+        const PathPositionHandleGraph& pgraph = *parts.graph;
+        for (size_t i = 0; i < snarls.size(); ++i) {
+            if (!can_join(i) || snarls[i] == nullptr || snarls[i]->placement.level != 0
+                || snarls[i]->reference.no_reference || snarls[i]->reference.path_name.empty()) {
+                continue;
+            }
+            const string& pname = snarls[i]->reference.path_name;
+            auto [it, inserted] = ref_path_idx.emplace(pname, static_cast<int>(ref_paths.size()));
+            if (inserted) {
+                RefNoisyPath entry;
+                if (pgraph.has_path(pname)) {
+                    const path_handle_t ph = pgraph.get_path_handle(pname);
+                    const size_t plen = pgraph.get_path_length(ph);
+                    if (plen > 0 && plen <= static_cast<size_t>(std::numeric_limits<int>::max())) {
+                        string ref_seq;
+                        ref_seq.reserve(plen);
+                        pgraph.for_each_step_in_path(ph, [&](const step_handle_t& step) {
+                            ref_seq += pgraph.get_sequence(pgraph.get_handle_of_step(step));
+                        });
+                        entry.length = static_cast<int>(ref_seq.size());
+                        entry.raw = pgphase_noisy::extension_intervals(ref_seq);
+                        for (const auto& iv : entry.raw) {
+                            const int pb = std::max(0, iv.beg - kRefNoisyFlank);
+                            const int pe = std::min(entry.length, iv.end + kRefNoisyFlank);
+                            if (pe - pb > kRefNoisyMaxLen) {
+                                continue;
+                            }
+                            if (!entry.padded.empty() && pb <= entry.padded.back().end
+                                && pe - entry.padded.back().beg <= kRefNoisyMaxLen) {
+                                entry.padded.back().end = std::max(entry.padded.back().end, pe);
+                            } else {
+                                entry.padded.push_back(pgphase_noisy::Interval{pb, pe});
+                            }
+                        }
+                    }
+                }
+                ref_paths.push_back(std::move(entry));
+            }
+            const int pidx = it->second;
+            const auto& rpath = ref_paths[pidx];
+            if (rpath.length <= 0) {
+                continue;
+            }
+            const path_handle_t ph = pgraph.get_path_handle(pname);
+            auto node_ref_pos = [&](const handle_t& h, int& out_pos) -> bool {
+                bool found = false;
+                pgraph.for_each_step_on_handle(h, [&](const step_handle_t& step) {
+                    if (!found && pgraph.get_path_handle_of_step(step) == ph) {
+                        const size_t pos = pgraph.get_position_of_step(step);
+                        if (pos <= static_cast<size_t>(std::numeric_limits<int>::max())) {
+                            out_pos = static_cast<int>(pos);
+                            found = true;
+                        }
+                    }
+                });
+                return found;
+            };
+            const handle_t hs = parts.sites->get_site_start(snarls[i]->net);
+            const handle_t he = parts.sites->get_site_end(snarls[i]->net);
+            int ps = 0;
+            int pe = 0;
+            if (!node_ref_pos(hs, ps) || !node_ref_pos(he, pe) || ps == pe) {
+                continue;
+            }
+            const int ls = static_cast<int>(pgraph.get_length(hs));
+            const int le = static_cast<int>(pgraph.get_length(he));
+            int rbeg = 0;
+            int rend = 0;
+            if (ps < pe) {
+                rbeg = std::min(ps + ls, pe);
+                rend = pe;
+            } else {
+                rbeg = std::min(pe + le, ps);
+                rend = ps;
+            }
+            int iv_idx = -1;
+            const auto& pad = rpath.padded;
+            auto ub = std::upper_bound(
+                pad.begin(), pad.end(), rbeg,
+                [](int val, const pgphase_noisy::Interval& iv) { return val < iv.beg; });
+            for (ptrdiff_t k = static_cast<ptrdiff_t>(ub - pad.begin()) - 1; k >= 0; --k) {
+                if (rbeg - pad[k].beg > kRefNoisyMaxLen) {
+                    break;
+                }
+                if (pad[k].beg <= rbeg && rend <= pad[k].end) {
+                    iv_idx = static_cast<int>(k);
+                    break;
+                }
+            }
+            ref_spans[i] = SnarlRefSpan{pidx, rbeg, rend, iv_idx};
+        }
+    }
     // Collect runs seeded at `threshold`, skipping sites already in `blocked` and treating them
     // as hard barriers so a second pass cannot cross or absorb primary runs.
     auto collect_runs = [&](double threshold, bool use_run_gaps, const vector<char>& blocked,
@@ -577,6 +692,84 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
                 }
             }
         }
+        // Rule A (HiFi-only): if any top-level snarl inside a padded extension_interval (<=500 bp)
+        // containing >=2 consecutive chain members is noisy, force all members in that interval to
+        // be seeded so they merge into one repeat-complete run.
+        if (hifi_ref_noisy && kEnableRuleA) {
+            for (size_t i = 0; i < snarls.size(); ++i) {
+                if (!can_join(i) || follows[i]) {
+                    continue;
+                }
+                size_t at = i;
+                while (at != none) {
+                    const auto& rs = ref_spans[at];
+                    if (rs.path_idx < 0 || rs.iv_idx < 0 || blocked[at]) {
+                        at = next[at];
+                        continue;
+                    }
+                    vector<size_t> group;
+                    size_t cur = at;
+                    while (cur != none && !blocked[cur]
+                           && ref_spans[cur].path_idx == rs.path_idx
+                           && ref_spans[cur].iv_idx == rs.iv_idx) {
+                        group.push_back(cur);
+                        cur = next[cur];
+                    }
+                    if (group.size() >= 2) {
+                        bool any_noisy = false;
+                        for (const size_t m : group) {
+                            if (alone[m].can_disagree || alone[m].signal >= 1.0
+                                || alone[m].start_gap >= 1 || alone[m].end_gap >= 1
+                                || alone[m].run_start_gap >= 1 || alone[m].run_end_gap >= 1) {
+                                any_noisy = true;
+                                break;
+                            }
+                        }
+                        if (any_noisy) {
+                            for (const size_t m : group) {
+                                sig[m] = std::max(sig[m], threshold);
+                            }
+                        }
+                    }
+                    at = cur;
+                }
+            }
+        }
+        // Rule B helper (HiFi-only): stop chaining across a clean >=30 bp repeat-free zero-gap
+        // anchor unless both sides share a padded extension_interval.
+        auto is_clean_ref_anchor = [&](size_t left, size_t right) -> bool {
+            if (!hifi_ref_noisy || !kEnableRuleB) {
+                return false;
+            }
+            const auto& rl = ref_spans[left];
+            const auto& rr = ref_spans[right];
+            if (rl.path_idx < 0 || rl.path_idx != rr.path_idx) {
+                return false;
+            }
+            if (rl.iv_idx >= 0 && rl.iv_idx == rr.iv_idx) {
+                return false;
+            }
+            if (alone[left].end_gap != 0 || alone[right].start_gap != 0
+                || alone[left].run_end_gap != 0 || alone[right].run_start_gap != 0) {
+                return false;
+            }
+            int j_beg = 0;
+            int j_end = 0;
+            if (rl.end <= rr.beg) {
+                j_beg = rl.end;
+                j_end = rr.beg;
+            } else if (rr.end <= rl.beg) {
+                j_beg = rr.end;
+                j_end = rl.beg;
+            } else {
+                return false;
+            }
+            if (j_end - j_beg < kCleanAnchorMinLen) {
+                return false;
+            }
+            return pgphase_noisy::has_uncovered_stretch(
+                ref_paths[rl.path_idx].raw, j_beg, j_end, kCleanAnchorMinLen);
+        };
         // A seed is an unclaimed site whose reads have `threshold` nats that nothing called
         // explains.
         auto is_seed = [&](size_t i) { return !blocked[i] && sig[i] >= threshold; };
@@ -727,6 +920,9 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
                 if (blocked[at]) {
                     close();
                     continue;
+                }
+                if (!run.members.empty() && is_clean_ref_anchor(before, at)) {
+                    close();
                 }
                 if (!run.members.empty()) {
                     between += bases_after[before];

@@ -81,6 +81,14 @@ bool is_split_flank_clean(const std::vector<Interval>& intervals,
                           int pos,
                           int split_flank = kDefaultSplitFlank);
 
+/// Return true if [lo, hi) (0-based, half-open) contains any contiguous stretch
+/// of at least `min_len` bases not covered by any interval in the sorted, merged
+/// `intervals` list.
+bool has_uncovered_stretch(const std::vector<Interval>& intervals,
+                           int lo,
+                           int hi,
+                           int min_len);
+
 }  // namespace pgphase_noisy
 }  // namespace vg
 
