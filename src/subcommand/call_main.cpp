@@ -3579,6 +3579,7 @@ int main_call(int argc, char** argv) {
                 EditCountParams count_params;
                 if (opts.preset == "hifi") {
                     count_params.max_indel_length = 1000;
+                    count_params.cluster_large_indels = true;
                 }
                 if (opts.assembly.coverage.value_or(0.0) > 0) {
                     opts.off_panel_bar.scale_to_coverage(*opts.assembly.coverage,

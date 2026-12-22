@@ -622,4 +622,89 @@ TEST_CASE("HP-model off-panel discovery rescues stutter-diluted +1bp HPs without
 }
 
 }
+
+TEST_CASE("Large off-panel insertions with poly-A length jitter cluster when gated",
+          "[off_panel]") {
+    bdsg::HashGraph graph;
+    string ref_seq = string(20, 'A') + "CGTTACGGCTAGCTAGCTAGCTAG" + string(40, 'T');
+    handle_t n = graph.create_handle(ref_seq);
+    nid_t nid = graph.get_id(n);
+
+    // 10 reads carrying ~60bp insertions at the same anchor with slight length/sequence jitter
+    // (analogous to an L1HS poly-A tail like chr20:44647188). No exact sequence reaches 3 reads.
+    const string core(50, 'G');
+    vector<string> inserted_variants = {
+        core + "AAAAAA",
+        core + "AAAAAA",
+        core + "AAAAAAA",
+        core + "AAAAAAA",
+        core + "AAAAAAAA",
+        core + "AAAAAAAAA",
+        core + "AAAAAAAAAA",
+        core + "ACAAAA",
+        core + "AGAAAA",
+        core + "ATAAAA",
+    };
+    vector<Alignment> reads;
+    for (size_t i = 0; i < inserted_variants.size(); ++i) {
+        Alignment aln;
+        aln.set_name("ins_read_" + std::to_string(i));
+        aln.set_mapping_quality(60);
+        Path* p = aln.mutable_path();
+        Mapping* m = p->add_mapping();
+        m->mutable_position()->set_node_id(nid);
+        m->mutable_position()->set_offset(0);
+        Edit* e1 = m->add_edit();
+        e1->set_from_length(25);
+        e1->set_to_length(25);
+        Edit* e2 = m->add_edit();
+        e2->set_from_length(0);
+        e2->set_to_length(inserted_variants[i].size());
+        e2->set_sequence(inserted_variants[i]);
+        Edit* e3 = m->add_edit();
+        e3->set_from_length(ref_seq.size() - 25);
+        e3->set_to_length(ref_seq.size() - 25);
+        aln.set_sequence(ref_seq.substr(0, 25) + inserted_variants[i] + ref_seq.substr(25));
+        reads.push_back(std::move(aln));
+    }
+
+    auto for_each = [&](const function<void(const Alignment&)>& fn) {
+        for (const Alignment& r : reads) {
+            fn(r);
+        }
+    };
+
+    SECTION("Disabled by default leaves fragmented large insertions uncounted") {
+        EditCountParams params;
+        params.max_indel_length = 1000;
+        params.cluster_large_indels = false;
+        auto kept = count_edits(graph, for_each, [](nid_t) { return true; }, params);
+        size_t large_ins = 0;
+        for (const auto& c : kept) {
+            if (c.kind == 'I' && c.sequence.size() >= 50) {
+                ++large_ins;
+            }
+        }
+        REQUIRE(large_ins == 0);
+    }
+
+    SECTION("Enabled clusters jittered large insertions into one modal candidate") {
+        EditCountParams params;
+        params.max_indel_length = 1000;
+        params.cluster_large_indels = true;
+        auto kept = count_edits(graph, for_each, [](nid_t) { return true; }, params);
+        const EditCandidate* found = nullptr;
+        for (const auto& c : kept) {
+            if (c.kind == 'I' && c.sequence.size() >= 50) {
+                found = &c;
+                break;
+            }
+        }
+        REQUIRE(found != nullptr);
+        REQUIRE(found->alt_fragments == 10);
+        REQUIRE(found->ref_fragments == 0);
+        REQUIRE(found->sequence == "A" + core + "AAAAA");
+    }
+}
+
 }

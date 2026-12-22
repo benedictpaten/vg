@@ -62,6 +62,13 @@ struct EditCountParams {
     double min_fraction = 0.15;
     /// The longest indel counted.
     uint32_t max_indel_length = 49;
+    /// When true, cluster recurring indels of length >= `cluster_min_length` at the same
+    /// (node, offset, kind) whose lengths are within ±10% (min 2 bp) into a single representative
+    /// candidate using the modal (length, sequence_hash), so noisy long insertions (e.g. L1HS
+    /// poly-A tails) and VNTRs are not fragmented below `min_fragments` / `min_fraction`.
+    bool cluster_large_indels = false;
+    /// Minimum indel length eligible for `cluster_large_indels`.
+    uint32_t cluster_min_length = 50;
     /// Where not null, the candidates on one node that it admits and whose changed bases touch are
     /// merged into one, of kind 'M'.
     const EditCallBar* bar = nullptr;

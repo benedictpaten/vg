@@ -741,6 +741,8 @@ struct IndelObservationRow {
     /// The `ReadWalk::walk_hash` of the nodes from the anchor's to that of the first base after the
     /// tract.
     uint64_t walk_hash;
+    /// True when this key represents a cluster of nearby-length large indel buckets.
+    bool clustered = false;
 
     /// Whether two rows are of the same indel.
     bool same_key(const IndelObservationRow& o) const {
@@ -885,12 +887,32 @@ void file_read_indels(const HandleGraph& graph, const ReadWalk& walk, uint64_t f
     }
 }
 
+/// Whether two indel lengths lie within the clustering tolerance (±10%, floor 2 bp).
+inline bool indel_lengths_compatible(uint32_t a, uint32_t b) {
+    const uint32_t lo = std::min(a, b);
+    const uint32_t hi = std::max(a, b);
+    return (hi - lo) <= std::max<uint32_t>(2, lo / 10);
+}
+
 /// Return one row for each key in the sorted `rows` that at least `min_fragments` fragments carry,
 /// with the walk most of the key's reads take to the end of its tract. Keys no read covers to the
-/// end of the tract are left out. The keys come out sorted by node.
+/// end of the tract are left out. When `cluster_large_indels` is true, rows with length at least
+/// `cluster_min_length` at the same (node, offset, kind) within `indel_lengths_compatible` are
+/// greedily clustered around the most-supported bucket so length/sequence jitter does not fragment
+/// them below `min_fragments`. The keys come out sorted by node.
 vector<IndelObservationRow> recurring_indel_keys(const vector<IndelObservationRow>& rows,
-                                                 size_t min_fragments) {
+                                                 size_t min_fragments,
+                                                 bool cluster_large_indels = false,
+                                                 uint32_t cluster_min_length = 50) {
+    struct LargeBucket {
+        size_t begin;
+        size_t end;
+        size_t fragments;
+        IndelObservationRow rep;
+        map<pair<uint32_t, uint64_t>, size_t> walks;
+    };
     vector<IndelObservationRow> keys;
+    vector<LargeBucket> large_buckets;
     for (size_t i = 0; i < rows.size();) {
         size_t j = i;
         size_t fragments = 0;
@@ -904,7 +926,9 @@ vector<IndelObservationRow> recurring_indel_keys(const vector<IndelObservationRo
                 ++walks[make_pair(rows[j].span, rows[j].walk_hash)];
             }
         }
-        if (fragments >= min_fragments && !walks.empty()) {
+        if (cluster_large_indels && rows[i].length >= cluster_min_length) {
+            large_buckets.push_back(LargeBucket{i, j, fragments, rows[i], std::move(walks)});
+        } else if (fragments >= min_fragments && !walks.empty()) {
             // Ties go to the first walk in map order.
             const auto best = std::ranges::max_element(
                 walks, {}, [](const auto& entry) { return entry.second; });
@@ -914,6 +938,85 @@ vector<IndelObservationRow> recurring_indel_keys(const vector<IndelObservationRo
             keys.push_back(key);
         }
         i = j;
+    }
+    if (!large_buckets.empty()) {
+        // Group large buckets by (node, offset, kind).
+        for (size_t i = 0; i < large_buckets.size();) {
+            size_t j = i;
+            const auto& first = large_buckets[i].rep;
+            while (j < large_buckets.size() && large_buckets[j].rep.node == first.node
+                   && large_buckets[j].rep.offset == first.offset
+                   && large_buckets[j].rep.kind == first.kind) {
+                ++j;
+            }
+            // Order buckets by support descending (tie-break by length/hash for determinism).
+            vector<size_t> order;
+            order.reserve(j - i);
+            for (size_t k = i; k < j; ++k) {
+                order.push_back(k);
+            }
+            std::ranges::sort(order, [&](size_t a, size_t b) {
+                if (large_buckets[a].fragments != large_buckets[b].fragments) {
+                    return large_buckets[a].fragments > large_buckets[b].fragments;
+                }
+                if (large_buckets[a].rep.length != large_buckets[b].rep.length) {
+                    return large_buckets[a].rep.length < large_buckets[b].rep.length;
+                }
+                return large_buckets[a].rep.sequence_hash < large_buckets[b].rep.sequence_hash;
+            });
+            vector<uint8_t> used(order.size(), 0);
+            for (size_t a = 0; a < order.size(); ++a) {
+                if (used[a]) {
+                    continue;
+                }
+                used[a] = 1;
+                const LargeBucket& seed = large_buckets[order[a]];
+                vector<uint64_t> frags;
+                map<pair<uint32_t, uint64_t>, size_t> walks = seed.walks;
+                size_t members = 1;
+                for (size_t r = seed.begin; r < seed.end; ++r) {
+                    frags.push_back(rows[r].fragment);
+                }
+                for (size_t b = a + 1; b < order.size(); ++b) {
+                    if (used[b]) {
+                        continue;
+                    }
+                    const LargeBucket& cand = large_buckets[order[b]];
+                    if (!indel_lengths_compatible(seed.rep.length, cand.rep.length)) {
+                        continue;
+                    }
+                    used[b] = 1;
+                    ++members;
+                    for (size_t r = cand.begin; r < cand.end; ++r) {
+                        frags.push_back(rows[r].fragment);
+                    }
+                    for (const auto& [wk, cnt] : cand.walks) {
+                        walks[wk] += cnt;
+                    }
+                }
+                std::ranges::sort(frags);
+                const size_t total_frags =
+                    (size_t)(std::unique(frags.begin(), frags.end()) - frags.begin());
+                if (total_frags >= min_fragments && !walks.empty()) {
+                    // Prefer the seed's own walk if present so the representative sequence is
+                    // guaranteed to match the walk in Pass 2.
+                    const auto best = !seed.walks.empty()
+                                          ? std::ranges::max_element(
+                                                seed.walks, {},
+                                                [](const auto& entry) { return entry.second; })
+                                          : std::ranges::max_element(
+                                                walks, {},
+                                                [](const auto& entry) { return entry.second; });
+                    IndelObservationRow key = seed.rep;
+                    key.span = best->first.first;
+                    key.walk_hash = best->first.second;
+                    key.clustered = (members > 1);
+                    keys.push_back(key);
+                }
+            }
+            i = j;
+        }
+        std::ranges::sort(keys);
     }
     return keys;
 }
@@ -1050,6 +1153,7 @@ private:
             wanted.deleted = k.length;
         }
         IndelObservation observed = observe_indel(walk.alignment(), wanted, after, &touching);
+        bool exact_match = (observed == IndelObservation::ALT);
         // `wanted` has no inserted bases, so an insertion of the key's length and bases at its
         // place reads as another indel. It is this one.
         if (observed == IndelObservation::OTHER && touching.size() == 1 && k.kind == 'I'
@@ -1057,6 +1161,17 @@ private:
             && touching[0]->inserted.size() == k.length
             && sequence_hasher(touching[0]->inserted) == k.sequence_hash) {
             observed = IndelObservation::ALT;
+            exact_match = true;
+        } else if (observed == IndelObservation::OTHER && k.clustered && touching.size() == 1
+                   && touching[0]->at == wanted.at) {
+            const bool same_kind = (k.kind == 'D') ? (touching[0]->deleted > 0)
+                                                       : (touching[0]->deleted == 0);
+            const uint32_t obs_len = (k.kind == 'D') ? touching[0]->deleted
+                                                         : (uint32_t)touching[0]->inserted.size();
+            if (same_kind && indel_lengths_compatible(obs_len, k.length)) {
+                observed = IndelObservation::ALT;
+                exact_match = false;
+            }
         }
         seen.emplace_back(key, fragment, (uint8_t)observed);
         if (observed != IndelObservation::ALT) {
@@ -1065,7 +1180,7 @@ private:
         KeyTally& tally = by_key[key];
         tally.mapq_total += mapq;
         ++tally.mapq_count;
-        if (tally.candidate.walk.empty()) {
+        if (tally.candidate.walk.empty() && (!k.clustered || exact_match)) {
             fill_candidate(tally.candidate, graph, walk, i, k, anchor);
         }
     }
@@ -1134,7 +1249,8 @@ vector<EditCandidate> count_indel_edits(const HandleGraph& graph, const ReadSour
         return {};
     }
     std::ranges::sort(rows);
-    vector<IndelObservationRow> keys = recurring_indel_keys(rows, params.min_fragments);
+    vector<IndelObservationRow> keys = recurring_indel_keys(
+        rows, params.min_fragments, params.cluster_large_indels, params.cluster_min_length);
     if (keys.empty()) {
         return {};
     }
