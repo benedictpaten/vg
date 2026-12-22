@@ -4,6 +4,7 @@
 #include <memory>
 #include <tuple>
 
+#include "pgphase_noisy.hpp"
 #include "plegma_consensus.hpp"
 #include "proposal_step.hpp"
 #include "read_consensus_step.hpp"
@@ -57,13 +58,24 @@ bool boundary_ends_in_hp(const string& anchor, const string& interior, bool left
     return in_interior > 0 && (in_anchor + in_interior) >= 4;
 }
 
+size_t noisy_leading_repeat_len(const string& seq) {
+    if (seq.size() < 3) {
+        return 0;
+    }
+    const auto ivs = pgphase_noisy::extension_intervals(seq);
+    const auto w = pgphase_noisy::widen_interval(ivs, 0, 1);
+    return (w.end > 1) ? static_cast<size_t>(w.end) : 0;
+}
+
 LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t start,
                                             handle_t end, size_t min_flank,
                                             const unordered_set<nid_t>* snarl_bounds,
                                             size_t start_gap = 0, size_t end_gap = 0,
-                                            bool for_trigger = false);
+                                            bool for_trigger = false,
+                                            bool use_noisy_intervals = false);
 bool linear_repeat_extends(const HandleGraph& graph, handle_t start, handle_t end,
-                           const unordered_set<nid_t>* snarl_bounds);
+                           const unordered_set<nid_t>* snarl_bounds,
+                           bool use_noisy_intervals = false);
 }  // namespace
 
 struct ReadConsensusStep::RunFinding {
@@ -194,7 +206,7 @@ ReadConsensusStep::Alone ReadConsensusStep::measure(const Parts& parts,
         }
         if (!alone.can_disagree && site.placement.level == 0) {
             const unordered_set<nid_t>* bounds = snarl_bounds.empty() ? nullptr : &snarl_bounds;
-            if (linear_repeat_extends(graph, start, end, bounds)) {
+            if (linear_repeat_extends(graph, start, end, bounds, true)) {
                 alone.can_disagree = true;
             }
         }
@@ -610,6 +622,31 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
                         || has_edge_repeat(head, false) || has_edge_repeat(tail, true)) {
                         return false;
                     }
+                    const auto head_ivs = pgphase_noisy::extension_intervals(
+                        jseq.substr(0, std::min<size_t>(jseq.size(), 150)));
+                    const auto tail_ivs = pgphase_noisy::extension_intervals(
+                        jseq.substr(jseq.size() - std::min<size_t>(jseq.size(), 150)));
+                    const auto hw = pgphase_noisy::widen_interval(head_ivs, 0, 1);
+                    if (hw.end >= pgphase_noisy::kDefaultSplitFlank) {
+                        return false;
+                    }
+                    const int tlen = static_cast<int>(std::min<size_t>(jseq.size(), 150));
+                    const auto tw = pgphase_noisy::widen_interval(tail_ivs, tlen - 1, tlen);
+                    if (tlen - tw.beg >= pgphase_noisy::kDefaultSplitFlank) {
+                        return false;
+                    }
+                } else {
+                    const auto ivs = pgphase_noisy::extension_intervals(jseq);
+                    const int jlen = static_cast<int>(jseq.size());
+                    const int mid = pgphase_noisy::widest_gap_middle(ivs, 0, jlen);
+                    if (mid < 0) {
+                        return false;
+                    }
+                    if (jlen >= 2 * pgphase_noisy::kDefaultSplitFlank
+                        && !pgphase_noisy::is_split_flank_clean(
+                            ivs, mid, pgphase_noisy::kDefaultSplitFlank)) {
+                        return false;
+                    }
                 }
                 return true;
             };
@@ -915,7 +952,8 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
                                             handle_t end, size_t min_flank,
                                             const unordered_set<nid_t>* snarl_bounds,
                                             size_t start_gap, size_t end_gap,
-                                            bool for_trigger) {
+                                            bool for_trigger,
+                                            bool use_noisy_intervals) {
     LinearRepeatExt ext;
     ext.ext_start = start;
     ext.ext_end = end;
@@ -974,7 +1012,19 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
             }
         }
         bool used_off = false;
-        const auto [p, run_len] = detect_leading_repeat(rev, &used_off);
+        auto [p, run_len] = detect_leading_repeat(rev, &used_off);
+        if (use_noisy_intervals) {
+            const size_t noisy_len = noisy_leading_repeat_len(rev);
+            if (!for_trigger && noisy_len > run_len) {
+                run_len = std::min(noisy_len, rev.size());
+                if (p == 0) {
+                    p = 2;
+                }
+            } else if (for_trigger && p == 0 && noisy_len >= 12) {
+                p = 2;
+                run_len = std::min(noisy_len, rev.size());
+            }
+        }
         const bool trigger_ok = !for_trigger || p == 1 || run_len >= (used_off ? 10 : 8);
         if (p > 0 && trigger_ok) {
             // Pick the node containing the first non-repeat base (offset `run_len`).
@@ -1111,7 +1161,19 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
             }
         }
         bool used_off = false;
-        const auto [p, run_len] = detect_leading_repeat(fwd, &used_off);
+        auto [p, run_len] = detect_leading_repeat(fwd, &used_off);
+        if (use_noisy_intervals) {
+            const size_t noisy_len = noisy_leading_repeat_len(fwd);
+            if (!for_trigger && noisy_len > run_len) {
+                run_len = std::min(noisy_len, fwd.size());
+                if (p == 0) {
+                    p = 2;
+                }
+            } else if (for_trigger && p == 0 && noisy_len >= 12) {
+                p = 2;
+                run_len = std::min(noisy_len, fwd.size());
+            }
+        }
         const bool trigger_ok = !for_trigger || p == 1 || run_len >= (used_off ? 10 : 8);
         if (p > 0 && trigger_ok) {
             size_t stop_idx = 0;
@@ -1254,8 +1316,10 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
 }
 
 bool linear_repeat_extends(const HandleGraph& graph, handle_t start, handle_t end,
-                           const unordered_set<nid_t>* snarl_bounds) {
-    return extend_linear_repeat_bounds(graph, start, end, 0, snarl_bounds, 0, 0, true).extended();
+                           const unordered_set<nid_t>* snarl_bounds,
+                           bool use_noisy_intervals) {
+    return extend_linear_repeat_bounds(graph, start, end, 0, snarl_bounds, 0, 0, true,
+                                       use_noisy_intervals).extended();
 }
 
 vector<AlleleLikelihoodCalculator::SpanningRead> fetch_spanning_with_ext(
@@ -1884,7 +1948,8 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
         ext = extend_linear_repeat_bounds(*parts.graph, orig_start, orig_end,
                                           options.consensus.plegma_flank, bounds,
                                           first_site.score->spans.start_gap,
-                                          last_site.score->spans.end_gap);
+                                          last_site.score->spans.end_gap,
+                                          false, true);
         if (ext.extended() && ext.ext_start != ext.ext_end
             && ext.ext_start != orig_end && ext.ext_end != orig_start
             && on_ref_path(ext.ext_start) && on_ref_path(ext.ext_end)
