@@ -321,7 +321,7 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
         constexpr size_t kCleanJunctionMinBases = 40;
         constexpr size_t kOversizedRunMaxBases = 950;
         constexpr size_t kOversizedRunMaxSnarls = 10;
-        auto has_edge_repeat = [](const string& s) -> bool {
+        auto has_edge_repeat = [](const string& s, bool from_end = false) -> bool {
             const size_t floor_len = (s.size() > 100) ? 10 : 6;
             for (size_t p = 1; p <= 6; ++p) {
                 const size_t need = std::max<size_t>(2 * p, floor_len);
@@ -330,7 +330,9 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
                 }
                 bool ok = true;
                 for (size_t k = p; k < need; ++k) {
-                    if (toupper((unsigned char)s[k]) != toupper((unsigned char)s[k - p])) {
+                    const char a = from_end ? s[s.size() - 1 - k] : s[k];
+                    const char b = from_end ? s[s.size() - 1 - (k - p)] : s[k - p];
+                    if (toupper((unsigned char)a) != toupper((unsigned char)b)) {
                         ok = false;
                         break;
                     }
@@ -605,7 +607,7 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
                     const string head = jseq.substr(0, 100);
                     const string tail = jseq.substr(jseq.size() - 100);
                     if (is_low_complexity_repeat(head) || is_low_complexity_repeat(tail)
-                        || has_edge_repeat(head) || has_edge_repeat(tail)) {
+                        || has_edge_repeat(head, false) || has_edge_repeat(tail, true)) {
                         return false;
                     }
                 }
