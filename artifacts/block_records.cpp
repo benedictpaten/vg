@@ -486,22 +486,54 @@ void BlockRecordWriter::report() const {
 /// Return the differences of a strand `sequence` from `reference` under the alignment `runs`:
 /// each longest run of columns that are not matches.
 static vector<FlatDifference> differences_of(const string& sequence,
-                                             const vector<AlignmentRun>& runs) {
+                                             const vector<AlignmentRun>& runs,
+                                             bool split_sv_delins = false) {
     vector<FlatDifference> differences;
     // The numbers of bases of the reference and of the strand before the run.
     size_t i = 0;
     size_t j = 0;
     bool in_difference = false;
+    bool has_insertion = false;
+    bool has_deletion = false;
+    bool has_mismatch = false;
+    auto flush_difference = [&]() {
+        if (!in_difference) {
+            return;
+        }
+        if (split_sv_delins && has_insertion && has_deletion && !has_mismatch) {
+            FlatDifference combined = std::move(differences.back());
+            const size_t del_len = combined.ref_end - combined.ref_begin;
+            const size_t ins_len = combined.alt.size();
+            if ((del_len >= 50 || ins_len >= 50) && del_len <= 1000 && ins_len <= 1000) {
+                differences.back() = FlatDifference{combined.ref_begin, combined.ref_begin,
+                                                    std::move(combined.alt)};
+                differences.push_back(FlatDifference{combined.ref_begin, combined.ref_end, string()});
+            } else {
+                differences.back() = std::move(combined);
+            }
+        }
+        in_difference = false;
+        has_insertion = false;
+        has_deletion = false;
+        has_mismatch = false;
+    };
     for (const AlignmentRun& run : runs) {
         if (run.op == AlignmentOp::Match) {
+            flush_difference();
             i += run.length;
             j += run.length;
-            in_difference = false;
             continue;
         }
         if (!in_difference) {
             differences.push_back(FlatDifference{i, i, string()});
             in_difference = true;
+        }
+        if (run.op == AlignmentOp::Insertion) {
+            has_insertion = true;
+        } else if (run.op == AlignmentOp::Deletion) {
+            has_deletion = true;
+        } else {
+            has_mismatch = true;
         }
         if (run.op != AlignmentOp::Insertion) {
             i += run.length;
@@ -512,6 +544,7 @@ static vector<FlatDifference> differences_of(const string& sequence,
             j += run.length;
         }
     }
+    flush_difference();
     return differences;
 }
 
@@ -813,7 +846,7 @@ shared_ptr<FlatRun> BlockRecordWriter::align_flat(
                 return nullptr;
             }
             left_align_gaps(run->reference, strand.sequence, aligned->runs, true);
-            strand.differences = differences_of(strand.sequence, aligned->runs);
+            strand.differences = differences_of(strand.sequence, aligned->runs, drop_degenerate_sv);
             // A gap and the gap beside it can put back the bases they take away, where the
             // alignment is not of least cost (see `align_anchored`). That changes nothing.
             std::erase_if(strand.differences, [&](const FlatDifference& difference) {
