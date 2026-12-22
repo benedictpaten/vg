@@ -308,7 +308,7 @@ static const vector<pair<string, vector<PresetSetting>>> PRESETS = {
               {"gap-extend", "1"}, {"mismap-min", "0.05"}, {"read-min-mapq", "5"},
               {"insertion-nats", "-1.8"}, {"hp-prior", "0"}, {"linkage-weight", "1"},
               {"off-panel-indels", "7,0.25,5"},
-              {"linkage-gqn", "-0.15"}}},
+              {"linkage-gqn", "-0.01"}}},
     {"illumina", {{"linkage-prior", "2"}, {"sv-prior", "4"}}},
 };
 
@@ -3045,6 +3045,13 @@ static void set_up_linkage(CallOptions& opts, const CallGraph& loaded,
             linkage_params.mutation = opts.linkage_mutation;
             linkage_params.haplotypes = (size_t)opts.linkage_haplotypes;
             linkage_params.min_override_gqn = opts.linkage_min_override_gqn;
+            if (opts.preset == "hifi") {
+                if (opts.linkage_min_override_gqn > -0.15) {
+                    linkage_params.min_override_gqn_initial = -0.15;
+                }
+                // 0.05 log10 (~0.115 nats) guard against multiallelic hom->het GL inversions.
+                linkage_params.het_alt_gl_guard_nats = 0.05 * log(10.0);
+            }
             linkage_params.hp_prior = opts.hp_prior;
             linkage_params.hp_prior_run = (size_t)opts.hp_prior_run;
             linkage_params.sv_prior = opts.sv_prior;

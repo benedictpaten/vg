@@ -2522,5 +2522,85 @@ TEST_CASE("min_override_gqn blocks low-GQN overrides except low-depth and SV sit
     REQUIRE(run_case(-0.10, 30, 40) == pair<int, int>{1, 1});
 }
 
+TEST_CASE("min_override_gqn_initial defers tight threshold until rescore rounds complete",
+          "[linkage_model]") {
+    LinkageModel::Params p;
+    p.freq_prior = 0.0;
+    p.weight = 4.0;
+    p.min_override_gqn_initial = -0.15;
+    p.min_override_gqn = -0.01;
+    LinkageCollector c(p, 2);
+    const vector<int> haps{0, 1};
+    const map<vector<int>, double> strong_hom_alt{{{0, 0}, -40.0}, {{0, 1}, -40.0}, {{1, 1}, 0.0}};
+    // GQN = -0.08: allowed under initial (-0.15), blocked under final (-0.01).
+    const map<vector<int>, double> mid_ll{{{0, 0}, -20.0}, {{0, 1}, 0.0}, {{1, 1}, -0.8}};
+    const vector<int> amap{0, 1};
+    LinkageCollector::DirectCall strong_dc{1, 1, 2, {1.0, 1.0, 10.0}};
+    LinkageCollector::DirectCall mid_dc{0, 1, 2, {1.0, 1.0, 10.0}};
+    c.record({"chr1", 1000}, strong_hom_alt, haps, strong_dc, amap, 1, {});
+    c.record({"chr1", 1050}, mid_ll, haps, mid_dc, amap, 2,
+             {.read_depth = 30, .max_allele_diff = 1});
+    c.record({"chr1", 1100}, strong_hom_alt, haps, strong_dc, amap, 3, {});
+
+    auto chosen_mid = [&]() {
+        int a = -1, b = -1;
+        size_t ploidy = 0;
+        REQUIRE(c.chosen_traversals(2, &a, &b, &ploidy));
+        return pair<int, int>{min(a, b), max(a, b)};
+    };
+
+    // Pass 1 (rescore_rounds == 0): uses -0.15 -> overrides 0/1 -> 1/1.
+    c.resolve(nullptr);
+    REQUIRE(chosen_mid() == pair<int, int>{1, 1});
+
+    // Pass 2 (rescore_rounds == 1): still uses -0.15 -> overrides 0/1 -> 1/1.
+    REQUIRE(c.rescore(2, mid_ll, haps, 0, 1));
+    c.resolve(nullptr);
+    REQUIRE(chosen_mid() == pair<int, int>{1, 1});
+
+    // Pass 3 (rescore_rounds == 2): switches to -0.01 -> blocks override -> 0/1.
+    REQUIRE(c.rescore(2, mid_ll, haps, 0, 1));
+    c.resolve(nullptr);
+    REQUIRE(chosen_mid() == pair<int, int>{0, 1});
+}
+
+TEST_CASE("het_alt_gl_guard_nats blocks multiallelic hom to het GL inversions",
+          "[linkage_model]") {
+    auto run_case = [](double guard_nats, double ll_het_alt, uint16_t max_allele_diff) {
+        LinkageModel::Params p;
+        p.freq_prior = 0.0;
+        p.weight = 4.0;
+        p.het_alt_gl_guard_nats = guard_nats;
+        LinkageCollector c(p, 3);
+        const vector<int> haps{0, 1, 2};
+        const map<vector<int>, double> strong_het_alt{
+            {{0, 0}, -40.0}, {{0, 1}, -40.0}, {{1, 1}, -40.0},
+            {{0, 2}, -40.0}, {{1, 2}, 0.0}, {{2, 2}, -40.0}};
+        const map<vector<int>, double> mid_ll{
+            {{0, 0}, -40.0}, {{0, 1}, -40.0}, {{1, 1}, 0.0},
+            {{0, 2}, -40.0}, {{1, 2}, ll_het_alt}, {{2, 2}, -20.0}};
+        const vector<int> amap{0, 1, 2};
+        LinkageCollector::DirectCall strong_dc{1, 2, 2, {1.0, 1.0, 10.0}};
+        LinkageCollector::DirectCall mid_dc{1, 1, 2, {1.0, 1.0, 10.0}};
+        c.record({"chr1", 1000}, strong_het_alt, haps, strong_dc, amap, 1, {});
+        c.record({"chr1", 1050}, mid_ll, haps, mid_dc, amap, 2,
+                 {.read_depth = 50, .max_allele_diff = max_allele_diff});
+        c.record({"chr1", 1100}, strong_het_alt, haps, strong_dc, amap, 3, {});
+        c.resolve(nullptr);
+        int a = -1, b = -1;
+        size_t ploidy = 0;
+        REQUIRE(c.chosen_traversals(2, &a, &b, &ploidy));
+        return pair<int, int>{min(a, b), max(a, b)};
+    };
+
+    const double guard = 0.05 * log(10.0);
+    // Disabled: linkage overrides 1/1 -> 1/2.
+    REQUIRE(run_case(0.0, -1.0, 100) == pair<int, int>{1, 2});
+    // Enabled with ll(1/1)-ll(1/2)=1.0 > guard, even with max_allele_diff=100: blocked -> 1/1.
+    REQUIRE(run_case(guard, -1.0, 100) == pair<int, int>{1, 1});
+    // Enabled with ll(1/1)-ll(1/2)=0.05 <= guard: override allowed -> 1/2.
+    REQUIRE(run_case(guard, -0.05, 100) == pair<int, int>{1, 2});
+}
+
 }
 }

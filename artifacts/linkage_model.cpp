@@ -2296,6 +2296,10 @@ bool LinkageCollector::rescore(size_t record_key,
     // `resolve_level` resets it from `called_*` before it decodes.
     e.called_i = (uint16_t)cs.ci;
     e.called_j = (uint16_t)cs.cj;
+    if (!rescored_since_resolve) {
+        ++rescore_rounds;
+        rescored_since_resolve = true;
+    }
     return true;
 }
 
@@ -2651,7 +2655,11 @@ void LinkageCollector::choose_genotypes(const vector<size_t>& indices, size_t le
             }
         }
         const size_t called = e.called_genotype();
-        if (best != called && params.min_override_gqn > -1.0
+        const bool post_rescore_ok =
+            (rescore_rounds >= 2 || params.min_override_gqn_initial <= -1.0);
+        const double effective_min_gqn =
+            post_rescore_ok ? params.min_override_gqn : params.min_override_gqn_initial;
+        if (best != called && effective_min_gqn > -1.0
             && e.read_depth >= 5 && e.max_allele_diff < 40
             && e.achievable_gap > 0.0f) {
             const double ll_best = entries.likelihood_at(e, best);
@@ -2665,7 +2673,22 @@ void LinkageCollector::choose_genotypes(const vector<size_t>& indices, size_t le
                 double gqn_new = (ll_best - ll_other) / (double)e.achievable_gap
                                  * (double)e.explained_share;
                 gqn_new = max(-1.0, min(1.0, gqn_new));
-                if (gqn_new < params.min_override_gqn) {
+                if (gqn_new < effective_min_gqn) {
+                    best = called;
+                }
+            }
+        }
+        if (best != called && post_rescore_ok && params.het_alt_gl_guard_nats > 0.0
+            && e.ploidy == 2 && e.num_alleles >= 3 && e.read_depth >= 5
+            && e.called_i == e.called_j) {
+            size_t bi = 0;
+            size_t bj = 0;
+            genotype_alleles(best, bi, bj);
+            if (bi != bj && (e.called_i == bi || e.called_i == bj)) {
+                const double ll_called = entries.likelihood_at(e, called);
+                const double ll_best = entries.likelihood_at(e, best);
+                if (std::isfinite(ll_called) && std::isfinite(ll_best)
+                    && ll_called - ll_best > params.het_alt_gl_guard_nats) {
                     best = called;
                 }
             }
@@ -3034,6 +3057,9 @@ size_t LinkageCollector::resolve_level(size_t level, bool last, vector<PhaseCall
     if (!chain_lines.empty()) {
 #pragma omp critical (cerr)
         std::cerr << chain_lines << std::flush;
+    }
+    if (level == 0) {
+        rescored_since_resolve = false;
     }
     report_level(level, grouped_sites, grouped_groups);
 
