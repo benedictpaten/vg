@@ -73,5 +73,90 @@ TEST_CASE("flatten_common_allele_ends leaves a base when len_override is longer 
     REQUIRE(variant.alt == vector<string>{"C"});
 }
 
+
+TEST_CASE("left_align_variant shifts a cyclic-rotation insertion left across nodes",
+          "[vcf_record]") {
+    bdsg::HashGraph graph;
+    // Reference: G A G C T G C T G C T
+    const string seq = "GAGCTGCTGCT";
+    path_handle_t path = graph.create_path_handle("ref");
+    for (size_t i = 0; i < seq.size(); ++i) {
+        graph.append_step(path, graph.create_handle(seq.substr(i, 1), (nid_t)(i + 1)));
+    }
+    bdsg::PositionOverlay positioned(&graph);
+
+    // Insertion of "GCT" after position 11 (T -> TGCT) left-aligns to pos 2 (A -> AGCT).
+    vcflib::Variant variant;
+    variant.sequenceName = "ref";
+    variant.position = 11;
+    variant.ref = "T";
+    variant.alt = {"TGCT"};
+    variant.alleles = {"T", "TGCT"};
+
+    REQUIRE(left_align_variant(positioned, variant));
+    REQUIRE(variant.position == 2);
+    REQUIRE(variant.ref == "A");
+    REQUIRE(variant.alt == vector<string>{"AGCT"});
+}
+
+TEST_CASE("left_align_variant leaves symbolic and star alleles unchanged", "[vcf_record]") {
+    bdsg::HashGraph graph;
+    make_ref_path(graph, 5, {1, 2, 3, 4, 5});
+    bdsg::PositionOverlay positioned(&graph);
+
+    vcflib::Variant variant;
+    variant.sequenceName = "ref";
+    variant.position = 4;
+    variant.ref = "AA";
+    variant.alt = {"A", "*"};
+    variant.alleles = {"AA", "A", "*"};
+
+    REQUIRE_FALSE(left_align_variant(positioned, variant));
+    REQUIRE(variant.position == 4);
+    REQUIRE(variant.ref == "AA");
+}
+
+TEST_CASE("left_align_variant trims shared prefix after right-trimming", "[vcf_record]") {
+    bdsg::HashGraph graph;
+    make_ref_path(graph, 5, {1, 2, 3, 4, 5});
+    bdsg::PositionOverlay positioned(&graph);
+
+    vcflib::Variant variant;
+    variant.sequenceName = "ref";
+    variant.position = 2;
+    variant.ref = "ACG";
+    variant.alt = {"ATG"};
+    variant.alleles = {"ACG", "ATG"};
+
+    REQUIRE(left_align_variant(positioned, variant));
+    REQUIRE(variant.position == 3);
+    REQUIRE(variant.ref == "C");
+    REQUIRE(variant.alt == vector<string>{"T"});
+}
+
+
+TEST_CASE("left_align_variant resolves stripped contig name against prefixed reference path",
+          "[vcf_record]") {
+    bdsg::HashGraph graph;
+    const string seq = "GAGCTGCTGCT";
+    path_handle_t path = graph.create_path_handle("CHM13#0#chr20");
+    for (size_t i = 0; i < seq.size(); ++i) {
+        graph.append_step(path, graph.create_handle(seq.substr(i, 1), (nid_t)(i + 1)));
+    }
+    bdsg::PositionOverlay positioned(&graph);
+
+    vcflib::Variant variant;
+    variant.sequenceName = "chr20";
+    variant.position = 11;
+    variant.ref = "T";
+    variant.alt = {"TGCT"};
+    variant.alleles = {"T", "TGCT"};
+
+    REQUIRE(left_align_variant(positioned, variant));
+    REQUIRE(variant.position == 2);
+    REQUIRE(variant.ref == "A");
+    REQUIRE(variant.alt == vector<string>{"AGCT"});
+}
+
 }
 }

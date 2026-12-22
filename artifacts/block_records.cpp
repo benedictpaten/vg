@@ -1341,6 +1341,11 @@ void BlockRecordWriter::cut_flat(const PathPositionHandleGraph& graph, const Fla
         if (line.infoFlags.contains("AS")) {
             line.info[FILL_BASES_INFO] = flat_fill_values(run, cut, begin, line, alleles, fill);
         }
+        // Left-align plain flat records against the reference path (as bcftools norm does).
+        // Skip route parent records (INFO/RT), whose ALT offsets point into a fragment.
+        if (!line.info.contains("RT")) {
+            vg::left_align_variant(graph, line);
+        }
         built.push_back(std::move(line));
         cut_of.push_back(run.fragment ? std::numeric_limits<size_t>::max() : flat.cuts[i]);
         // The records of the parent's routes, on their fragments.
