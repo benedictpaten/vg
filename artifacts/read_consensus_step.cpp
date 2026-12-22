@@ -1332,7 +1332,7 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
                     }
                 }
             }
-            while (stop_idx > 0 && snarl_bounds != nullptr
+            while (p >= 2 && stop_idx > 0 && snarl_bounds != nullptr
                    && snarl_bounds->contains(graph.get_id(chain[stop_idx]))) {
                 const string anchor_seq = graph.get_sequence(chain[stop_idx]);
                 string interior_prefix;
@@ -1478,7 +1478,7 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
                     }
                 }
             }
-            while (stop_idx > 0 && snarl_bounds != nullptr
+            while (p >= 2 && stop_idx > 0 && snarl_bounds != nullptr
                    && snarl_bounds->contains(graph.get_id(chain[stop_idx]))) {
                 const string anchor_seq = graph.get_sequence(chain[stop_idx]);
                 string interior_suffix;
@@ -2072,8 +2072,12 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                                             ll_of(best_n, r) - ll_of(called_n[strand], r),
                                             -clamp, clamp);
                                     }
+                                    const bool is_het_refine =
+                                        (called_n[0] != called_n[1])
+                                        && (best_n != called_n[1 - strand]);
+                                    const double cap_gain = is_het_refine ? 0.5 : 2.5;
                                     const double need_gain =
-                                        (s_idx.size() >= 6) ? std::min(options.min_gain, 2.5)
+                                        (s_idx.size() >= 6) ? std::min(options.min_gain, cap_gain)
                                                             : options.min_gain;
                                     if (gain >= need_gain) {
                                         chosen_n[strand] = best_n;
