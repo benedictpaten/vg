@@ -147,6 +147,11 @@ public:
         /// allele its reads could plausibly call, plus the haplotypes its window starts or ends
         /// from and any pin names; its pair states are the ordered pairs of those.
         size_t haplotypes = 40;
+
+        /// Minimum recomputed GQN required for the linkage model to override the direct call.
+        /// Sites with read_depth < 5 or max_allele_diff >= 40 are exempt. Values <= -1.0 disable
+        /// the guard.
+        double min_override_gqn = -1.0;
     };
 
     /// One site's input to the model.
@@ -506,6 +511,12 @@ public:
         /// Whether the site's chain has one copy, so that exactly one of the parent's alleles
         /// crosses it.
         bool nested = false;
+        /// Number of reads in the site's likelihood matrix, clamped to uint16_t.
+        /// Fits in the padding before parent_record_key.
+        uint16_t read_depth = 0;
+        /// Length difference between longest and shortest candidate alleles (bp), clamped to
+        /// uint16_t. Fits in the padding before parent_record_key.
+        uint16_t max_allele_diff = 0;
         /// For a nested site, the record key of its parent site.
         size_t parent_record_key = 0;
         /// The crossing set (`SiteContext::parent_crossing`), as `crossing_words` words of
@@ -788,6 +799,11 @@ public:
         /// The site's frequency exponent, such as `Params::hp_prior` at a run-length site, or
         /// negative for the model's `freq_prior`.
         double freq_prior = -1.0;
+        /// The number of reads in the site's likelihood matrix, clamped to uint16_t.
+        uint16_t read_depth = 0;
+        /// The length difference between the longest and shortest candidate alleles (bp), clamped
+        /// to uint16_t.
+        uint16_t max_allele_diff = 0;
     };
 
     /**

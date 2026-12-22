@@ -197,6 +197,7 @@ struct CallOptions {
     double linkage_freq_prior = 5.0;
     double linkage_mutation = LinkageModel::Params().mutation;
     int linkage_haplotypes = (int)LinkageModel::Params().haplotypes;
+    double linkage_min_override_gqn = LinkageModel::Params().min_override_gqn;
     double hp_prior = 0.0;
     int hp_prior_run = 11;
     string hp_model_path;
@@ -306,7 +307,8 @@ static const vector<pair<string, vector<PresetSetting>>> PRESETS = {
     {"hifi", {{"read-phasing", nullptr}, {"regenotype", nullptr}, {"gap-open", "1"},
               {"gap-extend", "1"}, {"mismap-min", "0.05"}, {"read-min-mapq", "5"},
               {"insertion-nats", "-1.8"}, {"hp-prior", "0"}, {"linkage-weight", "1"},
-              {"off-panel-indels", "7,0.25,5"}}},
+              {"off-panel-indels", "7,0.25,5"},
+              {"linkage-gqn", "-0.15"}}},
     {"illumina", {{"linkage-prior", "2"}, {"sv-prior", "4"}}},
 };
 
@@ -508,6 +510,10 @@ void help_call(char** argv) {
          << "                            allele and any pinned or window-edge haplotypes;" << endl
          << "                            0 keeps all [" << LinkageModel::Params().haplotypes
          << "]" << endl
+         << "      --linkage-gqn G       minimum recomputed GQN for linkage to override" << endl
+         << "                            the direct call (DP<5 or max allele diff>=40" << endl
+         << "                            exempt; -1 disables) ["
+         << LinkageModel::Params().min_override_gqn << "]" << endl
          << "      --hp-prior F          exponent used instead of --linkage-prior where an" << endl
          << "                            allele differs from the reference only in the" << endl
          << "                            length of a homopolymer run; 0 disables it [0]" << endl
@@ -852,6 +858,7 @@ constexpr int OPT_GRAPH_OUT_UNCOMPRESSED = 1137;
 constexpr int OPT_CHECK_OUTPUT = 1138;
 constexpr int OPT_DIST_NAME = 1151;
 constexpr int OPT_LINKAGE_HAPLOTYPES = 1152;
+constexpr int OPT_LINKAGE_MIN_OVERRIDE_GQN = 1162;
 constexpr int OPT_CONSENSUS_METHOD = 1153;
 constexpr int OPT_CONSENSUS_HP_MODEL = 1154;
 constexpr int OPT_CONSENSUS_HP_MIN_RUN = 1155;
@@ -952,6 +959,7 @@ static map<string, OptionGroup> call_option_groups() {
             {"linkage-prior", required_argument, nullptr, OPT_LINKAGE_FREQ_PRIOR},
             {"linkage-mutation", required_argument, nullptr, OPT_LINKAGE_MUTATION},
             {"linkage-haps", required_argument, nullptr, OPT_LINKAGE_HAPLOTYPES},
+            {"linkage-gqn", required_argument, nullptr, OPT_LINKAGE_MIN_OVERRIDE_GQN},
             {"off-panel", no_argument, nullptr, OPT_OFF_PANEL},
             {"no-off-panel", no_argument, nullptr, OPT_NO_OFF_PANEL},
             {"hp-prior", required_argument, nullptr, OPT_HP_PRIOR},
@@ -1533,6 +1541,9 @@ static void apply_call_option(CallOptions& opts, int c, const char* optarg,
         break;
     case OPT_LINKAGE_HAPLOTYPES:
         opts.linkage_haplotypes = parse<int>(optarg);
+        break;
+    case OPT_LINKAGE_MIN_OVERRIDE_GQN:
+        opts.linkage_min_override_gqn = parse<double>(optarg);
         break;
     case OPT_HP_PRIOR:
         opts.hp_prior = parse<double>(optarg);
@@ -3033,6 +3044,7 @@ static void set_up_linkage(CallOptions& opts, const CallGraph& loaded,
             }
             linkage_params.mutation = opts.linkage_mutation;
             linkage_params.haplotypes = (size_t)opts.linkage_haplotypes;
+            linkage_params.min_override_gqn = opts.linkage_min_override_gqn;
             linkage_params.hp_prior = opts.hp_prior;
             linkage_params.hp_prior_run = (size_t)opts.hp_prior_run;
             linkage_params.sv_prior = opts.sv_prior;

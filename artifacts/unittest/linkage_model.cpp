@@ -2482,5 +2482,45 @@ TEST_CASE("A het whose other allele is a mutation on either of two like haplotyp
     REQUIRE(c.mutated_strands() == 1);
 }
 
+TEST_CASE("min_override_gqn blocks low-GQN overrides except low-depth and SV sites",
+          "[linkage_model]") {
+    // Panel has two haplotypes: (0,0,0) and (1,1,1).
+    // Flanking sites strongly call 1/1; middle site weakly prefers 0/1 over 1/1
+    // (ll: 0/0=-20, 0/1=0, 1/1=-1.5; achievable_gap=10.0, explained_share=1.0 -> GQN=-0.15).
+    auto run_case = [](double min_override_gqn, uint16_t read_depth, uint16_t max_allele_diff) {
+        LinkageModel::Params p;
+        p.freq_prior = 0.0;
+        p.weight = 4.0;
+        p.min_override_gqn = min_override_gqn;
+        LinkageCollector c(p, 2);
+        const vector<int> haps{0, 1};
+        const map<vector<int>, double> strong_hom_alt{{{0, 0}, -40.0}, {{0, 1}, -40.0}, {{1, 1}, 0.0}};
+        const map<vector<int>, double> mid_ll{{{0, 0}, -20.0}, {{0, 1}, 0.0}, {{1, 1}, -1.5}};
+        const vector<int> amap{0, 1};
+        LinkageCollector::DirectCall strong_dc{1, 1, 2, {1.0, 1.0, 10.0}};
+        LinkageCollector::DirectCall mid_dc{0, 1, 2, {1.0, 1.0, 10.0}};
+        c.record({"chr1", 1000}, strong_hom_alt, haps, strong_dc, amap, 1, {});
+        c.record({"chr1", 1050}, mid_ll, haps, mid_dc, amap, 2,
+                 {.read_depth = read_depth, .max_allele_diff = max_allele_diff});
+        c.record({"chr1", 1100}, strong_hom_alt, haps, strong_dc, amap, 3, {});
+        c.resolve(nullptr);
+        int a = -1, b = -1;
+        size_t ploidy = 0;
+        REQUIRE(c.chosen_traversals(2, &a, &b, &ploidy));
+        return pair<int, int>{min(a, b), max(a, b)};
+    };
+
+    // Guard disabled (-1.0): linkage overrides 0/1 -> 1/1.
+    REQUIRE(run_case(-1.0, 30, 1) == pair<int, int>{1, 1});
+    // Threshold -0.20 <= GQN (-0.15): override allowed.
+    REQUIRE(run_case(-0.20, 30, 1) == pair<int, int>{1, 1});
+    // Threshold -0.10 > GQN (-0.15) on normal INDEL (DP=30, diff=1): override blocked -> 0/1.
+    REQUIRE(run_case(-0.10, 30, 1) == pair<int, int>{0, 1});
+    // Exempt: low read depth (DP=3 < 5) -> override allowed.
+    REQUIRE(run_case(-0.10, 3, 1) == pair<int, int>{1, 1});
+    // Exempt: SV site (max_allele_diff=40 >= 40) -> override allowed.
+    REQUIRE(run_case(-0.10, 30, 40) == pair<int, int>{1, 1});
+}
+
 }
 }

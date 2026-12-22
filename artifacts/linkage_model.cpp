@@ -2160,6 +2160,8 @@ void LinkageCollector::record(const SiteLocus& locus,
     e.end_node = ctx.end_node;
     e.ploidy = (uint8_t)cs.site_ploidy;
     e.nested = ctx.nested;
+    e.read_depth = ctx.read_depth;
+    e.max_allele_diff = ctx.max_allele_diff;
     e.emitted = ctx.emitted;
     e.parent_record_key = ctx.parent_record_key;
     e.unpositioned = ctx.unpositioned;
@@ -2646,6 +2648,26 @@ void LinkageCollector::choose_genotypes(const vector<size_t>& indices, size_t le
         for (size_t g = 1; g < post.size(); ++g) {
             if (post[g] > post[best]) {
                 best = g;
+            }
+        }
+        const size_t called = e.called_genotype();
+        if (best != called && params.min_override_gqn > -1.0
+            && e.read_depth >= 5 && e.max_allele_diff < 40
+            && e.achievable_gap > 0.0f) {
+            const double ll_best = entries.likelihood_at(e, best);
+            double ll_other = -numeric_limits<double>::infinity();
+            for (size_t g = 0; g < post.size(); ++g) {
+                if (g != best) {
+                    ll_other = max(ll_other, (double)entries.likelihood_at(e, g));
+                }
+            }
+            if (std::isfinite(ll_best) && std::isfinite(ll_other)) {
+                double gqn_new = (ll_best - ll_other) / (double)e.achievable_gap
+                                 * (double)e.explained_share;
+                gqn_new = max(-1.0, min(1.0, gqn_new));
+                if (gqn_new < params.min_override_gqn) {
+                    best = called;
+                }
             }
         }
         d.final_genotype[t] = best;
