@@ -2258,9 +2258,18 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
     const bool use_plegma_diploid =
         options.consensus.method == ConsensusMethod::plegma && have_plegma()
         && crosses[0] && crosses[1];
-    const bool allow_ext = widen && use_plegma_diploid
-                           && !options.consensus.keep_homopolymer_lengths
-                           && first_site.placement.level == 0 && last_site.placement.level == 0;
+    const bool is_hifi_ext = !options.consensus.keep_homopolymer_lengths;
+    const bool same_nested_parent =
+        first_site.placement.level == last_site.placement.level
+        && first_site.placement.parent_record_key == last_site.placement.parent_record_key;
+    const bool is_nested_ext = is_hifi_ext && first_site.placement.level > 0 && same_nested_parent
+                               && !parts.sites->is_edit(first_site.net)
+                               && !parts.sites->is_merged_site(first_site.net)
+                               && !parts.sites->is_edit(last_site.net)
+                               && !parts.sites->is_merged_site(last_site.net);
+    const bool allow_ext = widen && use_plegma_diploid && is_hifi_ext
+                           && ((first_site.placement.level == 0 && last_site.placement.level == 0)
+                               || is_nested_ext);
     auto on_ref_path = [&](handle_t h) -> bool {
         if (first_site.reference.no_reference) {
             return true;
@@ -2288,7 +2297,64 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                                           first_site.score->spans.start_gap,
                                           last_site.score->spans.end_gap,
                                           false, true);
-        if (ext.extended() && ext.ext_start != ext.ext_end
+        bool intra_parent_ok = true;
+        if (is_nested_ext && ext.extended()) {
+            const net_handle_t first_parent =
+                parts.sites->canonical(parts.sites->get_parent(parts.sites->canonical(first_site.net)));
+            const net_handle_t last_parent =
+                parts.sites->canonical(parts.sites->get_parent(parts.sites->canonical(last_site.net)));
+            if (first_parent != last_parent || parts.sites->is_root(first_parent)) {
+                intra_parent_ok = false;
+            } else {
+                // Collect enclosing parent snarl bound IDs so the extension never touches or
+                // crosses them, and require every walked extension node to stay inside the same
+                // parent chain (same holder in the snarl decomposition).
+                nid_t parent_start_nid = std::numeric_limits<nid_t>::max();
+                nid_t parent_end_nid = std::numeric_limits<nid_t>::max();
+                const net_handle_t parent_snarl =
+                    parts.sites->is_snarl(first_parent)
+                        ? first_parent
+                        : parts.sites->canonical(parts.sites->get_parent(first_parent));
+                if (!parts.sites->is_root(parent_snarl) && parts.sites->is_snarl(parent_snarl)) {
+                    parent_start_nid =
+                        parts.graph->get_id(parts.sites->get_site_start(parent_snarl));
+                    parent_end_nid =
+                        parts.graph->get_id(parts.sites->get_site_end(parent_snarl));
+                }
+                auto node_in_same_parent = [&](handle_t h) -> bool {
+                    const nid_t id = parts.graph->get_id(h);
+                    if (id == parent_start_nid || id == parent_end_nid) {
+                        return false;
+                    }
+                    const net_handle_t nh =
+                        parts.sites->canonical(parts.sites->get_net(parts.graph->forward(h),
+                                                                    parts.graph));
+                    if (parts.sites->is_root(nh)) {
+                        return false;
+                    }
+                    const net_handle_t holder =
+                        parts.sites->canonical(parts.sites->get_parent(nh));
+                    return holder == first_parent;
+                };
+                // Check every walked left node except orig_start (back) and every walked right
+                // node except orig_end (front).
+                for (size_t i = 0; intra_parent_ok && i + 1 < ext.left_nodes.size(); ++i) {
+                    const nid_t id = parts.graph->get_id(ext.left_nodes[i]);
+                    if (!node_in_same_parent(ext.left_nodes[i])
+                        || (i >= 1 && snarl_bounds.contains(id))) {
+                        intra_parent_ok = false;
+                    }
+                }
+                for (size_t i = 1; intra_parent_ok && i < ext.right_nodes.size(); ++i) {
+                    const nid_t id = parts.graph->get_id(ext.right_nodes[i]);
+                    if (!node_in_same_parent(ext.right_nodes[i])
+                        || (i + 1 < ext.right_nodes.size() && snarl_bounds.contains(id))) {
+                        intra_parent_ok = false;
+                    }
+                }
+            }
+        }
+        if (intra_parent_ok && ext.extended() && ext.ext_start != ext.ext_end
             && ext.ext_start != orig_end && ext.ext_end != orig_start
             && on_ref_path(ext.ext_start) && on_ref_path(ext.ext_end)
             && ext.left_seq.size() + called[0].size() + ext.right_seq.size() <= max_bases
