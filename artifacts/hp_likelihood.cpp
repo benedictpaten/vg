@@ -2,13 +2,14 @@
 #include "../src/alignment.hpp"
 
 #include <algorithm>
-#include <cctype>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <sstream>
+#include <string_view>
 
 namespace vg {
 
@@ -18,9 +19,122 @@ constexpr double kDbToNats = 0.23025850929940457;  // ln(10) / 10
 constexpr int64_t kMaxInt = (int64_t)1 << 40;
 constexpr double kMinProb = 1e-12;
 const double kMinLnProb = std::log(kMinProb);
+constexpr char kBaseChars[4] = {'A', 'C', 'G', 'T'};
+
+constexpr std::array<char, 256> make_upper_lut() {
+    std::array<char, 256> lut{};
+    for (size_t i = 0; i < 256; ++i) {
+        lut[i] = (i >= 'a' && i <= 'z') ? (char)(i - ('a' - 'A')) : (char)i;
+    }
+    return lut;
+}
+
+constexpr std::array<int8_t, 256> make_base_code_lut() {
+    std::array<int8_t, 256> lut{};
+    for (size_t i = 0; i < 256; ++i) {
+        lut[i] = -1;
+    }
+    lut[(unsigned char)'A'] = HP_BASE_A;
+    lut[(unsigned char)'a'] = HP_BASE_A;
+    lut[(unsigned char)'C'] = HP_BASE_C;
+    lut[(unsigned char)'c'] = HP_BASE_C;
+    lut[(unsigned char)'G'] = HP_BASE_G;
+    lut[(unsigned char)'g'] = HP_BASE_G;
+    lut[(unsigned char)'T'] = HP_BASE_T;
+    lut[(unsigned char)'t'] = HP_BASE_T;
+    return lut;
+}
+
+constexpr auto kUpperLut = make_upper_lut();
+constexpr auto kBaseCodeLut = make_base_code_lut();
 
 inline char upper_char(char c) {
-    return (char)std::toupper(static_cast<unsigned char>(c));
+    return kUpperLut[static_cast<unsigned char>(c)];
+}
+
+struct PureHomopolymerCore {
+    int base = -1;
+    size_t prefix = 0;
+    size_t suffix = 0;
+    bool valid() const { return base >= 0; }
+};
+
+/// Find the shared prefix/suffix and single variable homopolymer base shared by `interiors`.
+PureHomopolymerCore find_pure_homopolymer_core(const vector<string>& interiors) {
+    PureHomopolymerCore core;
+    if (interiors.size() < 2) {
+        return core;
+    }
+    size_t min_len = interiors[0].size();
+    for (size_t a = 1; a < interiors.size(); ++a) {
+        min_len = std::min(min_len, interiors[a].size());
+    }
+    size_t p = 0;
+    while (p < min_len) {
+        const char c0 = upper_char(interiors[0][p]);
+        bool same = true;
+        for (size_t a = 1; a < interiors.size(); ++a) {
+            if (upper_char(interiors[a][p]) != c0) {
+                same = false;
+                break;
+            }
+        }
+        if (!same) {
+            break;
+        }
+        ++p;
+    }
+    size_t s = 0;
+    while (p + s < min_len) {
+        const char c0 = upper_char(interiors[0][interiors[0].size() - 1 - s]);
+        bool same = true;
+        for (size_t a = 1; a < interiors.size(); ++a) {
+            if (upper_char(interiors[a][interiors[a].size() - 1 - s]) != c0) {
+                same = false;
+                break;
+            }
+        }
+        if (!same) {
+            break;
+        }
+        ++s;
+    }
+
+    int base = -1;
+    bool any_non_empty = false;
+    for (const string& seq : interiors) {
+        const size_t mid_end = seq.size() - s;
+        for (size_t i = p; i < mid_end; ++i) {
+            const int code = kBaseCodeLut[static_cast<unsigned char>(seq[i])];
+            if (code < 0) {
+                return core;
+            }
+            if (base < 0) {
+                base = code;
+            } else if (code != base) {
+                return core;
+            }
+            any_non_empty = true;
+        }
+    }
+    if (!any_non_empty || base < 0) {
+        return core;
+    }
+
+    const char bc = kBaseChars[base];
+    // Pull `p` left and `s` right past any copies of `bc` so the entire variable homopolymer
+    // tract sits between `common_prefix` and `common_suffix`, allowing reads shorter than the
+    // shortest allele (e.g. deletion reads) to match cleanly.
+    while (p > 0 && upper_char(interiors[0][p - 1]) == bc) {
+        --p;
+    }
+    while (s > 0 && upper_char(interiors[0][interiors[0].size() - s]) == bc) {
+        --s;
+    }
+    core.base = base;
+    core.prefix = p;
+    core.suffix = s;
+    return core;
 }
 
 bool parse_csv_int(const string& s, int& out) {
@@ -66,18 +180,7 @@ struct ParsedRow {
 }  // namespace
 
 int hp_base_code(char c) {
-    switch (upper_char(c)) {
-    case 'A':
-        return HP_BASE_A;
-    case 'C':
-        return HP_BASE_C;
-    case 'G':
-        return HP_BASE_G;
-    case 'T':
-        return HP_BASE_T;
-    default:
-        return -1;
-    }
+    return kBaseCodeLut[static_cast<unsigned char>(c)];
 }
 
 int hp_flank_code(char c) {
@@ -241,77 +344,14 @@ PureHomopolymerSite detect_pure_homopolymer_site(const vector<string>& interiors
                                                  const string& after_flank,
                                                  const HomopolymerModel& model) {
     PureHomopolymerSite out;
-    if (interiors.size() < 2) {
+    const PureHomopolymerCore core = find_pure_homopolymer_core(interiors);
+    if (!core.valid()) {
         return out;
     }
-    size_t min_len = interiors[0].size();
-    for (size_t a = 1; a < interiors.size(); ++a) {
-        min_len = std::min(min_len, interiors[a].size());
-    }
-    size_t p = 0;
-    while (p < min_len) {
-        const char c0 = upper_char(interiors[0][p]);
-        bool same = true;
-        for (size_t a = 1; a < interiors.size(); ++a) {
-            if (upper_char(interiors[a][p]) != c0) {
-                same = false;
-                break;
-            }
-        }
-        if (!same) {
-            break;
-        }
-        ++p;
-    }
-    size_t s = 0;
-    while (p + s < min_len) {
-        const char c0 = upper_char(interiors[0][interiors[0].size() - 1 - s]);
-        bool same = true;
-        for (size_t a = 1; a < interiors.size(); ++a) {
-            if (upper_char(interiors[a][interiors[a].size() - 1 - s]) != c0) {
-                same = false;
-                break;
-            }
-        }
-        if (!same) {
-            break;
-        }
-        ++s;
-    }
-
-    int base = -1;
-    bool any_non_empty = false;
-    for (const string& seq : interiors) {
-        const size_t mid_end = seq.size() - s;
-        for (size_t i = p; i < mid_end; ++i) {
-            const int code = hp_base_code(seq[i]);
-            if (code < 0) {
-                return out;
-            }
-            if (base < 0) {
-                base = code;
-            } else if (code != base) {
-                return out;
-            }
-            any_non_empty = true;
-        }
-    }
-    if (!any_non_empty || base < 0) {
-        return out;
-    }
-
-    static constexpr char kBaseChars[4] = {'A', 'C', 'G', 'T'};
+    const int base = core.base;
+    const size_t p = core.prefix;
+    const size_t s = core.suffix;
     const char bc = kBaseChars[base];
-
-    // Pull `p` left and `s` right past any copies of `bc` so the entire variable homopolymer
-    // tract sits between `common_prefix` and `common_suffix`, allowing reads shorter than the
-    // shortest allele (e.g. deletion reads) to match cleanly.
-    while (p > 0 && upper_char(interiors[0][p - 1]) == bc) {
-        --p;
-    }
-    while (s > 0 && upper_char(interiors[0][interiors[0].size() - s]) == bc) {
-        --s;
-    }
 
     // Extend left through the shared prefix and then `before_flank`.
     size_t prefix_b = 0;
@@ -503,275 +543,165 @@ bool match_mapping_handle(const HandleGraph& graph, const Mapping& m, handle_t h
            && m.position().is_reverse() == graph.get_is_reverse(h);
 }
 
+struct FlankWalkResult {
+    size_t run_bases = 0;
+    int flank_code = HP_FLANK_UNKNOWN;
+    vector<handle_t> chain;
+    size_t anchor_off = 0;
+    bool anchor_boundary = false;
+};
+
+/// Walk linear nodes past `start_node` (in `go_left` direction) until finding a non-`bc` anchor
+/// base or a branch boundary whose neighbors all end/start with a non-`bc` base.
+bool walk_hp_flank_chain(const HandleGraph& graph, handle_t start_node, char bc, bool go_left,
+                         FlankWalkResult& out) {
+    handle_t cur = start_node;
+    bool found = false;
+    for (size_t hop = 0; hop < kMaxLinearHpHops; ++hop) {
+        if (std::find(out.chain.begin(), out.chain.end(), cur) != out.chain.end()) {
+            return false;
+        }
+        out.chain.push_back(cur);
+        const string seq = graph.get_sequence(cur);
+        if (go_left) {
+            for (size_t i = seq.size(); i > 0; --i) {
+                const char ch = upper_char(seq[i - 1]);
+                if (ch == bc) {
+                    ++out.run_bases;
+                } else {
+                    out.flank_code = hp_flank_code(ch);
+                    out.anchor_off = i - 1;
+                    found = true;
+                    break;
+                }
+            }
+        } else {
+            for (size_t i = 0; i < seq.size(); ++i) {
+                const char ch = upper_char(seq[i]);
+                if (ch == bc) {
+                    ++out.run_bases;
+                } else {
+                    out.flank_code = hp_flank_code(ch);
+                    out.anchor_off = i;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (found) {
+            break;
+        }
+        const size_t deg = graph.get_degree(cur, go_left);
+        if (deg == 0) {
+            return false;
+        }
+        if (deg > 1) {
+            bool all_non_bc = true;
+            int shared_flank = -1;
+            size_t seen = 0;
+            graph.follow_edges(cur, go_left, [&](const handle_t& h) {
+                ++seen;
+                if (!all_non_bc) {
+                    return;
+                }
+                const string nseq = graph.get_sequence(h);
+                if (nseq.empty()) {
+                    all_non_bc = false;
+                    return;
+                }
+                const char nch = upper_char(go_left ? nseq.back() : nseq.front());
+                if (nch == bc) {
+                    all_non_bc = false;
+                    return;
+                }
+                const int fc = hp_flank_code(nch);
+                if (shared_flank < 0) {
+                    shared_flank = fc;
+                } else if (fc != shared_flank) {
+                    shared_flank = HP_FLANK_UNKNOWN;
+                }
+            });
+            if (seen < 2 || !all_non_bc || shared_flank < 0) {
+                return false;
+            }
+            out.flank_code = shared_flank;
+            out.anchor_off = go_left ? 0 : seq.size();
+            out.anchor_boundary = true;
+            found = true;
+            break;
+        }
+        handle_t next;
+        size_t seen = 0;
+        graph.follow_edges(cur, go_left, [&](const handle_t& h) {
+            next = h;
+            ++seen;
+        });
+        if (seen != 1) {
+            return false;
+        }
+        if (graph.get_degree(next, !go_left) != 1) {
+            const string nseq = graph.get_sequence(next);
+            const char nch = nseq.empty() ? 0 : upper_char(go_left ? nseq.back() : nseq.front());
+            if (nseq.empty() || nch == bc) {
+                return false;
+            }
+            out.flank_code = hp_flank_code(nch);
+            out.anchor_off = go_left ? 0 : seq.size();
+            out.anchor_boundary = true;
+            found = true;
+            break;
+        }
+        cur = next;
+    }
+    if (!found) {
+        return false;
+    }
+    if (go_left) {
+        std::reverse(out.chain.begin(), out.chain.end());
+    }
+    return true;
+}
+
 }  // namespace
 
 GraphHomopolymerSite detect_graph_homopolymer_site(const HandleGraph& graph, handle_t start,
                                                    handle_t end, const vector<string>& interiors,
                                                    const HomopolymerModel& model) {
     GraphHomopolymerSite out;
-    if (interiors.size() < 2) {
+    const PureHomopolymerCore core = find_pure_homopolymer_core(interiors);
+    if (!core.valid()) {
         return out;
     }
-    size_t min_len = interiors[0].size();
-    for (size_t a = 1; a < interiors.size(); ++a) {
-        min_len = std::min(min_len, interiors[a].size());
-    }
-    size_t p = 0;
-    while (p < min_len) {
-        const char c0 = upper_char(interiors[0][p]);
-        bool same = true;
-        for (size_t a = 1; a < interiors.size(); ++a) {
-            if (upper_char(interiors[a][p]) != c0) {
-                same = false;
-                break;
-            }
-        }
-        if (!same) {
-            break;
-        }
-        ++p;
-    }
-    size_t s = 0;
-    while (p + s < min_len) {
-        const char c0 = upper_char(interiors[0][interiors[0].size() - 1 - s]);
-        bool same = true;
-        for (size_t a = 1; a < interiors.size(); ++a) {
-            if (upper_char(interiors[a][interiors[a].size() - 1 - s]) != c0) {
-                same = false;
-                break;
-            }
-        }
-        if (!same) {
-            break;
-        }
-        ++s;
-    }
-
-    int base = -1;
-    bool any_non_empty = false;
-    for (const string& seq : interiors) {
-        const size_t mid_end = seq.size() - s;
-        for (size_t i = p; i < mid_end; ++i) {
-            const int code = hp_base_code(seq[i]);
-            if (code < 0) {
-                return out;
-            }
-            if (base < 0) {
-                base = code;
-            } else if (code != base) {
-                return out;
-            }
-            any_non_empty = true;
-        }
-    }
-    if (!any_non_empty || base < 0) {
-        return out;
-    }
-
-    static constexpr char kBaseChars[4] = {'A', 'C', 'G', 'T'};
+    const int base = core.base;
+    const size_t p = core.prefix;
+    const size_t s = core.suffix;
     const char bc = kBaseChars[base];
-    while (p > 0 && upper_char(interiors[0][p - 1]) == bc) {
-        --p;
-    }
-    while (s > 0 && upper_char(interiors[0][interiors[0].size() - s]) == bc) {
-        --s;
-    }
 
-    // Left anchor & run count.
-    size_t prefix_b = 0;
-    int left_flank = HP_FLANK_UNKNOWN;
-    vector<handle_t> left_chain;
-    size_t left_anchor_off = 0;
-    bool left_anchor_boundary = false;
+    FlankWalkResult left;
     if (p > 0) {
-        left_flank = hp_flank_code(interiors[0][p - 1]);
-    } else {
-        handle_t cur = start;
-        bool found = false;
-        for (size_t hop = 0; hop < kMaxLinearHpHops; ++hop) {
-            if (std::find(left_chain.begin(), left_chain.end(), cur) != left_chain.end()) {
-                return out;
-            }
-            left_chain.push_back(cur);
-            const string seq = graph.get_sequence(cur);
-            for (size_t i = seq.size(); i > 0; --i) {
-                const char ch = upper_char(seq[i - 1]);
-                if (ch == bc) {
-                    ++prefix_b;
-                } else {
-                    left_flank = hp_flank_code(ch);
-                    left_anchor_off = i - 1;
-                    found = true;
-                    break;
-                }
-            }
-            if (found) {
-                break;
-            }
-            const size_t in_deg = graph.get_degree(cur, true);
-            if (in_deg == 0) {
-                return out;
-            }
-            if (in_deg > 1) {
-                bool all_non_bc = true;
-                int shared_flank = -1;
-                size_t seen = 0;
-                graph.follow_edges(cur, true, [&](const handle_t& h) {
-                    ++seen;
-                    if (!all_non_bc) {
-                        return;
-                    }
-                    const string pseq = graph.get_sequence(h);
-                    if (pseq.empty()) {
-                        all_non_bc = false;
-                        return;
-                    }
-                    const char pch = upper_char(pseq.back());
-                    if (pch == bc) {
-                        all_non_bc = false;
-                        return;
-                    }
-                    const int fc = hp_flank_code(pch);
-                    if (shared_flank < 0) {
-                        shared_flank = fc;
-                    } else if (fc != shared_flank) {
-                        shared_flank = HP_FLANK_UNKNOWN;
-                    }
-                });
-                if (seen < 2 || !all_non_bc || shared_flank < 0) {
-                    return out;
-                }
-                left_flank = shared_flank;
-                left_anchor_off = 0;
-                left_anchor_boundary = true;
-                found = true;
-                break;
-            }
-            handle_t prev;
-            size_t seen = 0;
-            graph.follow_edges(cur, true, [&](const handle_t& h) {
-                prev = h;
-                ++seen;
-            });
-            if (seen != 1) {
-                return out;
-            }
-            if (graph.get_degree(prev, false) != 1) {
-                const string pseq = graph.get_sequence(prev);
-                if (pseq.empty() || upper_char(pseq.back()) == bc) {
-                    return out;
-                }
-                left_flank = hp_flank_code(upper_char(pseq.back()));
-                left_anchor_off = 0;
-                left_anchor_boundary = true;
-                found = true;
-                break;
-            }
-            cur = prev;
-        }
-        if (!found) {
-            return out;
-        }
-        std::reverse(left_chain.begin(), left_chain.end());
+        left.flank_code = hp_flank_code(interiors[0][p - 1]);
+    } else if (!walk_hp_flank_chain(graph, start, bc, true, left)) {
+        return out;
     }
 
-    // Right anchor & run count.
-    size_t suffix_b = 0;
-    int right_flank = HP_FLANK_UNKNOWN;
-    vector<handle_t> right_chain;
-    size_t right_anchor_off = 0;
-    bool right_anchor_boundary = false;
+    FlankWalkResult right;
     const size_t suf_start = interiors[0].size() - s;
     if (s > 0) {
-        right_flank = hp_flank_code(interiors[0][suf_start]);
-    } else {
-        handle_t cur = end;
-        bool found = false;
-        for (size_t hop = 0; hop < kMaxLinearHpHops; ++hop) {
-            if (std::find(right_chain.begin(), right_chain.end(), cur) != right_chain.end()) {
-                return out;
-            }
-            right_chain.push_back(cur);
-            const string seq = graph.get_sequence(cur);
-            for (size_t i = 0; i < seq.size(); ++i) {
-                const char ch = upper_char(seq[i]);
-                if (ch == bc) {
-                    ++suffix_b;
-                } else {
-                    right_flank = hp_flank_code(ch);
-                    right_anchor_off = i;
-                    found = true;
-                    break;
-                }
-            }
-            if (found) {
-                break;
-            }
-            const size_t out_deg = graph.get_degree(cur, false);
-            if (out_deg == 0) {
-                return out;
-            }
-            if (out_deg > 1) {
-                bool all_non_bc = true;
-                int shared_flank = -1;
-                size_t seen = 0;
-                graph.follow_edges(cur, false, [&](const handle_t& h) {
-                    ++seen;
-                    if (!all_non_bc) {
-                        return;
-                    }
-                    const string nseq = graph.get_sequence(h);
-                    if (nseq.empty()) {
-                        all_non_bc = false;
-                        return;
-                    }
-                    const char nch = upper_char(nseq.front());
-                    if (nch == bc) {
-                        all_non_bc = false;
-                        return;
-                    }
-                    const int fc = hp_flank_code(nch);
-                    if (shared_flank < 0) {
-                        shared_flank = fc;
-                    } else if (fc != shared_flank) {
-                        shared_flank = HP_FLANK_UNKNOWN;
-                    }
-                });
-                if (seen < 2 || !all_non_bc || shared_flank < 0) {
-                    return out;
-                }
-                right_flank = shared_flank;
-                right_anchor_off = seq.size();
-                right_anchor_boundary = true;
-                found = true;
-                break;
-            }
-            handle_t next;
-            size_t seen = 0;
-            graph.follow_edges(cur, false, [&](const handle_t& h) {
-                next = h;
-                ++seen;
-            });
-            if (seen != 1) {
-                return out;
-            }
-            if (graph.get_degree(next, true) != 1) {
-                const string nseq = graph.get_sequence(next);
-                if (nseq.empty() || upper_char(nseq.front()) == bc) {
-                    return out;
-                }
-                right_flank = hp_flank_code(upper_char(nseq.front()));
-                right_anchor_off = seq.size();
-                right_anchor_boundary = true;
-                found = true;
-                break;
-            }
-            cur = next;
-        }
-        if (!found) {
-            return out;
-        }
+        right.flank_code = hp_flank_code(interiors[0][suf_start]);
+    } else if (!walk_hp_flank_chain(graph, end, bc, false, right)) {
+        return out;
     }
+
+    const size_t prefix_b = left.run_bases;
+    const size_t suffix_b = right.run_bases;
+    const int left_flank = left.flank_code;
+    const int right_flank = right.flank_code;
+    vector<handle_t>& left_chain = left.chain;
+    vector<handle_t>& right_chain = right.chain;
+    const size_t left_anchor_off = left.anchor_off;
+    const size_t right_anchor_off = right.anchor_off;
+    const bool left_anchor_boundary = left.anchor_boundary;
+    const bool right_anchor_boundary = right.anchor_boundary;
 
     vector<int> lengths;
     lengths.reserve(interiors.size());
@@ -1001,6 +931,114 @@ string linear_flank_after(const HandleGraph& graph, handle_t end, size_t min_bas
     return out;
 }
 
+namespace {
+
+enum class PosState : uint8_t { Match = 0, Mismatch = 1, Del = 2 };
+
+struct InsSlice {
+    size_t read_off = 0;
+    size_t len = 0;
+};
+
+/// Reusable per-thread scratch buffers for `hp_alignment_nats_delta`.
+struct HpDeltaScratch {
+    string full;
+    vector<PosState> state;
+    vector<size_t> del_beg;
+    vector<size_t> del_end;
+    vector<int32_t> ins_head;
+    vector<std::pair<InsSlice, int32_t>> ins_nodes;
+
+    void build_full(const string& before_flank, const string& allele, const string& after_flank) {
+        full.clear();
+        full.reserve(before_flank.size() + allele.size() + after_flank.size());
+        auto append_upper = [&](const string& s) {
+            const size_t base = full.size();
+            full.resize(base + s.size());
+            for (size_t i = 0; i < s.size(); ++i) {
+                full[base + i] = upper_char(s[i]);
+            }
+        };
+        append_upper(before_flank);
+        append_upper(allele);
+        append_upper(after_flank);
+    }
+};
+
+double score_hp_run_delta(const string& full, const string& read, size_t f_beg, size_t f_end,
+                          size_t off0, size_t off1, int b_code, char bc, int read_strand,
+                          const HpDeltaScratch& sc, const HomopolymerModel& model,
+                          double log_base, int32_t match_score,
+                          const StringAlignerParams& aligner, double insertion_gap_nats) {
+    const size_t a_beg = (f_beg > off0 ? f_beg - off0 : 0);
+    const size_t a_end = std::min(f_end, off1) - off0;
+    const size_t ext_b = (f_beg < off0 ? off0 - f_beg : 0) + (f_end > off1 ? f_end - off1 : 0);
+
+    size_t matched_b = 0;
+    size_t ins_b = 0;
+    size_t num_ins_gaps = 0;
+    int64_t gap_cost_sum = 0;
+
+    for (size_t p = a_beg; p < a_end; ++p) {
+        if (sc.state[p] == PosState::Mismatch) {
+            return 0.0;
+        }
+        if (sc.state[p] == PosState::Del) {
+            if (sc.del_beg[p] < a_beg || sc.del_end[p] > a_end) {
+                // Deletion spans non-HP bases outside this run (e.g. STR/SV).
+                return 0.0;
+            }
+            if (p == sc.del_beg[p]) {
+                gap_cost_sum += aligner.gap_cost(sc.del_end[p] - sc.del_beg[p]);
+            }
+        } else {
+            ++matched_b;
+        }
+    }
+
+    for (size_t k = a_beg; k <= a_end; ++k) {
+        for (int32_t idx = sc.ins_head[k]; idx >= 0; idx = sc.ins_nodes[(size_t)idx].second) {
+            const InsSlice& sl = sc.ins_nodes[(size_t)idx].first;
+            bool all_b = true;
+            for (size_t j = 0; j < sl.len; ++j) {
+                if (upper_char(read[sl.read_off + j]) != bc) {
+                    all_b = false;
+                    break;
+                }
+            }
+            if (!all_b) {
+                if (k > a_beg && k < a_end) {
+                    return 0.0;
+                }
+                continue;
+            }
+            ins_b += sl.len;
+            gap_cost_sum += aligner.gap_cost(sl.len);
+            ++num_ins_gaps;
+        }
+    }
+
+    const size_t obs_interior = matched_b + ins_b;
+    const size_t obs_m = ext_b + obs_interior;
+    if (obs_m < 1) {
+        return 0.0;
+    }
+    const size_t true_n = f_end - f_beg;
+    const int left = (f_beg > 0) ? hp_flank_code(full[f_beg - 1]) : HP_FLANK_UNKNOWN;
+    const int right = (f_end < full.size()) ? hp_flank_code(full[f_end]) : HP_FLANK_UNKNOWN;
+    const size_t a_len = a_end - a_beg;
+    const double raw_hp_nats =
+        log_base * 0.5
+            * ((double)match_score * (double)(a_len + obs_interior) - (double)gap_cost_sum)
+        + insertion_gap_nats * (double)num_ins_gaps;
+    const double new_hp_nats =
+        log_base * (double)match_score * (double)obs_interior
+        + model.ln_prob(b_code, left, right, (int)true_n, (int)obs_m, read_strand);
+    return new_hp_nats - raw_hp_nats;
+}
+
+}  // namespace
+
 double hp_alignment_nats_delta(const string& allele, const string& read,
                                const vector<AlignmentRun>& runs, const string& before_flank,
                                const string& after_flank, int read_strand,
@@ -1010,25 +1048,21 @@ double hp_alignment_nats_delta(const string& allele, const string& read,
     if (allele.empty() || model.max_n() < 2) {
         return 0.0;
     }
+    // Fast path check before touching scratch buffers.
+    if (runs.empty() && allele != read) {
+        return 0.0;
+    }
+
+    thread_local HpDeltaScratch sc;
     const size_t a_size = allele.size();
     const size_t off0 = before_flank.size();
     const size_t off1 = off0 + a_size;
-    string full;
-    full.reserve(off1 + after_flank.size());
-    full += before_flank;
-    full += allele;
-    full += after_flank;
-    for (char& c : full) {
-        c = upper_char(c);
-    }
-
+    sc.build_full(before_flank, allele, after_flank);
+    const string& full = sc.full;
     const int max_n = model.max_n();
 
     // Fast path: exact match (allele == read, runs empty).
     if (runs.empty()) {
-        if (allele != read) {
-            return 0.0;
-        }
         double delta = 0.0;
         size_t f_beg = 0;
         while (f_beg < full.size()) {
@@ -1055,48 +1089,47 @@ double hp_alignment_nats_delta(const string& allele, const string& read,
     }
 
     // Build per-allele state and per-boundary insertions from `runs` (first = allele, second = read).
-    enum class PosState : uint8_t { Match = 0, Mismatch = 1, Del = 2 };
-    struct InsSlice {
-        size_t read_off = 0;
-        size_t len = 0;
-    };
-    vector<PosState> state(a_size, PosState::Match);
-    vector<size_t> del_beg(a_size, 0);
-    vector<size_t> del_end(a_size, 0);
-    // Compact boundary insertion lists: store head index per boundary, -1 if none.
-    vector<int32_t> ins_head(a_size + 1, -1);
-    vector<std::pair<InsSlice, int32_t>> ins_nodes;
+    sc.state.assign(a_size, PosState::Match);
+    sc.del_beg.resize(a_size);
+    sc.del_end.resize(a_size);
+    sc.ins_head.assign(a_size + 1, -1);
+    sc.ins_nodes.clear();
 
     size_t ai = 0;
     size_t ri = 0;
     for (const AlignmentRun& run : runs) {
         switch (run.op) {
-        case AlignmentOp::Match:
-            for (size_t k = 0; k < run.length && ai < a_size; ++k, ++ai, ++ri) {
-                state[ai] = PosState::Match;
-            }
+        case AlignmentOp::Match: {
+            const size_t adv = std::min(run.length, a_size - ai);
+            ai += adv;
+            ri += adv;
             break;
-        case AlignmentOp::Mismatch:
-            for (size_t k = 0; k < run.length && ai < a_size; ++k, ++ai, ++ri) {
-                state[ai] = PosState::Mismatch;
+        }
+        case AlignmentOp::Mismatch: {
+            const size_t adv = std::min(run.length, a_size - ai);
+            for (size_t k = 0; k < adv; ++k) {
+                sc.state[ai + k] = PosState::Mismatch;
             }
+            ai += adv;
+            ri += adv;
             break;
+        }
         case AlignmentOp::Deletion: {
             const size_t db = ai;
             const size_t de = std::min(a_size, ai + run.length);
             for (size_t k = db; k < de; ++k) {
-                state[k] = PosState::Del;
-                del_beg[k] = db;
-                del_end[k] = de;
+                sc.state[k] = PosState::Del;
+                sc.del_beg[k] = db;
+                sc.del_end[k] = de;
             }
             ai = de;
             break;
         }
         case AlignmentOp::Insertion: {
             const size_t bound = std::min(ai, a_size);
-            const int32_t prev = ins_head[bound];
-            ins_head[bound] = (int32_t)ins_nodes.size();
-            ins_nodes.push_back({InsSlice{ri, run.length}, prev});
+            const int32_t prev = sc.ins_head[bound];
+            sc.ins_head[bound] = (int32_t)sc.ins_nodes.size();
+            sc.ins_nodes.push_back({InsSlice{ri, run.length}, prev});
             ri += run.length;
             break;
         }
@@ -1118,85 +1151,9 @@ double hp_alignment_nats_delta(const string& allele, const string& read,
         if (b_code >= 0 && f_end > off0 && f_beg < off1) {
             const size_t true_n = f_end - f_beg;
             if (true_n >= 2 && true_n <= (size_t)max_n) {
-                const size_t a_beg = (f_beg > off0 ? f_beg - off0 : 0);
-                const size_t a_end = std::min(f_end, off1) - off0;
-                const size_t ext_b =
-                    (f_beg < off0 ? off0 - f_beg : 0) + (f_end > off1 ? f_end - off1 : 0);
-
-                bool pure = true;
-                size_t matched_b = 0;
-                size_t ins_b = 0;
-                size_t num_ins_gaps = 0;
-                int64_t gap_cost_sum = 0;
-
-                for (size_t p = a_beg; p < a_end; ++p) {
-                    if (state[p] == PosState::Mismatch) {
-                        pure = false;
-                        break;
-                    }
-                    if (state[p] == PosState::Del) {
-                        if (del_beg[p] < a_beg || del_end[p] > a_end) {
-                            // Deletion spans non-HP bases outside this run (e.g. STR/SV).
-                            pure = false;
-                            break;
-                        }
-                        if (p == del_beg[p]) {
-                            gap_cost_sum += aligner.gap_cost(del_end[p] - del_beg[p]);
-                        }
-                    } else {
-                        ++matched_b;
-                    }
-                }
-
-                if (pure) {
-                    for (size_t k = a_beg; k <= a_end; ++k) {
-                        for (int32_t idx = ins_head[k]; idx >= 0; idx = ins_nodes[(size_t)idx].second) {
-                            const InsSlice& sl = ins_nodes[(size_t)idx].first;
-                            bool all_b = true;
-                            for (size_t j = 0; j < sl.len; ++j) {
-                                if (upper_char(read[sl.read_off + j]) != bc) {
-                                    all_b = false;
-                                    break;
-                                }
-                            }
-                            if (!all_b) {
-                                if (k > a_beg && k < a_end) {
-                                    pure = false;
-                                    break;
-                                }
-                                continue;
-                            }
-                            ins_b += sl.len;
-                            gap_cost_sum += aligner.gap_cost(sl.len);
-                            ++num_ins_gaps;
-                        }
-                        if (!pure) {
-                            break;
-                        }
-                    }
-                }
-
-                if (pure) {
-                    const size_t obs_interior = matched_b + ins_b;
-                    const size_t obs_m = ext_b + obs_interior;
-                    if (obs_m >= 1) {
-                        const int left = (f_beg > 0) ? hp_flank_code(full[f_beg - 1])
-                                                     : HP_FLANK_UNKNOWN;
-                        const int right = (f_end < full.size()) ? hp_flank_code(full[f_end])
-                                                                : HP_FLANK_UNKNOWN;
-                        const size_t a_len = a_end - a_beg;
-                        const double raw_hp_nats =
-                            log_base * 0.5
-                                * ((double)match_score * (double)(a_len + obs_interior)
-                                   - (double)gap_cost_sum)
-                            + insertion_gap_nats * (double)num_ins_gaps;
-                        const double new_hp_nats =
-                            log_base * (double)match_score * (double)obs_interior
-                            + model.ln_prob(b_code, left, right, (int)true_n, (int)obs_m,
-                                            read_strand);
-                        delta += (new_hp_nats - raw_hp_nats);
-                    }
-                }
+                delta += score_hp_run_delta(full, read, f_beg, f_end, off0, off1, b_code, bc,
+                                            read_strand, sc, model, log_base, match_score, aligner,
+                                            insertion_gap_nats);
             }
         }
         f_beg = f_end;
@@ -1265,8 +1222,8 @@ string polish_embedded_homopolymers(const string& candidate, const string& befor
             const size_t l_anc_len = std::min(anchor_len, f_beg);
             const size_t r_anc_len = std::min(anchor_len, full.size() - f_end);
             if (l_anc_len >= 1 && r_anc_len >= 1) {
-                const string left_anc = full.substr(f_beg - l_anc_len, l_anc_len);
-                const string right_anc = full.substr(f_end, r_anc_len);
+                const std::string_view left_anc(full.data() + f_beg - l_anc_len, l_anc_len);
+                const std::string_view right_anc(full.data() + f_end, r_anc_len);
                 const size_t expected_l_pos = f_beg - l_anc_len;
 
                 vector<std::pair<int, int>> obs;
@@ -1277,13 +1234,14 @@ string polish_embedded_homopolymers(const string& candidate, const string& befor
 
                 for (size_t r = 0; r < reads_full.size(); ++r) {
                     const string& rf = reads_full[r];
+                    const std::string_view rfv(rf);
                     // Find the occurrence of left_anc closest to expected_l_pos.
-                    size_t best_pos = string::npos;
+                    size_t best_pos = std::string_view::npos;
                     size_t best_dist = std::numeric_limits<size_t>::max();
                     size_t search_from = 0;
-                    while (search_from + l_anc_len <= rf.size()) {
-                        const size_t pos = rf.find(left_anc, search_from);
-                        if (pos == string::npos) {
+                    while (search_from + l_anc_len <= rfv.size()) {
+                        const size_t pos = rfv.find(left_anc, search_from);
+                        if (pos == std::string_view::npos) {
                             break;
                         }
                         const size_t dist =
@@ -1294,7 +1252,7 @@ string polish_embedded_homopolymers(const string& candidate, const string& befor
                         }
                         search_from = pos + 1;
                     }
-                    if (best_pos == string::npos) {
+                    if (best_pos == std::string_view::npos) {
                         continue;
                     }
                     const size_t run_start = best_pos + l_anc_len;
@@ -1302,8 +1260,8 @@ string polish_embedded_homopolymers(const string& candidate, const string& befor
                     while (run_end < rf.size() && rf[run_end] == bc) {
                         ++run_end;
                     }
-                    if (run_end + r_anc_len > rf.size()
-                        || rf.compare(run_end, r_anc_len, right_anc) != 0) {
+                    if (run_end + r_anc_len > rfv.size()
+                        || rfv.compare(run_end, r_anc_len, right_anc) != 0) {
                         continue;
                     }
                     const size_t obs_len = run_end - run_start;

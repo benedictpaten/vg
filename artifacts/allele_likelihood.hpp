@@ -11,6 +11,8 @@
  * is described in artifacts/doc/read-likelihood-direct-genotyping.md.
  */
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <iostream>
@@ -969,8 +971,95 @@ protected:
      * @return False if the read cannot tell the alleles apart, because it lies within one
      * boundary node, which every allele shares.
      */
-    bool get_read_steps(const SiteRead& read, const unordered_set<nid_t>& site_nodes,
-                        const unordered_set<nid_t>& boundary_nodes,
+    /// Compact sorted set of node IDs with inline storage for small snarls (no heap allocation
+    /// for `<= 16` nodes, linear scan for small sets, binary search above).
+public:
+    struct NodeSet {
+        static constexpr size_t kInlineCap = 16;
+        std::array<nid_t, kInlineCap> inline_ids{};
+        size_t inline_size = 0;
+        vector<nid_t> heap_ids;
+
+        bool empty() const {
+            return heap_ids.empty() && inline_size == 0;
+        }
+        size_t size() const {
+            return heap_ids.empty() ? inline_size : heap_ids.size();
+        }
+        bool contains(nid_t id) const {
+            if (heap_ids.empty()) {
+                for (size_t i = 0; i < inline_size; ++i) {
+                    if (inline_ids[i] == id) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            return std::binary_search(heap_ids.begin(), heap_ids.end(), id);
+        }
+        void insert(nid_t id) {
+            if (heap_ids.empty()) {
+                size_t pos = 0;
+                while (pos < inline_size && inline_ids[pos] < id) {
+                    ++pos;
+                }
+                if (pos < inline_size && inline_ids[pos] == id) {
+                    return;
+                }
+                if (inline_size < kInlineCap) {
+                    for (size_t i = inline_size; i > pos; --i) {
+                        inline_ids[i] = inline_ids[i - 1];
+                    }
+                    inline_ids[pos] = id;
+                    ++inline_size;
+                    return;
+                }
+                heap_ids.reserve(kInlineCap * 2);
+                heap_ids.insert(heap_ids.end(), inline_ids.begin(), inline_ids.begin() + pos);
+                heap_ids.push_back(id);
+                heap_ids.insert(heap_ids.end(), inline_ids.begin() + pos,
+                                inline_ids.begin() + inline_size);
+                inline_size = 0;
+                return;
+            }
+            auto it = std::lower_bound(heap_ids.begin(), heap_ids.end(), id);
+            if (it == heap_ids.end() || *it != id) {
+                heap_ids.insert(it, id);
+            }
+        }
+        template<typename Iter>
+        void insert(Iter first, Iter last) {
+            for (Iter it = first; it != last; ++it) {
+                insert(*it);
+            }
+        }
+        vector<pair<nid_t, nid_t>> to_ranges() const {
+            vector<pair<nid_t, nid_t>> ranges;
+            const nid_t* data = heap_ids.empty() ? inline_ids.data() : heap_ids.data();
+            const size_t n = heap_ids.empty() ? inline_size : heap_ids.size();
+            if (n == 0) {
+                return ranges;
+            }
+            ranges.reserve(n);
+            nid_t lo = data[0];
+            nid_t hi = data[0];
+            for (size_t i = 1; i < n; ++i) {
+                const nid_t id = data[i];
+                if (id == hi + 1) {
+                    hi = id;
+                } else {
+                    ranges.emplace_back(lo, hi);
+                    lo = hi = id;
+                }
+            }
+            ranges.emplace_back(lo, hi);
+            return ranges;
+        }
+    };
+
+protected:
+    bool get_read_steps(const SiteRead& read, const NodeSet& site_nodes,
+                        const NodeSet& boundary_nodes,
                         vector<ReadStep>& steps_out) const;
 
     /**
@@ -992,12 +1081,12 @@ protected:
      * @param own_steps If given, gets the read's visits in its own alignment when the read is
      * flipped, and is left alone otherwise.
      */
-    const Alignment* orient_read(const SiteRead& read, const unordered_set<nid_t>& site_nodes,
-                                 const unordered_set<nid_t>& boundary_nodes,
+    const Alignment* orient_read(const SiteRead& read, const NodeSet& site_nodes,
+                                 const NodeSet& boundary_nodes,
                                  const SiteAlleles& alleles, vector<ReadStep>& read_steps,
                                  Alignment& flipped,
                                  vector<ReadStep>* own_steps = nullptr,
-                                 const unordered_set<nid_t>* extra_span_nodes = nullptr) const;
+                                 const NodeSet* extra_span_nodes = nullptr) const;
 
     /**
      * Score the read's own edits on a node the read and the allele share.
@@ -1137,7 +1226,7 @@ protected:
      *
      * @return The lowest mapping quality of the alignments used, or nothing where none was.
      */
-    optional<int32_t> score_realigned(const Alignment& aln, const unordered_set<nid_t>& site_nodes,
+    optional<int32_t> score_realigned(const Alignment& aln, const NodeSet& site_nodes,
                                       const CandidateAlleles& alleles,
                                       const EditAlignmentScorer& read_scorer,
                                       vector<double>& row) const;
