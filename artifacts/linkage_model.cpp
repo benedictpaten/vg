@@ -2160,6 +2160,7 @@ void LinkageCollector::record(const SiteLocus& locus,
     e.end_node = ctx.end_node;
     e.ploidy = (uint8_t)cs.site_ploidy;
     e.nested = ctx.nested;
+    e.called_hom_ref = ctx.called_hom_ref;
     e.read_depth = ctx.read_depth;
     e.max_allele_diff = ctx.max_allele_diff;
     e.emitted = ctx.emitted;
@@ -2691,6 +2692,19 @@ void LinkageCollector::choose_genotypes(const vector<size_t>& indices, size_t le
                     && ll_called - ll_best > params.het_alt_gl_guard_nats) {
                     best = called;
                 }
+            }
+        }
+        // At low-depth HiFi sites (0 < DP < 5), block linkage from overriding a direct hom-ref
+        // call to a non-ref genotype when the direct GL favors hom-ref (avoids zero-alt
+        // imputations such as DP=3 AD=3,0 0|1 while preserving 1/1 -> 1|0 rescues).
+        if (best != called && post_rescore_ok && params.het_alt_gl_guard_nats > 0.0
+            && e.ploidy == 2 && e.read_depth > 0 && e.read_depth < 5
+            && e.max_allele_diff < 40 && e.called_i == e.called_j && e.called_hom_ref) {
+            const double ll_called = entries.likelihood_at(e, called);
+            const double ll_best = entries.likelihood_at(e, best);
+            if (std::isfinite(ll_called) && std::isfinite(ll_best)
+                && ll_called - ll_best > params.het_alt_gl_guard_nats) {
+                best = called;
             }
         }
         d.final_genotype[t] = best;

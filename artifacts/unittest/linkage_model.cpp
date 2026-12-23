@@ -2602,5 +2602,47 @@ TEST_CASE("het_alt_gl_guard_nats blocks multiallelic hom to het GL inversions",
     REQUIRE(run_case(guard, -0.05, 100) == pair<int, int>{1, 2});
 }
 
+TEST_CASE("low-depth hom-ref guard blocks DP<5 0/0 to 0/1 overrides favoring 0/0",
+          "[linkage_model]") {
+    auto run_case = [](double guard_nats, int called_a, int called_b, bool called_hom_ref,
+                       double ll_called_minus_het, uint16_t read_depth) {
+        LinkageModel::Params p;
+        p.freq_prior = 0.0;
+        p.weight = 4.0;
+        p.het_alt_gl_guard_nats = guard_nats;
+        LinkageCollector c(p, 2);
+        const vector<int> haps{0, 1};
+        const map<vector<int>, double> strong_het{{{0, 0}, -40.0}, {{0, 1}, 0.0}, {{1, 1}, -40.0}};
+        const double ll_00 = (called_a == 0 && called_b == 0) ? 0.0 : -10.0;
+        const double ll_11 = (called_a == 1 && called_b == 1) ? 0.0 : -10.0;
+        const map<vector<int>, double> mid_ll{
+            {{0, 0}, ll_00}, {{0, 1}, -ll_called_minus_het}, {{1, 1}, ll_11}};
+        const vector<int> amap{0, 1};
+        LinkageCollector::DirectCall strong_dc{0, 1, 2, {1.0, 1.0, 10.0}};
+        LinkageCollector::DirectCall mid_dc{called_a, called_b, 2, {1.0, 1.0, 3.0}};
+        c.record({"chr1", 1000}, strong_het, haps, strong_dc, amap, 1, {});
+        c.record({"chr1", 1050}, mid_ll, haps, mid_dc, amap, 2,
+                 {.read_depth = read_depth, .max_allele_diff = 0, .called_hom_ref = called_hom_ref});
+        c.record({"chr1", 1100}, strong_het, haps, strong_dc, amap, 3, {});
+        c.resolve(nullptr);
+        int a = -1, b = -1;
+        size_t ploidy = 0;
+        REQUIRE(c.chosen_traversals(2, &a, &b, &ploidy));
+        return pair<int, int>{min(a, b), max(a, b)};
+    };
+
+    const double guard = 0.05 * log(10.0);
+    // Disabled: linkage overrides 0/0 -> 0/1.
+    REQUIRE(run_case(0.0, 0, 0, true, 0.644, 3) == pair<int, int>{0, 1});
+    // Enabled at DP=3 hom-ref with ll(0/0)-ll(0/1)=0.644 > guard: blocked -> 0/0.
+    REQUIRE(run_case(guard, 0, 0, true, 0.644, 3) == pair<int, int>{0, 0});
+    // Enabled at DP=3 hom-alt (1/1 -> 0/1 rescue, e.g. 64903056): allowed -> 0/1.
+    REQUIRE(run_case(guard, 1, 1, false, 0.644, 3) == pair<int, int>{0, 1});
+    // Enabled at DP=3 hom-ref with tiny margin 0.05 <= guard: allowed -> 0/1.
+    REQUIRE(run_case(guard, 0, 0, true, 0.05, 3) == pair<int, int>{0, 1});
+    // Enabled at DP=0 (no reads): allowed -> 0/1.
+    REQUIRE(run_case(guard, 0, 0, true, 0.644, 0) == pair<int, int>{0, 1});
+}
+
 }
 }

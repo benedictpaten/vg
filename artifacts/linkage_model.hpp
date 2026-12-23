@@ -521,6 +521,9 @@ public:
         /// Whether the site's chain has one copy, so that exactly one of the parent's alleles
         /// crosses it.
         bool nested = false;
+        /// Whether the direct call is homozygous reference (all called traversals equal
+        /// ref_allele). Fits in the padding before read_depth.
+        bool called_hom_ref = false;
         /// Number of reads in the site's likelihood matrix, clamped to uint16_t.
         /// Fits in the padding before parent_record_key.
         uint16_t read_depth = 0;
@@ -814,6 +817,8 @@ public:
         /// The length difference between the longest and shortest candidate alleles (bp), clamped
         /// to uint16_t.
         uint16_t max_allele_diff = 0;
+        /// Whether the direct call is homozygous reference.
+        bool called_hom_ref = false;
     };
 
     /**

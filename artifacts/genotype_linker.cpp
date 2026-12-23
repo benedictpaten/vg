@@ -77,6 +77,10 @@ bool GenotypeLinker::file(StagedSite& site, bool nested) const {
     }
     const uint16_t read_depth = (uint16_t)min(site.score->n_reads,
                                               (size_t)numeric_limits<uint16_t>::max());
+    const bool called_hom_ref =
+        site.alleles.ref_allele >= 0
+        && std::ranges::all_of(genotype,
+                               [&](int a) { return a == site.alleles.ref_allele; });
     // The written alleles are chosen when the record is built, and `set_allele_map` supplies the
     // allele map then.
     static const vector<int> no_allele_map;
@@ -104,6 +108,7 @@ bool GenotypeLinker::file(StagedSite& site, bool nested) const {
                 freq_prior(site.alleles),
             .read_depth = read_depth,
             .max_allele_diff = max_allele_diff,
+            .called_hom_ref = called_hom_ref,
         });
     return true;
 }
