@@ -225,7 +225,13 @@ struct EditCallBar {
         if (hp_model != nullptr) {
             const uint32_t covering = candidate.alt_fragments + candidate.ref_fragments
                                       + candidate.other_fragments;
-            if (covering <= 16 && candidate.alt_fragments >= 4 && candidate.fraction() >= 0.40) {
+            if (indel_min_qual > 0.0) {
+                if (covering <= 20 && candidate.alt_fragments >= 4
+                    && candidate.fraction() >= 0.28) {
+                    return true;
+                }
+            } else if (covering <= 16 && candidate.alt_fragments >= 4
+                       && candidate.fraction() >= 0.40) {
                 return true;
             }
         }

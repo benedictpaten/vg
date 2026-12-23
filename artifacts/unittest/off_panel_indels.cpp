@@ -725,25 +725,45 @@ TEST_CASE("EditCallBar HiFi low-depth SNV rescue preserves ONT and normal-depth 
 
     HomopolymerModel dummy_hp;
     bar.hp_model = &dummy_hp;
-    // With hp_model (HiFi), low-depth high-AF SNV is rescued.
+    // With hp_model but without HiFi flag (indel_min_qual == 0), ONT bar (<= 16, >= 0.40) applies.
     REQUIRE(bar.admits(low_snv));
 
-    // Low-depth SNV with frac < 0.40 is still rejected.
     EditCandidate low_af = low_snv;
     low_af.alt_fragments = 4;
     low_af.ref_fragments = 7;  // 4/11 = 0.364
     REQUIRE_FALSE(bar.admits(low_af));
 
-    // Normal-depth SNV (covering > 16) with alt < 7 is still rejected.
     EditCandidate norm_depth = low_snv;
     norm_depth.alt_fragments = 6;
-    norm_depth.ref_fragments = 11;  // covering = 17
+    norm_depth.ref_fragments = 11;  // covering = 17, frac = 0.353
     REQUIRE_FALSE(bar.admits(norm_depth));
 
     // Low-depth SNV with alt < 4 is still rejected.
     EditCandidate too_few = low_snv;
     too_few.alt_fragments = 3;
     too_few.ref_fragments = 2;  // 3/5 = 0.60
+    REQUIRE_FALSE(bar.admits(too_few));
+
+    // With explicit HiFi flag (indel_min_qual > 0), covering <= 20 and frac >= 0.28 are admitted.
+    bar.indel_min_qual = 15.0;
+    REQUIRE(bar.admits(low_af));
+    REQUIRE(bar.admits(norm_depth));
+
+    EditCandidate edge_ok = low_snv;
+    edge_ok.alt_fragments = 4;
+    edge_ok.ref_fragments = 10;  // 4/14 = 0.286 (chr20:65502259 pattern)
+    REQUIRE(bar.admits(edge_ok));
+
+    EditCandidate hifi_low_af = low_snv;
+    hifi_low_af.alt_fragments = 4;
+    hifi_low_af.ref_fragments = 11;  // 4/15 = 0.267 < 0.28
+    REQUIRE_FALSE(bar.admits(hifi_low_af));
+
+    EditCandidate hifi_deep = low_snv;
+    hifi_deep.alt_fragments = 6;
+    hifi_deep.ref_fragments = 15;  // covering = 21 > 20
+    REQUIRE_FALSE(bar.admits(hifi_deep));
+
     REQUIRE_FALSE(bar.admits(too_few));
 }
 }
