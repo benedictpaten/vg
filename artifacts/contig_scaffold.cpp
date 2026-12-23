@@ -126,6 +126,33 @@ vector<uint64_t> kmers_not_in(const string& bases, const string* other) {
     return out;
 }
 
+/// Return how many of the first bases of `prefix` the bases of `held` already spell: the
+/// length of the stretch of `prefix` from its start that its 31-mers found in `held` cover, each
+/// 31-mer of the stretch being one. A prefix shorter than a 31-mer, or whose first 31-mer
+/// `held` lacks, gives 0.
+size_t held_prefix(const string& prefix, const string& held) {
+    vector<pair<uint64_t, uint32_t>> wanted;
+    for_each_kmer(prefix, [&](uint64_t code, uint32_t at) { wanted.emplace_back(code, at); });
+    if (wanted.empty() || wanted.front().second != 0) {
+        return 0;
+    }
+    std::sort(wanted.begin(), wanted.end());
+    vector<char> found(prefix.size(), 0);
+    for_each_kmer(held, [&](uint64_t code, uint32_t) {
+        for (auto at = std::lower_bound(wanted.begin(), wanted.end(), make_pair(code, uint32_t(0)));
+             at != wanted.end() && at->first == code; ++at) {
+            found[at->second] = 1;
+        }
+    });
+    // The 31-mers of `prefix` start at every base up to its last 31 bases, unless a base other
+    // than ACGT breaks them; the stretch ends at the first start not found.
+    size_t start = 0;
+    while (start + SCAFFOLD_KMER <= prefix.size() && found[start]) {
+        ++start;
+    }
+    return start == 0 ? 0 : start - 1 + SCAFFOLD_KMER;
+}
+
 /// Return how many of `codes` are in `kmers`, both in order.
 size_t hits_of(const vector<uint64_t>& codes, const vector<uint64_t>& kmers) {
     size_t found = 0;
@@ -1346,8 +1373,11 @@ Walk Scaffolder::walk(int strand, int64_t start, int64_t end, const vector<const
         // The previous contig used, and where it ends.
         const Item* previous = nullptr;
         int64_t previous_end = 0;
-        // How many bases the previous contig holds beyond the guide stretch its anchors span.
+        // How many bases the previous contig holds beyond the guide stretch its anchors span, and
+        // where its bases are in the allele.
         int64_t surplus = 0;
+        size_t previous_at = 0;
+        size_t previous_length = 0;
         for (size_t k = 0; k < kept.size(); ++k) {
             const Item& item = *kept[k];
             const string& bases = oriented(item.contig, item.reverse);
@@ -1451,12 +1481,17 @@ Walk Scaffolder::walk(int strand, int64_t start, int64_t end, const vector<const
             if (to <= from) {
                 continue;
             }
-            if (previous != nullptr && fill_to > reached) {
+            if (previous != nullptr && fill_to > reached && surplus > 0) {
                 // The previous contig gave `surplus` bases more than the guide it took the walk
-                // over: a walk shorter there is longer elsewhere, as a panel that sizes or orders a
-                // repeat array differently is, and called bases from the gap after it would give
-                // them twice. They are left out of the fill there.
-                reached = std::min(fill_to, reached + surplus);
+                // over. Where those are copies of the called bases that open the gap after it, as
+                // where a panel sizes or orders a repeat array differently, filling them would
+                // give them twice: as many of the gap's first bases as the contig already spells,
+                // up to the surplus, are left out of the fill. A surplus that is an insertion
+                // the guide lacks spells none of them and leaves the fill whole.
+                const int64_t most = std::min(fill_to, reached + surplus) - reached;
+                const size_t held = held_prefix(guide.substr(reached, most),
+                                                allele.bases.substr(previous_at, previous_length));
+                reached += int64_t(held);
                 if (reached == fill_to && junction == ScaffoldJunction::fill) {
                     junction = ScaffoldJunction::abut;
                 }
@@ -1480,6 +1515,8 @@ Walk Scaffolder::walk(int strand, int64_t start, int64_t end, const vector<const
             previous_end = to;
             // What the contig gave beyond the guide it took the walk over.
             surplus = std::max<int64_t>(0, int64_t(allele.bases.size() - had) - (reached - started_at));
+            previous_at = had;
+            previous_length = allele.bases.size() - had;
             ended_inside = cut_inside;
             out.last = &item;
             out.last_out = passes && !cut_inside ? end_out : 0;

@@ -696,34 +696,51 @@ TEST_CASE("A contig whose own length from its start flank landing ends inside th
     REQUIRE(longer.flankless == vector<string>{"c"});
 }
 
-TEST_CASE("Called bases between two contigs are cut by what the first holds beyond its guide stretch",
+TEST_CASE("Called bases between two contigs are cut by those the first already spells beyond its guide stretch",
           "[contig_scaffold]") {
     const string before = scaffold_bases(3000, 101);
     const string called = scaffold_bases(6000, 102);
     const string after = scaffold_bases(3000, 103);
     const array<optional<ScaffoldGuide>, 2> one{ScaffoldGuide{before, called, after}, nullopt};
-    const string inserted = scaffold_bases(300, 104);
-    // The first contig holds 300 bases the guide lacks; the guide has 600 bases between the two
-    // contigs that neither holds.
-    const string a = before.substr(2000) + called.substr(0, 1000) + inserted + called.substr(1000, 1000);
+    // The guide has 600 bases between the two contigs, called[2000, 2600), that the second does
+    // not hold.
     const string z = called.substr(2600) + after.substr(0, 1000);
-    SECTION("A gap no longer than the surplus is not filled") {
-        // Here the first contig holds 700 bases the guide lacks.
-        const ScaffoldResult result = scaffold_alleles(
-            one, {{"a", before.substr(2000) + called.substr(0, 1000) + scaffold_bases(700, 105)
-                            + called.substr(1000, 1000), nullopt},
-                  {"z", z, nullopt}}, {});
-        REQUIRE(result.alleles[0]->contigs == vector<string>{"a+", "z+"});
-        REQUIRE(result.alleles[0]->fill_bases == 0);
-        REQUIRE(junction_names(*result.alleles[0]) == vector<string>{"bound", "abut", "bound"});
+    SECTION("A first contig whose surplus is an insertion the guide lacks leaves the gap filled") {
+        // Its surplus, 300 or 700 bases, is longer than the gap or not, and spells none of it:
+        // the whole gap is filled. By length alone it would be cut by 300 bases, or left out.
+        for (const size_t length : {300, 700}) {
+            CAPTURE(length);
+            const string inserted = scaffold_bases(length, 104);
+            const string a = before.substr(2000) + called.substr(0, 1000) + inserted + called.substr(1000, 1000);
+            const ScaffoldResult result = scaffold_alleles(one, {{"a", a, nullopt}, {"z", z, nullopt}}, {});
+            REQUIRE(result.alleles[0]->contigs == vector<string>{"a+", "z+"});
+            REQUIRE(result.alleles[0]->fill_bases == 600);
+            REQUIRE(result.alleles[0]->bases
+                    == called.substr(0, 1000) + inserted + called.substr(1000));
+            REQUIRE(junction_names(*result.alleles[0]) == vector<string>{"bound", "fill", "bound"});
+        }
     }
-    SECTION("A longer gap is filled past the surplus") {
+    SECTION("A first contig that holds the gap's first bases elsewhere is not given them twice") {
+        // The first contig has the gap's first 300 bases before called[1000, 2000), as a haplotype
+        // that orders the stretch differently: they are its surplus, and the fill starts after them.
+        const string a = before.substr(2000) + called.substr(0, 1000) + called.substr(2000, 300)
+                         + called.substr(1000, 1000);
         const ScaffoldResult result = scaffold_alleles(one, {{"a", a, nullopt}, {"z", z, nullopt}}, {});
         REQUIRE(result.alleles[0]->contigs == vector<string>{"a+", "z+"});
         REQUIRE(result.alleles[0]->fill_bases == 300);
         REQUIRE(result.alleles[0]->bases
-                == called.substr(0, 1000) + inserted + called.substr(1000, 1000) + called.substr(2300));
+                == called.substr(0, 1000) + called.substr(2000, 300) + called.substr(1000, 1000)
+                       + called.substr(2300));
         REQUIRE(junction_names(*result.alleles[0]) == vector<string>{"bound", "fill", "bound"});
+        SECTION("and where it holds the whole gap, the next contig abuts it") {
+            const string whole = before.substr(2000) + called.substr(0, 1000) + called.substr(2000, 600)
+                                 + called.substr(1000, 1000);
+            const ScaffoldResult abutting =
+                scaffold_alleles(one, {{"a", whole, nullopt}, {"z", z, nullopt}}, {});
+            REQUIRE(abutting.alleles[0]->contigs == vector<string>{"a+", "z+"});
+            REQUIRE(abutting.alleles[0]->fill_bases == 0);
+            REQUIRE(junction_names(*abutting.alleles[0]) == vector<string>{"bound", "abut", "bound"});
+        }
     }
 }
 
