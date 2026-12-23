@@ -647,10 +647,13 @@ path, first differ at base $i$ of the comparison, and let $d$ be the difference 
 past the bound. The read cannot tell them apart if three things hold: its aligned bases past the
 bound, counted in graph bases, end no more than $d$ bases after $i$; the graph bases its alignment
 covers there spell one of the two alleles followed by the read's path, so that the read follows
-that allele; and every covered base from $i$ on repeats the covered base $d$ before it. Under the
+that allele; and every covered base from $i$ on repeats the covered base $d$ before it, as does
+every base of the longer allele from $i$ on, followed by the read's path, up to base $i + d$ that
+no covered base reaches. Under the
 other allele the clip would then start at $i$ and the read's aligned bases would be placed the
 same way. The repeat condition keeps apart alleles whose extra bases are an insertion's own
-sequence rather than tandem copies of what precedes it, and keeps a read that follows the shorter
+sequence rather than tandem copies of what precedes it, even where the read's aligned bases end
+at $i$ and its clip holds that sequence, and keeps a read that follows the shorter
 allele into the flank past it apart from the longer allele, unless the flank bases it covers
 themselves repeat the bases $d$ before them. Two alleles neither of which the read
 follows are not joined this way; they may still fall into one class through the allele the read

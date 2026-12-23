@@ -2578,9 +2578,11 @@ vector<size_t> GraphAlignedAlleleLikelihoodCalculator::shift_equivalent_classes(
         // clip could start at `i` and leave the read's aligned bases placed the same way: the
         // aligned bases end no more than the pieces' length difference after `i`, the graph bases
         // they cover spell one of the two pieces, and every covered base from `i` on repeats the
-        // covered base the length difference before it, a tandem copy rather than an insertion's
-        // own sequence or the flank past a shorter allele. A difference inside the clip, at or
-        // past the end of the aligned bases, does not tell them apart either.
+        // covered base the length difference before it, as does every base of the longer piece
+        // from `i` on that the clip would cover under it: tandem copies rather than an
+        // insertion's own sequence or the flank past a shorter allele. Between pieces of one
+        // length, a difference inside the clip, at or past the end of the aligned bases, does not
+        // tell them apart either.
         auto clip_absorbs = [&](size_t i, const string& x, const string& y) {
             const size_t difference =
                 x.size() > y.size() ? x.size() - y.size() : y.size() - x.size();
@@ -2623,6 +2625,25 @@ vector<size_t> GraphAlignedAlleleLikelihoodCalculator::shift_equivalent_classes(
             }
             for (size_t k = i; k < covered.size(); ++k) {
                 if (k < difference || covered[k] != covered[k - difference]) {
+                    return false;
+                }
+            }
+            // The longer piece's extra bases, which under it the clip would cover, must be tandem
+            // copies too: where its alignment ends at `i`, no covered base tests them, and an
+            // insertion's own sequence in the clip tells the alleles apart.
+            const string& longer = x.size() >= y.size() ? x : y;
+            auto longer_at = [&](size_t k, char& c) {
+                if (k < longer.size()) {
+                    c = longer[k];
+                    return true;
+                }
+                return rest_at(k - longer.size(), c);
+            };
+            for (size_t k = std::max(i, covered.size()); k < i + difference; ++k) {
+                char base;
+                char copied;
+                if (k < difference || !longer_at(k, base) || !longer_at(k - difference, copied)
+                    || base != copied) {
                     return false;
                 }
             }

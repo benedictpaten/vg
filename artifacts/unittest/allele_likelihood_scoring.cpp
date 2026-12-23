@@ -1579,16 +1579,26 @@ TEST_CASE("A read's clip is found at the ends of its whole alignment",
 }
 
 TEST_CASE("A terminal insertion is a soft clip", "[allele_likelihood][scoring]") {
-    // GTT ACGTA, then an inserted C that ends the alignment. vg writes a terminal insertion as it
-    // writes a soft clip, so the read is tied between ACGTA and ACGTAC, which first differ at
-    // the sixth base past the bound, where its aligned bases end.
+    // GTT ACGTA, then an inserted base that ends the alignment. vg writes a terminal insertion as
+    // it writes a soft clip, so the read is tied between ACGTA and ACGTAA, which first differ at
+    // the sixth base past the bound, where its aligned bases end, by a copy of the A before it.
+    auto terminal = [](const TwoInteriorSite& site, const string& inserted) {
+        Alignment read = make_piece_alignment(site.graph, "terminal", {{1, 0, 3}, {2, 0, 5}});
+        set_edits(read, 1, {{5, 5}, {0, 1}});
+        read.mutable_path()->mutable_mapping(1)->mutable_edit(1)->set_sequence(inserted);
+        read.set_sequence("GTTACGTA" + inserted);
+        read.set_quality(string(read.sequence().size(), (char)30));
+        return read;
+    };
+    {
+        TwoInteriorSite site("ACGTA", "ACGTAA");
+        CHECK(ties(site, terminal(site, "A")) == vector<bool>{true, true});
+    }
+    // Between ACGTA and ACGTAC the longer allele's extra C is no copy of the base before it, its
+    // own sequence, which the clip holds: the read tells them apart, though its aligned bases
+    // end where they first differ.
     TwoInteriorSite site("ACGTA", "ACGTAC");
-    Alignment read = make_piece_alignment(site.graph, "terminal", {{1, 0, 3}, {2, 0, 5}});
-    set_edits(read, 1, {{5, 5}, {0, 1}});
-    read.mutable_path()->mutable_mapping(1)->mutable_edit(1)->set_sequence("C");
-    read.set_sequence("GTTACGTAC");
-    read.set_quality(string(read.sequence().size(), (char)30));
-    CHECK(ties(site, read) == vector<bool>{true, true});
+    CHECK(ties(site, terminal(site, "C")) == vector<bool>{false, false});
 }
 
 TEST_CASE("A clipped read ties alleles of three copy numbers through the allele it follows",
