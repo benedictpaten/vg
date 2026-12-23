@@ -336,7 +336,11 @@ ReadConsensusStep::Alone ReadConsensusStep::measure(const Parts& parts,
                 alone.can_disagree = true;
             }
         }
-        if (!alone.can_disagree && site.placement.level == 0) {
+        const bool allow_nested_repeat_trigger =
+            site.placement.level > 0 && alone.longest == 1 && shortest == 1
+            && (spans.start_gap >= 1 || spans.end_gap >= 1)
+            && !parts.sites->is_edit(site.net) && !parts.sites->is_merged_site(site.net);
+        if (!alone.can_disagree && (site.placement.level == 0 || allow_nested_repeat_trigger)) {
             const unordered_set<nid_t>* bounds = snarl_bounds.empty() ? nullptr : &snarl_bounds;
             if (linear_repeat_extends(graph, start, end, bounds, true)) {
                 alone.can_disagree = true;
