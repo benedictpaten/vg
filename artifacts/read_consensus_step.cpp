@@ -1696,16 +1696,21 @@ vector<int> ReadConsensusStep::strands_of(
     const bool one_strand = !crosses[0] || !crosses[1];
     vector<int> strand_of(reads.size(), one_strand ? (crosses[0] ? 0 : 1) : -1);
     if (!one_strand) {
-        vector<double> favour(reads.size(), 0.0);
+        // Compute leave-run-out strand log-odds excluding every member of the run at once.
+        // Summing per-member `read_strand_log_odds` counts outside evidence once per member and
+        // leaks every other member's own log-odds back in.
+        vector<size_t> member_keys;
+        member_keys.reserve(run.members.size());
         for (const size_t i : run.members) {
-            const size_t key = snarls[i]->record_key;
-            unordered_map<uint64_t, double> own;
-            const bool have_own = parts.read_strands->site_own_strand_log_odds(key, own);
-            for (size_t r = 0; r < reads.size(); ++r) {
-                const double log_odds = parts.read_strands->read_strand_log_odds(
-                    key, reads[r].name, have_own ? &own : nullptr);
-                favour[r] += std::isfinite(log_odds) ? log_odds : 0.0;
-            }
+            member_keys.push_back(snarls[i]->record_key);
+        }
+        const ReadStrandTable::ExcludedSites excluded =
+            parts.read_strands->prepare_excluded_sites(member_keys);
+        vector<double> favour(reads.size(), 0.0);
+        for (size_t r = 0; r < reads.size(); ++r) {
+            const double log_odds =
+                parts.read_strands->read_strand_log_odds_excluding(excluded, reads[r].name);
+            favour[r] = std::isfinite(log_odds) ? log_odds : 0.0;
         }
         size_t told = 0;
         for (size_t r = 0; r < reads.size(); ++r) {

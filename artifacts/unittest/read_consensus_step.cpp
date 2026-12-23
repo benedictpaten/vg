@@ -544,8 +544,26 @@ string spelled_flat(const string& reference, const vector<string>& records, size
 
 TEST_CASE("A run of snarls in a tandem repeat gains an expansion its reads place in different "
           "snarls", "[read_consensus_step]") {
+    // Include a fourth, clean flanking het SNV (10-13) so reads are phased from outside the
+    // three-snarl repeat run (>1>10) rather than relying on the run judging itself.
+    auto make_repeat_phased = [](bdsg::HashGraph& g) {
+        make_repeat(g);
+        g.create_handle("C", 11);
+        g.create_handle("T", 12);
+        std::mt19937 random(13);
+        g.create_handle(drawn(random, 40), 13);
+        g.create_edge(g.get_handle(10), g.get_handle(11));
+        g.create_edge(g.get_handle(10), g.get_handle(12));
+        g.create_edge(g.get_handle(11), g.get_handle(13));
+        g.create_edge(g.get_handle(12), g.get_handle(13));
+    };
+    const vector<vector<nid_t>> panel_phased{
+        {1, 3, 4, 6, 7, 9, 10, 11, 13},
+        {1, 2, 4, 5, 7, 8, 10, 12, 13},
+        {1, 3, 4, 6, 7, 9, 10, 11, 13},
+        {1, 2, 4, 5, 7, 9, 10, 12, 13}};
     bdsg::HashGraph graph;
-    make_repeat(graph);
+    make_repeat_phased(graph);
     // Strand 0 takes G at each snarl. Strand 1 takes A, and has three more units of the
     // repeat, which the mapper puts after node 1, node 4 or node 7: the read is the same.
     string expansion;
@@ -554,8 +572,8 @@ TEST_CASE("A run of snarls in a tandem repeat gains an expansion its reads place
     }
     vector<Alignment> reads;
     for (size_t i = 0; i < 12; ++i) {
-        reads.push_back(read_with(graph, "x" + std::to_string(i), THREE_PANEL[0], {}));
-        reads.push_back(read_with(graph, "y" + std::to_string(i), THREE_PANEL[1],
+        reads.push_back(read_with(graph, "x" + std::to_string(i), panel_phased[0], {}));
+        reads.push_back(read_with(graph, "y" + std::to_string(i), panel_phased[1],
                                   {{(nid_t)(1 + 3 * (i % 3)), expansion}}));
     }
     REQUIRE(reads[1].sequence() == reads[3].sequence());
@@ -564,7 +582,7 @@ TEST_CASE("A run of snarls in a tandem repeat gains an expansion its reads place
     options.enabled = true;
 
     SECTION("no snarl gains an allele on its own, and the run does") {
-        const Called called = call_graph(make_repeat, THREE_PANEL, reads, options);
+        const Called called = call_graph(make_repeat_phased, panel_phased, reads, options);
         // Each snarl has four reads of the strand with the expansion, and eight without, so
         // the consensus of its reads is what is called.
         REQUIRE(called.counts.candidate_strands == 0);
@@ -717,23 +735,44 @@ TEST_CASE("Run seeding uses two-pass run_min_gain then min_gain", "[read_consens
     }
 
     SECTION("primary run at run_min_gain is protected from a weaker flanking snarl") {
+        // Include a fourth, clean flanking het SNV (10-13) so the merged three-snarl run (>1>10)
+        // is phased from outside the run rather than relying on the run judging itself.
+        auto make_unique_phased = [](bdsg::HashGraph& g) {
+            make_unique(g);
+            g.create_handle("C", 11);
+            g.create_handle("T", 12);
+            std::mt19937 random(17);
+            g.create_handle(drawn(random, 40), 13);
+            g.create_edge(g.get_handle(10), g.get_handle(11));
+            g.create_edge(g.get_handle(10), g.get_handle(12));
+            g.create_edge(g.get_handle(11), g.get_handle(13));
+            g.create_edge(g.get_handle(12), g.get_handle(13));
+        };
+        const vector<vector<nid_t>> panel_phased{
+            {1, 3, 4, 6, 7, 9, 10, 11, 13},
+            {1, 2, 4, 5, 7, 8, 10, 12, 13},
+            {1, 3, 4, 6, 7, 9, 10, 11, 13},
+            {1, 2, 4, 5, 7, 9, 10, 12, 13}};
+        bdsg::HashGraph phased_graph;
+        make_unique_phased(phased_graph);
         // Twelve strand-1 reads have 10-bp insertions in snarls 1 and 2 (~47 nats each). Only two
         // of them also have a 6-bp insertion in snarl 3 (~7.8 nats, between 5.0 and 9.0).
         vector<Alignment> reads;
         for (size_t i = 0; i < 12; ++i) {
-            reads.push_back(read_with(graph, "x" + std::to_string(i), THREE_PANEL[0], {}));
+            reads.push_back(read_with(phased_graph, "x" + std::to_string(i), panel_phased[0], {}));
             map<nid_t, string> ins{{1, "TTGACCATGC"}, {4, "GGATCTTACA"}};
             if (i < 2) {
                 ins[7] = "ACGTAC";
             }
-            reads.push_back(read_with(graph, "y" + std::to_string(i), THREE_PANEL[1], ins));
+            reads.push_back(read_with(phased_graph, "y" + std::to_string(i), panel_phased[1], ins));
         }
 
         ReadConsensusOptions protected_opts;
         protected_opts.enabled = true;
         protected_opts.min_gain = 5.0;
         protected_opts.run_min_gain = 9.0;
-        const Called protected_call = call_graph(make_unique, THREE_PANEL, reads, protected_opts);
+        const Called protected_call =
+            call_graph(make_unique_phased, panel_phased, reads, protected_opts);
         REQUIRE(protected_call.committed.runs_merged == 1);
         REQUIRE(!record_of(protected_call.records, ">1>7").empty());
         REQUIRE(record_of(protected_call.records, ">1>10").empty());
@@ -743,7 +782,8 @@ TEST_CASE("Run seeding uses two-pass run_min_gain then min_gain", "[read_consens
         single_pass.enabled = true;
         single_pass.min_gain = 5.0;
         single_pass.run_min_gain = 5.0;
-        const Called merged_all = call_graph(make_unique, THREE_PANEL, reads, single_pass);
+        const Called merged_all =
+            call_graph(make_unique_phased, panel_phased, reads, single_pass);
         REQUIRE(!record_of(merged_all.records, ">1>10").empty());
         REQUIRE(merged_all.counts.tested == 0);
     }
