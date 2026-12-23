@@ -110,8 +110,9 @@ bool edits_between(const HandleGraph& graph, const PhaseTable& phases,
             return;
         }
         for (const StagedSite* edit : on_node->second) {
+            const LinkageCollector::PhaseCall* phase = phases.rendered(edit->record_key);
             vector<int> carried = edit->genotype;
-            if (const LinkageCollector::PhaseCall* phase = phases.rendered(edit->record_key)) {
+            if (phase != nullptr) {
                 carried = {phase->trav_first};
                 if (phase->ploidy != 1) {
                     carried.push_back(phase->trav_second);
@@ -125,8 +126,7 @@ bool edits_between(const HandleGraph& graph, const PhaseTable& phases,
             }
             if (std::ranges::find(found, edit->record_key) == found.end()) {
                 found.push_back(edit->record_key);
-                if (unphased != nullptr && called
-                    && phases.rendered(edit->record_key) == nullptr) {
+                if (unphased != nullptr && called && phase == nullptr) {
                     ++*unphased;
                 }
             }
@@ -308,9 +308,6 @@ void ProposalStep::build_site(const Parts& parts, const AlleleSplicer& splicer,
             }
             genotype.push_back(allele_of[found - interiors.begin()]);
         }
-        if (genotype.size() != (size_t)proposed.site->ploidy) {
-            return;
-        }
         pin_genotype(*proposed.site, std::move(genotype));
     }
 }
@@ -392,28 +389,26 @@ void ProposalStep::spell_called(const Parts& parts, const AlleleSplicer& splicer
             }
         }
     }
-    if (run.left_nodes.size() >= 2) {
-        string left_seq;
-        for (size_t i = 1; i < run.left_nodes.size(); ++i) {
-            left_seq += graph.get_sequence(run.left_nodes[i]);
+    auto add_flank = [&](const vector<handle_t>& nodes, size_t from, size_t to, bool prepend) {
+        if (nodes.size() < 2) {
+            return;
+        }
+        string seq;
+        for (size_t i = from; i < to; ++i) {
+            seq += graph.get_sequence(nodes[i]);
         }
         for (int strand = 0; strand < 2; ++strand) {
             if (crosses[strand]) {
-                called[strand].insert(0, left_seq);
+                if (prepend) {
+                    called[strand].insert(0, seq);
+                } else {
+                    called[strand] += seq;
+                }
             }
         }
-    }
-    if (run.right_nodes.size() >= 2) {
-        string right_seq;
-        for (size_t i = 0; i + 1 < run.right_nodes.size(); ++i) {
-            right_seq += graph.get_sequence(run.right_nodes[i]);
-        }
-        for (int strand = 0; strand < 2; ++strand) {
-            if (crosses[strand]) {
-                called[strand] += right_seq;
-            }
-        }
-    }
+    };
+    add_flank(run.left_nodes, 1, run.left_nodes.size(), true);
+    add_flank(run.right_nodes, 0, run.right_nodes.size() - 1, false);
 }
 
 
@@ -799,7 +794,11 @@ bool edit_covered_by_merged(const HandleGraph& graph, const PhaseTable& phases,
 
             bool covered = false;
             bool node_visited = false;
+            auto abs_diff = [](size_t a, size_t b) { return a > b ? a - b : b - a; };
             for (const int m_allele : merged.genotype) {
+                if (covered) {
+                    break;
+                }
                 if (m_allele < 0 || (size_t)m_allele >= merged.alleles.walks.size()) {
                     continue;
                 }
@@ -812,7 +811,7 @@ bool edit_covered_by_merged(const HandleGraph& graph, const PhaseTable& phases,
                 for (size_t k = 1; k < m_walk.size(); ++k) {
                     step_start[k] = step_start[k - 1] + graph.get_length(m_walk[k - 1]);
                 }
-                for (size_t s = 0; s < m_walk.size(); ++s) {
+                for (size_t s = 0; s < m_walk.size() && !covered; ++s) {
                     if (graph.get_id(m_walk[s]) != nid) {
                         continue;
                     }
@@ -821,14 +820,14 @@ bool edit_covered_by_merged(const HandleGraph& graph, const PhaseTable& phases,
                         continue;
                     }
                     const bool m_rev = graph.get_is_reverse(m_walk[s]);
-                    const size_t e_at_m = m_rev ? (node_len - std::min(node_len, e_end)) : e_begin;
-                    const size_t e_walk_pos = step_start[s] + e_at_m;
-                    const string e_added = (m_rev != e_rev) ? reverse_complement(ae.added) : ae.added;
+                    const size_t e_walk_pos =
+                        step_start[s] + (m_rev ? node_len - std::min(node_len, e_end) : e_begin);
+                    const string e_added =
+                        (m_rev != e_rev) ? reverse_complement(ae.added) : ae.added;
                     for (const AlleleEdit& me : merged.alleles.edits[m_allele]) {
                         if (me.step >= m_walk.size()) {
                             continue;
                         }
-                        const int64_t m_delta = (int64_t)me.added.size() - (int64_t)me.removed;
                         if (me.step == s) {
                             const size_t m_begin = m_rev
                                 ? node_len - std::min(node_len, me.at + me.removed)
@@ -837,31 +836,20 @@ bool edit_covered_by_merged(const HandleGraph& graph, const PhaseTable& phases,
                             const bool overlap = (ae.removed == 0 && me.removed == 0)
                                 ? (e_begin == m_begin)
                                 : (m_begin <= e_end && e_begin <= m_end);
-                            if (overlap) {
-                                covered = true;
-                                break;
-                            }
-                            const size_t dist = m_begin > e_begin ? m_begin - e_begin : e_begin - m_begin;
-                            if (dist <= 32 && e_delta != 0 && e_delta == m_delta) {
+                            const int64_t m_delta = (int64_t)me.added.size() - (int64_t)me.removed;
+                            if (overlap
+                                || (abs_diff(m_begin, e_begin) <= 32
+                                    && e_delta != 0 && e_delta == m_delta)) {
                                 covered = true;
                                 break;
                             }
                         }
-                        const size_t m_walk_pos = step_start[me.step] + me.at;
-                        const size_t dist = m_walk_pos > e_walk_pos
-                            ? m_walk_pos - e_walk_pos
-                            : e_walk_pos - m_walk_pos;
-                        if (dist <= 16 && ae.removed == me.removed && e_added == me.added) {
+                        if (abs_diff(step_start[me.step] + me.at, e_walk_pos) <= 16
+                            && ae.removed == me.removed && e_added == me.added) {
                             covered = true;
                             break;
                         }
                     }
-                    if (covered) {
-                        break;
-                    }
-                }
-                if (covered) {
-                    break;
                 }
             }
             if (!covered && node_visited) {

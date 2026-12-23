@@ -6,6 +6,7 @@
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <limits>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
@@ -27,6 +28,29 @@ double EditCandidate::fraction() const {
     return covering == 0 ? 0.0 : (double)alt_fragments / (double)covering;
 }
 
+namespace {
+
+/// Compute sum_{i=lo}^{hi-1} exp(log_term(i)) stably using log-sum-exp, preserving exact
+/// iteration order.
+template <typename LogTerm>
+double log_sum_exp_range(int lo, int hi, const LogTerm& log_term) {
+    vector<double> terms;
+    terms.reserve(static_cast<size_t>(hi - lo));
+    double top = -std::numeric_limits<double>::infinity();
+    for (int i = lo; i < hi; ++i) {
+        const double lt = log_term(i);
+        top = std::max(top, lt);
+        terms.push_back(lt);
+    }
+    double sum = 0.0;
+    for (double lt : terms) {
+        sum += std::exp(lt - top);
+    }
+    return std::min(1.0, std::exp(top) * sum);
+}
+
+}  // namespace
+
 double poisson_upper_tail(int k, double mean) {
     if (k <= 0) {
         return 1.0;
@@ -45,21 +69,10 @@ double poisson_upper_tail(int k, double mean) {
     }
     const double log_m = std::log(mean);
     if (static_cast<double>(k) <= mean) {
-        double top = -mean + static_cast<double>(k - 1) * log_m
-                     - std::lgamma(static_cast<double>(k));
-        vector<double> terms;
-        terms.reserve(static_cast<size_t>(k));
-        for (int i = 0; i < k; ++i) {
-            const double lt = -mean + static_cast<double>(i) * log_m
-                              - std::lgamma(static_cast<double>(i + 1));
-            top = std::max(top, lt);
-            terms.push_back(lt);
-        }
-        double sum = 0.0;
-        for (double lt : terms) {
-            sum += std::exp(lt - top);
-        }
-        return std::max(0.0, 1.0 - std::min(1.0, std::exp(top) * sum));
+        const double below = log_sum_exp_range(0, k, [&](int i) {
+            return -mean + static_cast<double>(i) * log_m - std::lgamma(static_cast<double>(i + 1));
+        });
+        return std::max(0.0, 1.0 - below);
     }
     const double top = -mean + static_cast<double>(k) * log_m
                        - std::lgamma(static_cast<double>(k + 1));
@@ -96,46 +109,16 @@ double binomial_upper_tail(int k, int n, double p) {
     }
     const double log_p = std::log(p);
     const double log_n1 = std::lgamma(static_cast<double>(n + 1));
+    auto log_pmf = [&](int i) {
+        return log_n1 - std::lgamma(static_cast<double>(i + 1))
+               - std::lgamma(static_cast<double>(n - i + 1))
+               + static_cast<double>(i) * log_p
+               + static_cast<double>(n - i) * log_q;
+    };
     if (static_cast<double>(k) >= static_cast<double>(n) * p) {
-        double top = log_n1 - std::lgamma(static_cast<double>(k + 1))
-                     - std::lgamma(static_cast<double>(n - k + 1))
-                     + static_cast<double>(k) * log_p
-                     + static_cast<double>(n - k) * log_q;
-        vector<double> terms;
-        terms.reserve(static_cast<size_t>(n - k + 1));
-        for (int i = k; i <= n; ++i) {
-            const double lt = log_n1 - std::lgamma(static_cast<double>(i + 1))
-                              - std::lgamma(static_cast<double>(n - i + 1))
-                              + static_cast<double>(i) * log_p
-                              + static_cast<double>(n - i) * log_q;
-            top = std::max(top, lt);
-            terms.push_back(lt);
-        }
-        double sum = 0.0;
-        for (double lt : terms) {
-            sum += std::exp(lt - top);
-        }
-        return std::min(1.0, std::exp(top) * sum);
+        return log_sum_exp_range(k, n + 1, log_pmf);
     }
-    double top = log_n1 - std::lgamma(static_cast<double>(k))
-                 - std::lgamma(static_cast<double>(n - k + 2))
-                 + static_cast<double>(k - 1) * log_p
-                 + static_cast<double>(n - k + 1) * log_q;
-    vector<double> terms;
-    terms.reserve(static_cast<size_t>(k));
-    for (int i = 0; i < k; ++i) {
-        const double lt = log_n1 - std::lgamma(static_cast<double>(i + 1))
-                          - std::lgamma(static_cast<double>(n - i + 1))
-                          + static_cast<double>(i) * log_p
-                          + static_cast<double>(n - i) * log_q;
-        top = std::max(top, lt);
-        terms.push_back(lt);
-    }
-    double sum = 0.0;
-    for (double lt : terms) {
-        sum += std::exp(lt - top);
-    }
-    return std::max(0.0, 1.0 - std::min(1.0, std::exp(top) * sum));
+    return std::max(0.0, 1.0 - log_sum_exp_range(0, k, log_pmf));
 }
 
 bool is_foreign_copy_counts(int n_big, int n_small, double median) {
@@ -953,6 +936,10 @@ vector<IndelObservationRow> recurring_indel_keys(const vector<IndelObservationRo
         IndelObservationRow rep;
         map<pair<uint32_t, uint64_t>, size_t> walks;
     };
+    auto best_walk = [](const map<pair<uint32_t, uint64_t>, size_t>& w) {
+        // Ties go to the first walk in map order.
+        return std::ranges::max_element(w, {}, [](const auto& entry) { return entry.second; });
+    };
     vector<IndelObservationRow> keys;
     vector<LargeBucket> large_buckets;
     for (size_t i = 0; i < rows.size();) {
@@ -971,9 +958,7 @@ vector<IndelObservationRow> recurring_indel_keys(const vector<IndelObservationRo
         if (cluster_large_indels && rows[i].length >= cluster_min_length) {
             large_buckets.push_back(LargeBucket{i, j, fragments, rows[i], std::move(walks)});
         } else if (fragments >= min_fragments && !walks.empty()) {
-            // Ties go to the first walk in map order.
-            const auto best = std::ranges::max_element(
-                walks, {}, [](const auto& entry) { return entry.second; });
+            const auto best = best_walk(walks);
             IndelObservationRow key = rows[i];
             key.span = best->first.first;
             key.walk_hash = best->first.second;
@@ -1042,13 +1027,7 @@ vector<IndelObservationRow> recurring_indel_keys(const vector<IndelObservationRo
                 if (total_frags >= min_fragments && !walks.empty()) {
                     // Prefer the seed's own walk if present so the representative sequence is
                     // guaranteed to match the walk in Pass 2.
-                    const auto best = !seed.walks.empty()
-                                          ? std::ranges::max_element(
-                                                seed.walks, {},
-                                                [](const auto& entry) { return entry.second; })
-                                          : std::ranges::max_element(
-                                                walks, {},
-                                                [](const auto& entry) { return entry.second; });
+                    const auto best = best_walk(!seed.walks.empty() ? seed.walks : walks);
                     IndelObservationRow key = seed.rep;
                     key.span = best->first.first;
                     key.walk_hash = best->first.second;
@@ -1134,27 +1113,17 @@ public:
             if (!c.walk.empty()) {
                 count_floors(c, params);
             }
-            const bool hp_rescued =
-                params.bar != nullptr && params.bar->hp_model != nullptr
-                && c.homopolymer >= 5 && is_pure_hp_indel(c)
-                && hp_indel_llr(c, *params.bar->hp_model) >= params.bar->hp_min_llr;
-            // On HiFi (cluster_large_indels), a well-supported large indel (>= 50 bp) carried
-            // linearly across the reference walk by >= 10 fragments at >= 30% AF can be dropped
-            // by spelled_by_panel even when the panel bubble walk failed to attract those reads
-            // (e.g. chr20:65025604, 75 bp INS with 32/59 reads).
-            const bool allow_large_panel_cigar =
-                params.cluster_large_indels && c.sequence.size() >= LARGE_INDEL_MIN_LENGTH
-                && c.alt_fragments >= 10 && c.fraction() >= 0.30;
-            // On HiFi (cluster_large_indels), a well-supported non-HP STR/short indel carried
-            // linearly across the reference walk by >= 10 fragments at >= 30% AF can be dropped
-            // by spelled_by_panel even when the panel bubble walk failed to attract those reads
-            // (e.g. chr20:4994785 AC INS, chr20:1268614 TTC INS).
-            const bool allow_str_panel_cigar =
-                params.cluster_large_indels && !is_pure_hp_indel(c)
-                && c.alt_fragments >= 10 && c.fraction() >= 0.30;
+            const bool hp_rescued = params.bar != nullptr && params.bar->hp_admits_indel(c);
+            // On HiFi (cluster_large_indels), a well-supported large indel (>= 50 bp) or non-HP
+            // STR/short indel carried linearly across the reference walk by >= 10 fragments at
+            // >= 30% AF can be dropped by spelled_by_panel even when the panel bubble walk failed
+            // to attract those reads (e.g. chr20:65025604, chr20:4994785, chr20:1268614).
+            const bool allow_panel_cigar =
+                params.cluster_large_indels && c.alt_fragments >= 10 && c.fraction() >= 0.30
+                && (c.sequence.size() >= LARGE_INDEL_MIN_LENGTH || !is_pure_hp_indel(c));
             if (c.walk.empty() || c.alt_fragments < params.min_fragments
                 || (c.fraction() < params.min_fraction && !hp_rescued)
-                || (!allow_large_panel_cigar && !allow_str_panel_cigar && spelled_by_panel(graph, c))) {
+                || (!allow_panel_cigar && spelled_by_panel(graph, c))) {
                 continue;
             }
             c.mean_alt_mapq = tally.mapq_count == 0

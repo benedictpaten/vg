@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cstdint>
 #include <string>
 
@@ -92,7 +91,7 @@ struct SdustWalk {
 
     SdustWalk() : w(64, 0) {}
 
-    void reset(std::vector<Interval>& out) {
+    void reset() {
         w_front = 0;
         w_count = 0;
         cw.fill(0);
@@ -101,7 +100,6 @@ struct SdustWalk {
         rv = 0;
         big_l = 0;
         perfect.clear();
-        (void)out;
     }
 
     int at(int i) const {
@@ -203,7 +201,7 @@ struct SdustWalk {
     }
 
     void run(std::string_view seq, int threshold, int window, std::vector<Interval>& emitted_out) {
-        reset(emitted_out);
+        reset();
         const auto& nt4 = nt4_table();
         const int n = static_cast<int>(seq.size());
         int l = 0;
@@ -333,9 +331,10 @@ std::vector<Interval> extension_intervals(std::string_view seq,
                 }
                 const size_t p_beg = c_beg > pad ? c_beg - pad : 0;
                 const size_t p_end = std::min(n, c_end + pad);
+                const std::string_view chunk = seq.substr(p_beg, p_end - p_beg);
                 std::vector<Interval> local;
-                sdust_intervals_into(seq.substr(p_beg, p_end - p_beg), sdust_t, sdust_w, local);
-                tandem_tracts_into(seq.substr(p_beg, p_end - p_beg), max_period, min_len, max_len, 1, local);
+                sdust_intervals_into(chunk, sdust_t, sdust_w, local);
+                tandem_tracts_into(chunk, max_period, min_len, max_len, 1, local);
                 merge_intervals_in_place(local);
                 auto& out = parts[c];
                 out.reserve(local.size());
@@ -393,6 +392,24 @@ Interval widen_interval(const std::vector<Interval>& intervals, int beg, int end
     return Interval{out_beg, out_end};
 }
 
+namespace {
+
+std::vector<Interval>::const_iterator start_gap_scan(const std::vector<Interval>& intervals,
+                                                     int lo, int hi, int& prev_end_out) {
+    prev_end_out = lo;
+    auto it = std::lower_bound(intervals.begin(), intervals.end(), lo,
+                               [](const Interval& iv, int val) { return iv.beg < val; });
+    if (it != intervals.begin()) {
+        const auto prev = std::prev(it);
+        if (prev->end > lo) {
+            prev_end_out = std::min(hi, prev->end);
+        }
+    }
+    return it;
+}
+
+}  // namespace
+
 int widest_gap_middle(const std::vector<Interval>& tight, int lo, int hi) {
     if (hi <= lo) {
         return -1;
@@ -400,14 +417,7 @@ int widest_gap_middle(const std::vector<Interval>& tight, int lo, int hi) {
     int best = -1;
     int width = 0;
     int prev_end = lo;
-    auto it = std::lower_bound(tight.begin(), tight.end(), lo,
-                               [](const Interval& iv, int val) { return iv.beg < val; });
-    if (it != tight.begin()) {
-        const auto prev = std::prev(it);
-        if (prev->end > lo) {
-            prev_end = std::min(hi, prev->end);
-        }
-    }
+    auto it = start_gap_scan(tight, lo, hi, prev_end);
     while (it != tight.end() && it->beg <= hi) {
         if (it->beg > prev_end) {
             const int ga = prev_end;
@@ -457,14 +467,7 @@ bool has_uncovered_stretch(const std::vector<Interval>& intervals,
         return false;
     }
     int prev_end = lo;
-    auto it = std::lower_bound(intervals.begin(), intervals.end(), lo,
-                               [](const Interval& iv, int val) { return iv.beg < val; });
-    if (it != intervals.begin()) {
-        const auto prev = std::prev(it);
-        if (prev->end > lo) {
-            prev_end = std::min(hi, prev->end);
-        }
-    }
+    auto it = start_gap_scan(intervals, lo, hi, prev_end);
     while (it != intervals.end() && it->beg < hi) {
         if (it->beg > prev_end && it->beg - prev_end >= min_len) {
             return true;

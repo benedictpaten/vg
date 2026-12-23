@@ -1391,9 +1391,6 @@ namespace {
 /// Return true if `line` is a flat SV record (|ALT - REF| >= 50 bp for a non-`*` ALT) that is
 /// backed by at most one read (DP <= 1) or carries an SV ALT allele that is at least 50% N bases.
 bool is_degenerate_sv_record(const vcflib::Variant& line, const string& sample_name) {
-    if (line.alt.empty()) {
-        return false;
-    }
     const size_t ref_len = line.ref.size();
     bool is_sv = false;
     for (const string& alt : line.alt) {
@@ -1401,17 +1398,15 @@ bool is_degenerate_sv_record(const vcflib::Variant& line, const string& sample_n
             continue;
         }
         const size_t diff = alt.size() > ref_len ? alt.size() - ref_len : ref_len - alt.size();
-        if (diff >= 50) {
-            is_sv = true;
-            size_t n_count = 0;
-            for (char c : alt) {
-                if (c == 'N' || c == 'n') {
-                    ++n_count;
-                }
-            }
-            if (n_count * 2 >= alt.size()) {
-                return true;
-            }
+        if (diff < 50) {
+            continue;
+        }
+        is_sv = true;
+        const size_t n_count = std::ranges::count_if(alt, [](char c) {
+            return c == 'N' || c == 'n';
+        });
+        if (n_count * 2 >= alt.size()) {
+            return true;
         }
     }
     if (!is_sv) {
@@ -1426,12 +1421,9 @@ bool is_degenerate_sv_record(const vcflib::Variant& line, const string& sample_n
         return false;
     }
     const string& dp_str = dp_it->second.front();
-    if (dp_str.empty() || dp_str == ".") {
-        return false;
-    }
     char* end = nullptr;
     const long dp = std::strtol(dp_str.c_str(), &end, 10);
-    return end != dp_str.c_str() && *end == '\0' && dp <= 1;
+    return !dp_str.empty() && dp_str != "." && end != dp_str.c_str() && *end == '\0' && dp <= 1;
 }
 
 }

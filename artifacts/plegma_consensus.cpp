@@ -102,30 +102,34 @@ bool collapsed_phased_override_allowed(bool matched_called, const string& cand0,
     return len_diff == 0 || len_diff >= 3;
 }
 
-bool has_homopolymer_run(const string& seq, size_t min_len) {
-    if (min_len == 0 || seq.size() < min_len) {
+bool has_homopolymer_run_parts(std::string_view before, std::string_view mid,
+                               std::string_view after, size_t min_len,
+                               bool case_insensitive) {
+    if (min_len == 0 || before.size() + mid.size() + after.size() < min_len) {
         return false;
     }
-    auto is_acgt = [](char c) {
-        const char u = (char)(c & 0xDF);
-        return u == 'A' || u == 'C' || u == 'G' || u == 'T';
-    };
     size_t run = 0;
     char prev = 0;
-    for (char ch : seq) {
-        if (is_acgt(ch)) {
-            const char u = (char)(ch & 0xDF);
-            run = (u == prev) ? (run + 1) : 1;
-            prev = u;
-            if (run >= min_len) {
-                return true;
+    for (std::string_view part : {before, mid, after}) {
+        for (char ch : part) {
+            const char u = case_insensitive ? static_cast<char>(ch & 0xDF) : ch;
+            if (u == 'A' || u == 'C' || u == 'G' || u == 'T') {
+                run = (u == prev) ? (run + 1) : 1;
+                prev = u;
+                if (run >= min_len) {
+                    return true;
+                }
+            } else {
+                run = 0;
+                prev = 0;
             }
-        } else {
-            run = 0;
-            prev = 0;
         }
     }
     return false;
+}
+
+bool has_homopolymer_run(const string& seq, size_t min_len) {
+    return has_homopolymer_run_parts({}, seq, {}, min_len, true);
 }
 
 using namespace std;
@@ -158,7 +162,7 @@ plegma_scratch* thread_scratch() {
 plegma_options make_vg_plegma_options() {
     plegma_options options;
     plegma_options_init(&options);
-    // Match pgphaseMojo's msa.mojo:_options: unpinned, with pgphase's two-piece scoring
+    // Unpinned POA with two-piece affine gap scoring
     // (MATCH=2, MISMATCH=6, GAP_OPEN1=6, GAP_EXT1=2, GAP_OPEN2=24, GAP_EXT2=1).
     options.pinned = 0;
     options.match = PLEGMA_VG_MATCH;
@@ -197,12 +201,17 @@ optional<string> strip_flanks(std::string_view seq, const string& left, const st
     return string(seq.substr(left.size(), seq.size() - left.size() - right.size()));
 }
 
+PlegmaDiploidResult empty_diploid_result(size_t total_reads) {
+    PlegmaDiploidResult out;
+    out.read_cluster.assign(total_reads, -1);
+    return out;
+}
+
 PlegmaDiploidResult extract_diploid_result(plegma_result* result,
                                            const vector<size_t>& orig_indices,
                                            size_t total_reads, const string& flank_left,
                                            const string& flank_right, bool strip, bool& ok) {
-    PlegmaDiploidResult out;
-    out.read_cluster.assign(total_reads, -1);
+    PlegmaDiploidResult out = empty_diploid_result(total_reads);
     ok = false;
     const size_t parts = plegma_result_parts(result);
     if (parts == 0 || parts > 2) {
@@ -212,17 +221,13 @@ PlegmaDiploidResult extract_diploid_result(plegma_result* result,
         size_t len = 0;
         const uint8_t* bases = plegma_result_sequence(result, p, &len);
         if (bases == nullptr) {
-            PlegmaDiploidResult fail;
-            fail.read_cluster.assign(total_reads, -1);
-            return fail;
+            return empty_diploid_result(total_reads);
         }
         const std::string_view raw(reinterpret_cast<const char*>(bases), len);
         if (strip) {
             optional<string> stripped = strip_flanks(raw, flank_left, flank_right);
             if (!stripped) {
-                PlegmaDiploidResult fail;
-                fail.read_cluster.assign(total_reads, -1);
-                return fail;
+                return empty_diploid_result(total_reads);
             }
             out.strand[p] = std::move(*stripped);
         } else {
@@ -293,6 +298,32 @@ void pack_read_pointers(const vector<string>& reads, const vector<size_t>& chose
     }
 }
 
+void pack_chosen_strands_and_anchors(PlegmaCallBuffers& bufs, size_t total_reads,
+                                     const vector<bool>& is_reverse, const PlegmaModel* model,
+                                     const vector<int32_t>* anchors,
+                                     const int32_t*& strand_data, const int32_t*& anchor_data) {
+    const bool use_strands = (model != nullptr && is_reverse.size() == total_reads);
+    strand_data = nullptr;
+    if (use_strands) {
+        bufs.strands.clear();
+        bufs.strands.reserve(bufs.chosen.size());
+        for (size_t idx : bufs.chosen) {
+            bufs.strands.push_back(is_reverse[idx] ? PLEGMA_READ_STRAND_REVERSE
+                                                   : PLEGMA_READ_STRAND_FORWARD);
+        }
+        strand_data = bufs.strands.data();
+    }
+    anchor_data = nullptr;
+    if (anchors != nullptr && anchors->size() == total_reads) {
+        bufs.chosen_anchors.clear();
+        bufs.chosen_anchors.reserve(bufs.chosen.size());
+        for (size_t idx : bufs.chosen) {
+            bufs.chosen_anchors.push_back((*anchors)[idx]);
+        }
+        anchor_data = bufs.chosen_anchors.data();
+    }
+}
+
 }  // namespace
 
 bool have_plegma() {
@@ -359,7 +390,7 @@ PlegmaDiploidResult plegma_phased_consensus_vg(const vector<string>& reads,
 
     const plegma_model* model_handle = model != nullptr ? model->handle : nullptr;
     plegma_options options = make_vg_plegma_options();
-    // Match plegma/region.mojo PHASED_TWO_LENGTHS_DB.
+    // Two-length log-odds threshold (dB) for phased diploid consensus.
     options.two_lengths_db = 5.0f;
 
     auto run_once = [&](bool padded, bool& ok) -> PlegmaDiploidResult {
@@ -387,8 +418,8 @@ PlegmaDiploidResult plegma_phased_consensus_vg(const vector<string>& reads,
         const size_t n_chosen0 = bufs.chosen.size();
         append_longest_evenly(bufs.h1, reads, max_per_hap, bufs.sort_scratch, bufs.chosen);
         const size_t n_chosen1 = bufs.chosen.size() - n_chosen0;
-        // Match plegma/region.mojo phased_region: only top up with unlabelled reads when a
-        // haplotype has fewer than MIN_LABELLED_PER_HAP (8) labelled reads.
+        // Only top up with unlabelled reads when a haplotype has fewer than
+        // MIN_LABELLED_PER_HAP (8) labelled reads.
         static constexpr size_t kMinLabelledPerHap = 8;
         if (bufs.chosen.size() < cap_total && !bufs.hu.empty()
             && std::min(n_chosen0, n_chosen1) < kMinLabelledPerHap) {
@@ -399,32 +430,17 @@ PlegmaDiploidResult plegma_phased_consensus_vg(const vector<string>& reads,
             return empty;
         }
         bufs.haps.clear();
-        bufs.strands.clear();
         bufs.haps.reserve(bufs.chosen.size());
-        const bool use_strands = (model != nullptr && is_reverse.size() == reads.size());
-        if (use_strands) {
-            bufs.strands.reserve(bufs.chosen.size());
-        }
         for (size_t idx : bufs.chosen) {
             bufs.haps.push_back((haplotypes[idx] == 0 || haplotypes[idx] == 1) ? haplotypes[idx]
                                                                                : -1);
-            if (use_strands) {
-                bufs.strands.push_back(is_reverse[idx] ? PLEGMA_READ_STRAND_REVERSE
-                                                       : PLEGMA_READ_STRAND_FORWARD);
-            }
         }
-        const int32_t* strand_data = use_strands ? bufs.strands.data() : nullptr;
+        const int32_t* strand_data = nullptr;
+        const int32_t* anchor_data = nullptr;
+        pack_chosen_strands_and_anchors(bufs, reads.size(), is_reverse, model, anchors,
+                                        strand_data, anchor_data);
         pack_read_pointers(reads, bufs.chosen, flank_left, flank_right, padded, bufs.packed,
                            bufs.ptrs, bufs.lens);
-        const int32_t* anchor_data = nullptr;
-        if (anchors != nullptr && anchors->size() == reads.size()) {
-            bufs.chosen_anchors.clear();
-            bufs.chosen_anchors.reserve(bufs.chosen.size());
-            for (size_t idx : bufs.chosen) {
-                bufs.chosen_anchors.push_back((*anchors)[idx]);
-            }
-            anchor_data = bufs.chosen_anchors.data();
-        }
         plegma_result* result = plegma_phased_consensus_with_scratch(
             thread_scratch(), bufs.chosen.size(), bufs.ptrs.data(), bufs.lens.data(), anchor_data,
             strand_data, bufs.haps.data(), model_handle, &options);
@@ -461,7 +477,7 @@ PlegmaDiploidResult plegma_clustered_consensus_vg(const vector<string>& reads,
     }
     const plegma_model* model_handle = model != nullptr ? model->handle : nullptr;
     plegma_options options = make_vg_plegma_options();
-    // Match plegma/region.mojo CLUSTERED_TWO_LENGTHS_DB.
+    // Two-length log-odds threshold (dB) for unphased clustered consensus.
     options.two_lengths_db = 18.0f;
 
     auto run_once = [&](bool padded, bool& ok) -> PlegmaDiploidResult {
@@ -481,27 +497,12 @@ PlegmaDiploidResult plegma_clustered_consensus_vg(const vector<string>& reads,
         if (bufs.chosen.empty()) {
             return empty;
         }
-        const bool use_strands = (model != nullptr && is_reverse.size() == reads.size());
-        if (use_strands) {
-            bufs.strands.clear();
-            bufs.strands.reserve(bufs.chosen.size());
-            for (size_t idx : bufs.chosen) {
-                bufs.strands.push_back(is_reverse[idx] ? PLEGMA_READ_STRAND_REVERSE
-                                                       : PLEGMA_READ_STRAND_FORWARD);
-            }
-        }
-        const int32_t* strand_data = use_strands ? bufs.strands.data() : nullptr;
+        const int32_t* strand_data = nullptr;
+        const int32_t* anchor_data = nullptr;
+        pack_chosen_strands_and_anchors(bufs, reads.size(), is_reverse, model, anchors,
+                                        strand_data, anchor_data);
         pack_read_pointers(reads, bufs.chosen, flank_left, flank_right, padded, bufs.packed,
                            bufs.ptrs, bufs.lens);
-        const int32_t* anchor_data = nullptr;
-        if (anchors != nullptr && anchors->size() == reads.size()) {
-            bufs.chosen_anchors.clear();
-            bufs.chosen_anchors.reserve(bufs.chosen.size());
-            for (size_t idx : bufs.chosen) {
-                bufs.chosen_anchors.push_back((*anchors)[idx]);
-            }
-            anchor_data = bufs.chosen_anchors.data();
-        }
         plegma_result* result = plegma_clustered_consensus_with_scratch(
             thread_scratch(), bufs.chosen.size(), bufs.ptrs.data(), bufs.lens.data(), anchor_data,
             strand_data, model_handle, &options, max_clusters, min_freq);

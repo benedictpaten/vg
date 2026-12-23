@@ -1,11 +1,42 @@
 #include <algorithm>
-#include <cctype>
 
 #include "edit_site_placer.hpp"
 #include "limit_counts.hpp"
 #include "../src/utility.hpp"
 
 namespace vg::multipass {
+
+namespace {
+
+inline char upper_ascii(char ch) {
+    return (ch >= 'a' && ch <= 'z') ? static_cast<char>(ch - ('a' - 'A')) : ch;
+}
+
+inline void to_upper_inplace(string& s) {
+    for (char& ch : s) {
+        ch = upper_ascii(ch);
+    }
+}
+
+/// Return the uppercase A/C/G/T base if `seq` is non-empty and consists solely of that base,
+/// or 0 otherwise.
+char pure_hp_base(const string& seq) {
+    if (seq.empty()) {
+        return 0;
+    }
+    const char bc = upper_ascii(seq[0]);
+    if (bc != 'A' && bc != 'C' && bc != 'G' && bc != 'T') {
+        return 0;
+    }
+    for (char ch : seq) {
+        if (upper_ascii(ch) != bc) {
+            return 0;
+        }
+    }
+    return bc;
+}
+
+} // namespace
 
 /// Make the outcome of a candidate, saying where it was placed, or why it was not.
 EditOutcome unplaced_outcome(const EditCandidate& c, const string& why) {
@@ -16,7 +47,9 @@ EditOutcome unplaced_outcome(const EditCandidate& c, const string& why) {
 }
 
 static bool hp_indel_touches_branch(const HandleGraph& graph, const EditCandidate& c);
-static bool str_indel_touches_branch(const HandleGraph& graph, const EditCandidate& c);
+static bool str_indel_touches_branch(const HandleGraph& graph, const EditCandidate& c,
+                                     size_t period = 0);
+static const char* suppressed_repeat_reason(const HandleGraph& graph, const EditCandidate& c);
 
 /// Merge 2+ admitted indels anchored at the same `(node, offset)` into a single multi-allelic
 /// 'M' candidate whose `sequence` starts at the anchor base. Returns false if walks are
@@ -57,9 +90,7 @@ static bool merge_anchor_indels(const HandleGraph& graph, const vector<EditCandi
         }
         walk_seq += graph.get_sequence(graph.get_handle(id));
     }
-    for (char& ch : walk_seq) {
-        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-    }
+    to_upper_inplace(walk_seq);
     const size_t span = max_del + 1;
     if ((size_t)offset + span > walk_seq.size()) {
         return false;
@@ -75,18 +106,21 @@ static bool merge_anchor_indels(const HandleGraph& graph, const vector<EditCandi
     uint32_t max_hp = 0;
     double mapq_sum = 0.0;
     for (const EditCandidate& c : indels) {
-        string seq_up = c.sequence;
-        for (char& ch : seq_up) {
-            ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-        }
         string alt;
         if (c.kind == 'I') {
-            alt = string(1, anchor) + seq_up + ref_seq.substr(1);
+            alt.reserve(1 + c.sequence.size() + ref_seq.size() - 1);
+            alt.push_back(anchor);
+            for (char ch : c.sequence) {
+                alt.push_back(upper_ascii(ch));
+            }
+            alt.append(ref_seq, 1);
         } else {
-            if (seq_up.size() > max_del) {
+            if (c.sequence.size() > max_del) {
                 return false;
             }
-            alt = string(1, anchor) + ref_seq.substr(1 + seq_up.size());
+            alt.reserve(1 + ref_seq.size() - (1 + c.sequence.size()));
+            alt.push_back(anchor);
+            alt.append(ref_seq, 1 + c.sequence.size());
         }
         if (alt != ref_seq && std::find(alts.begin(), alts.end(), alt) == alts.end()) {
             alts.push_back(std::move(alt));
@@ -165,36 +199,13 @@ vector<EditCandidate> EditSitePlacer::admitted(const vector<EditCandidate>& cand
             // of the same base so long-HP stutter does not evict the true length mode.
             size_t max_merged = 2;
             if (bar.indel_min_qual > 0.0 && group.size() > 2) {
-                char hp_base = 0;
-                bool all_pure_hp = true;
-                for (const EditCandidate& c : group) {
-                    if (c.sequence.empty()) {
-                        all_pure_hp = false;
-                        break;
-                    }
-                    const char bc = static_cast<char>(
-                        std::toupper(static_cast<unsigned char>(c.sequence[0])));
-                    if (bc != 'A' && bc != 'C' && bc != 'G' && bc != 'T') {
-                        all_pure_hp = false;
-                        break;
-                    }
-                    if (hp_base == 0) {
-                        hp_base = bc;
-                    } else if (bc != hp_base) {
-                        all_pure_hp = false;
-                        break;
-                    }
-                    for (char ch : c.sequence) {
-                        if (static_cast<char>(std::toupper(static_cast<unsigned char>(ch)))
-                            != bc) {
-                            all_pure_hp = false;
-                            break;
-                        }
-                    }
-                    if (!all_pure_hp) {
-                        break;
-                    }
-                }
+                const char hp_base = pure_hp_base(group.front().sequence);
+                const bool all_pure_hp =
+                    hp_base != 0
+                    && std::all_of(group.begin() + 1, group.end(),
+                                   [hp_base](const EditCandidate& c) {
+                                       return pure_hp_base(c.sequence) == hp_base;
+                                   });
                 if (all_pure_hp) {
                     max_merged = 6;
                 }
@@ -237,10 +248,6 @@ static vector<string> alts_of(const EditCandidate& c) {
 
 
 namespace {
-
-inline char upper_ascii(char ch) {
-    return (ch >= 'a' && ch <= 'z') ? static_cast<char>(ch - ('a' - 'A')) : ch;
-}
 
 /// Small per-query cache avoiding repeated `graph.get_sequence()` allocations on the same handles.
 struct BranchSeqCache {
@@ -468,51 +475,39 @@ struct StrBranchMatcher {
         return (phase + period - (len % period)) % period;
     }
 
-    bool prefix_matches(const string& s, size_t phase) const {
+    bool matches_fwd(const string& s, size_t phase, size_t len) const {
         if (s.empty()) {
             return false;
         }
-        const size_t k = std::min(period, s.size());
-        for (size_t i = 0; i < k; ++i) {
+        for (size_t i = 0; i < len; ++i) {
             if (upper_ascii(s[i]) != motif[(phase + i) % period]) {
                 return false;
             }
         }
         return true;
+    }
+    bool matches_bwd(const string& s, size_t end_phase, size_t len) const {
+        if (s.empty()) {
+            return false;
+        }
+        for (size_t i = 0; i < len; ++i) {
+            if (upper_ascii(s[s.size() - 1 - i]) != motif[(end_phase + period - 1 - i) % period]) {
+                return false;
+            }
+        }
+        return true;
+    }
+    bool prefix_matches(const string& s, size_t phase) const {
+        return matches_fwd(s, phase, std::min(period, s.size()));
     }
     bool suffix_matches(const string& s, size_t end_phase) const {
-        if (s.empty()) {
-            return false;
-        }
-        const size_t k = std::min(period, s.size());
-        for (size_t i = 0; i < k; ++i) {
-            if (upper_ascii(s[s.size() - 1 - i]) != motif[(end_phase + period - 1 - i) % period]) {
-                return false;
-            }
-        }
-        return true;
+        return matches_bwd(s, end_phase, std::min(period, s.size()));
     }
     bool all_fwd(const string& s, size_t phase) const {
-        if (s.empty()) {
-            return false;
-        }
-        for (size_t i = 0; i < s.size(); ++i) {
-            if (upper_ascii(s[i]) != motif[(phase + i) % period]) {
-                return false;
-            }
-        }
-        return true;
+        return matches_fwd(s, phase, s.size());
     }
     bool all_bwd(const string& s, size_t end_phase) const {
-        if (s.empty()) {
-            return false;
-        }
-        for (size_t i = 0; i < s.size(); ++i) {
-            if (upper_ascii(s[s.size() - 1 - i]) != motif[(end_phase + period - 1 - i) % period]) {
-                return false;
-            }
-        }
-        return true;
+        return matches_bwd(s, end_phase, s.size());
     }
 
     bool has_out_branch(const HandleGraph& graph, BranchSeqCache& cache, handle_t u,
@@ -530,22 +525,11 @@ struct StrBranchMatcher {
 /// Return whether `c` is a pure homopolymer indel whose tract reaches a graph branch continuing
 /// the same homopolymer base (so a neighboring panel snarl already spans the full run).
 static bool hp_indel_touches_branch(const HandleGraph& graph, const EditCandidate& c) {
-    if (!c.is_indel() || c.sequence.empty() || c.walk.empty()) {
+    if (!c.is_indel() || c.walk.empty() || (c.homopolymer != 0 && c.homopolymer < 2)) {
         return false;
     }
-    if (c.homopolymer != 0 && c.homopolymer < 2) {
-        return false;
-    }
-    const char bc = upper_ascii(c.sequence[0]);
-    if (bc != 'A' && bc != 'C' && bc != 'G' && bc != 'T') {
-        return false;
-    }
-    for (char ch : c.sequence) {
-        if (upper_ascii(ch) != bc) {
-            return false;
-        }
-    }
-    if (c.offset >= graph.get_length(graph.get_handle(c.walk.front()))) {
+    const char bc = pure_hp_base(c.sequence);
+    if (bc == 0 || c.offset >= graph.get_length(graph.get_handle(c.walk.front()))) {
         return false;
     }
     const WalkSeqSpan walk_span = build_walk_seq(graph, c.walk);
@@ -578,15 +562,7 @@ static size_t primitive_str_period(const string& seq) {
         }
     }
     // Exclude pure homopolymers (period 1); those are handled by `hp_indel_touches_branch`.
-    bool all_same = true;
-    const char first = upper_ascii(seq[0]);
-    for (size_t i = 1; i < seq.size(); ++i) {
-        if (upper_ascii(seq[i]) != first) {
-            all_same = false;
-            break;
-        }
-    }
-    if (all_same) {
+    if (pure_hp_base(seq) != 0) {
         return 0;
     }
     const size_t max_p = std::min<size_t>(6, seq.size());
@@ -611,15 +587,13 @@ static size_t primitive_str_period(const string& seq) {
 /// Return whether `c` is a pure tandem-repeat (period 2..6) indel whose repeat tract reaches a
 /// graph branch continuing the same motif in phase (so a neighboring panel snarl already spans
 /// the repeat locus).
-static bool str_indel_touches_branch(const HandleGraph& graph, const EditCandidate& c) {
+static bool str_indel_touches_branch(const HandleGraph& graph, const EditCandidate& c,
+                                     size_t period) {
     if (!c.is_indel() || c.sequence.empty() || c.walk.empty()) {
         return false;
     }
-    const size_t p = primitive_str_period(c.sequence);
-    if (p == 0) {
-        return false;
-    }
-    if (c.offset >= graph.get_length(graph.get_handle(c.walk.front()))) {
+    const size_t p = period > 0 ? period : primitive_str_period(c.sequence);
+    if (p == 0 || c.offset >= graph.get_length(graph.get_handle(c.walk.front()))) {
         return false;
     }
     string motif;
@@ -643,6 +617,19 @@ static bool str_indel_touches_branch(const HandleGraph& graph, const EditCandida
     }
     BranchSeqCache cache(graph);
     return repeat_indel_touches_branch(graph, c, walk_span, l, r, matcher, cache);
+}
+
+/// If `c` is a repeat indel that should be suppressed in favor of a branching panel snarl,
+/// return the unplaced-outcome reason string; otherwise return nullptr.
+static const char* suppressed_repeat_reason(const HandleGraph& graph, const EditCandidate& c) {
+    if (hp_indel_touches_branch(graph, c)) {
+        return "hp_touches_branch";
+    }
+    const size_t p = c.sequence.empty() ? 0 : primitive_str_period(c.sequence);
+    if (p == 0 || (c.alt_fragments >= 10 && c.fraction() >= 0.30)) {
+        return nullptr;
+    }
+    return str_indel_touches_branch(graph, c, p) ? "str_touches_branch" : nullptr;
 }
 
 /// Count the bases that each ALT of an edit candidate replaces.
@@ -800,21 +787,13 @@ vector<HeldEdit> EditSitePlacer::held_by(const net_handle_t& site,
         if (parts.sites->canonical(where.site) != holder) {
             continue;
         }
-        if (parts.suppress_branch_hp_edits && hp_indel_touches_branch(graph, c)) {
-            if (parts.edit_outcomes != nullptr) {
-                parts.edit_outcomes->add(unplaced_outcome(c, "hp_touches_branch"));
+        if (parts.suppress_branch_hp_edits) {
+            if (const char* why = suppressed_repeat_reason(graph, c)) {
+                if (parts.edit_outcomes != nullptr) {
+                    parts.edit_outcomes->add(unplaced_outcome(c, why));
+                }
+                continue;
             }
-            continue;
-        }
-        const bool allow_strong_str =
-            parts.suppress_branch_hp_edits && !c.sequence.empty()
-            && primitive_str_period(c.sequence) > 0
-            && c.alt_fragments >= 10 && c.fraction() >= 0.30;
-        if (parts.suppress_branch_hp_edits && !allow_strong_str && str_indel_touches_branch(graph, c)) {
-            if (parts.edit_outcomes != nullptr) {
-                parts.edit_outcomes->add(unplaced_outcome(c, "str_touches_branch"));
-            }
-            continue;
         }
         EditSite site;
         if (!edit_site_of(c, read_as_in_walks(graph, walks, ref_trav_idx, c.node), where, site)) {
@@ -904,21 +883,13 @@ void EditSitePlacer::place_free_edits(vector<EditCandidate> candidates,
             // A site holds it, so that site's descent placed it, if anything did.
             continue;
         }
-        if (parts.suppress_branch_hp_edits && hp_indel_touches_branch(graph, c)) {
-            if (parts.edit_outcomes != nullptr) {
-                parts.edit_outcomes->add(unplaced_outcome(c, "hp_touches_branch"));
+        if (parts.suppress_branch_hp_edits) {
+            if (const char* why = suppressed_repeat_reason(graph, c)) {
+                if (parts.edit_outcomes != nullptr) {
+                    parts.edit_outcomes->add(unplaced_outcome(c, why));
+                }
+                continue;
             }
-            continue;
-        }
-        const bool allow_strong_str =
-            parts.suppress_branch_hp_edits && !c.sequence.empty()
-            && primitive_str_period(c.sequence) > 0
-            && c.alt_fragments >= 10 && c.fraction() >= 0.30;
-        if (parts.suppress_branch_hp_edits && !allow_strong_str && str_indel_touches_branch(graph, c)) {
-            if (parts.edit_outcomes != nullptr) {
-                parts.edit_outcomes->add(unplaced_outcome(c, "str_touches_branch"));
-            }
-            continue;
         }
         // Read the node as a reference path does.
         handle_t read_as = graph.get_handle(c.node);

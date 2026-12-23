@@ -18,6 +18,7 @@ using namespace std;
 
 namespace {
 struct LinearRepeatExt;
+constexpr double kDbToNats = 0.23025850929940457;
 
 inline char fast_upper(char c) {
     return (c >= 'a' && c <= 'z') ? static_cast<char>(c - 32) : c;
@@ -266,37 +267,12 @@ ReadConsensusStep::Alone ReadConsensusStep::measure(const Parts& parts,
         if (mid.size() > 64) {
             return false;
         }
-        char prev = 0;
-        size_t run = 0;
-        auto scan = [&](char c) -> bool {
-            if (c == prev && (c == 'A' || c == 'C' || c == 'G' || c == 'T')) {
-                if (++run >= min_run) {
-                    return true;
-                }
-            } else {
-                prev = c;
-                run = 1;
-            }
-            return false;
-        };
-        const size_t b_start = before.size() > 8 ? before.size() - 8 : 0;
-        for (size_t i = b_start; i < before.size(); ++i) {
-            if (scan(before[i])) {
-                return true;
-            }
-        }
-        for (char c : mid) {
-            if (scan(c)) {
-                return true;
-            }
-        }
-        const size_t a_end = std::min<size_t>(after.size(), 8);
-        for (size_t i = 0; i < a_end; ++i) {
-            if (scan(after[i])) {
-                return true;
-            }
-        }
-        return false;
+        const std::string_view b_tail =
+            before.size() > 8 ? std::string_view(before).substr(before.size() - 8)
+                              : std::string_view(before);
+        const std::string_view a_head =
+            std::string_view(after).substr(0, std::min<size_t>(after.size(), 8));
+        return has_homopolymer_run_parts(b_tail, mid, a_head, min_run, false);
     };
     size_t shortest = std::numeric_limits<size_t>::max();
     optional<string> called_seq[2];
@@ -352,6 +328,27 @@ ReadConsensusStep::Alone ReadConsensusStep::measure(const Parts& parts,
 
 namespace {
 thread_local optional<std::array<string, 2>> tl_phased_hp_strands;
+
+std::array<int, 2> match_panel_genotype(const HandleGraph& graph, const StagedSite& site,
+                                        handle_t start, handle_t end,
+                                        const std::array<string, 2>& chosen) {
+    const size_t bl = graph.get_length(start);
+    const size_t al = graph.get_length(end);
+    std::array<int, 2> allele_idx = {-1, -1};
+    for (size_t a = 0; a < site.alleles.walks.size(); ++a) {
+        const optional<string> spelled =
+            bases_between(site.alleles.sequence(graph, a), bl, al);
+        if (!spelled) {
+            continue;
+        }
+        for (int s = 0; s < 2; ++s) {
+            if (allele_idx[s] < 0 && *spelled == chosen[s]) {
+                allele_idx[s] = static_cast<int>(a);
+            }
+        }
+    }
+    return allele_idx;
+}
 }  // namespace
 
 ReadConsensusStep::RunFinding ReadConsensusStep::treat_run(const Parts& parts,
@@ -378,23 +375,9 @@ ReadConsensusStep::RunFinding ReadConsensusStep::treat_run(const Parts& parts,
         if (tl_phased_hp_strands && proposed && proposed->site
             && proposed->site->score != nullptr && proposed->site->ploidy == 2) {
             const StagedSite& site = *proposed->site;
-            const handle_t s_node = parts.sites->get_site_start(site.net);
-            const handle_t e_node = parts.sites->get_site_end(site.net);
-            const size_t bl = parts.graph->get_length(s_node);
-            const size_t al = parts.graph->get_length(e_node);
-            int allele_idx[2] = {-1, -1};
-            for (size_t a = 0; a < site.alleles.walks.size(); ++a) {
-                const optional<string> spelled =
-                    bases_between(site.alleles.sequence(*parts.graph, a), bl, al);
-                if (!spelled) {
-                    continue;
-                }
-                for (int st = 0; st < 2; ++st) {
-                    if (allele_idx[st] < 0 && *spelled == (*tl_phased_hp_strands)[st]) {
-                        allele_idx[st] = (int)a;
-                    }
-                }
-            }
+            const std::array<int, 2> allele_idx = match_panel_genotype(
+                *parts.graph, site, parts.sites->get_site_start(site.net),
+                parts.sites->get_site_end(site.net), *tl_phased_hp_strands);
             if (allele_idx[0] >= 0 && allele_idx[1] >= 0) {
                 ProposalStep::pin_genotype(*proposed->site, {allele_idx[0], allele_idx[1]});
             }
@@ -1102,8 +1085,8 @@ std::pair<size_t, size_t> detect_leading_repeat(const string& s, bool* used_offs
         ++run_len;
     }
     // For period >= 2 repeats, tolerate a single 1-bp mismatch or interruption when >= 10 bp
-    // of the same period-p repeat continues immediately after (matching pgphaseMojo's
-    // low-complexity widening). Keep initial period detection unchanged so `for_trigger`
+    // of the same period-p repeat continues immediately after (low-complexity widening).
+    // Keep initial period detection unchanged so `for_trigger`
     // stays selective.
     if (p >= 2 && run_len >= start_off + 2 * p
         && run_len < std::min(s.size(), kMaxRepeatExtBases)) {
@@ -1186,363 +1169,214 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
     }
     const size_t max_ext_bases = use_noisy_intervals ? kMaxNoisyRepeatExtBases : kMaxRepeatExtBases;
 
-    auto step_prev = [&](handle_t cur, handle_t& prev) -> bool {
-        if (graph.get_degree(cur, true) != 1) {
+    auto step_linear = [&](handle_t cur, handle_t& out, bool is_left, handle_t forbid) -> bool {
+        if (graph.get_degree(cur, is_left) != 1) {
             return false;
         }
         size_t seen = 0;
-        graph.follow_edges(cur, true, [&](const handle_t& h) {
-            prev = h;
+        graph.follow_edges(cur, is_left, [&](const handle_t& h) {
+            out = h;
             ++seen;
         });
-        return seen == 1 && graph.get_degree(prev, false) == 1 && prev != end;
-    };
-    auto step_next = [&](handle_t cur, handle_t& next) -> bool {
-        if (graph.get_degree(cur, false) != 1) {
-            return false;
-        }
-        size_t seen = 0;
-        graph.follow_edges(cur, false, [&](const handle_t& h) {
-            next = h;
-            ++seen;
-        });
-        return seen == 1 && graph.get_degree(next, true) == 1 && next != start;
+        return seen == 1 && graph.get_degree(out, !is_left) == 1 && out != forbid;
     };
 
-    // Walk backwards from `start` along unique linear nodes, building reversed text.
-    {
-        vector<handle_t> chain{start};
-        vector<size_t> node_end_off{ext.ext_before.size()};
-        string rev(ext.ext_before.rbegin(), ext.ext_before.rend());
-        handle_t cur = start;
-        while (rev.size() < max_ext_bases && chain.size() < kMaxRepeatExtNodes) {
-            handle_t prev;
-            if (!step_prev(cur, prev)
-                || std::find(chain.begin(), chain.end(), prev) != chain.end()) {
-                break;
+    auto extend_side = [&](bool is_left, handle_t origin, handle_t other, size_t gap,
+                           string& flank_out, vector<handle_t>& ext_nodes, string& ext_seq,
+                           handle_t& ext_bound) {
+        auto append_walked = [&](string& walked, const string& seq) {
+            if (is_left) {
+                walked.append(seq.rbegin(), seq.rend());
+            } else {
+                walked += seq;
             }
-            const string ps = graph.get_sequence(prev);
-            rev.append(ps.rbegin(), ps.rend());
-            chain.push_back(prev);
-            node_end_off.push_back(rev.size());
-            cur = prev;
-            if (snarl_bounds != nullptr && snarl_bounds->contains(graph.get_id(prev))) {
-                break;
-            }
-        }
-        bool used_off = false;
-        auto [p, run_len] = detect_leading_repeat(rev, &used_off);
-        if (use_noisy_intervals) {
-            const size_t noisy_len = noisy_leading_repeat_len(rev, for_trigger ? 1 : kNoisyRepeatMaxLead);
-            if (!for_trigger && noisy_len > run_len) {
-                run_len = std::min(noisy_len, rev.size());
-                if (p == 0) {
-                    p = 2;
+        };
+        // Walk outward along unique linear nodes, building outward-oriented repeat text.
+        {
+            vector<handle_t> chain{origin};
+            vector<size_t> node_end_off{flank_out.size()};
+            string walked = is_left ? string(flank_out.rbegin(), flank_out.rend()) : flank_out;
+            handle_t cur = origin;
+            while (walked.size() < max_ext_bases && chain.size() < kMaxRepeatExtNodes) {
+                handle_t nxt;
+                if (!step_linear(cur, nxt, is_left, other)
+                    || std::find(chain.begin(), chain.end(), nxt) != chain.end()) {
+                    break;
                 }
-            } else if (for_trigger && p == 0 && noisy_len >= 12) {
-                p = 2;
-                run_len = std::min(noisy_len, rev.size());
-            }
-        }
-        const bool trigger_ok = !for_trigger || p == 1 || run_len >= (used_off ? 10 : 8);
-        if (p > 0 && trigger_ok) {
-            // Pick the node containing the first non-repeat base (offset `run_len`).
-            size_t stop_idx = 0;
-            while (stop_idx + 1 < chain.size() && run_len >= node_end_off[stop_idx]) {
-                ++stop_idx;
-            }
-            bool anchor_ok = run_len < node_end_off[stop_idx];
-            if (anchor_ok) {
-                // If `chain[stop_idx]` itself holds repeat bases at its right end, step 1 node
-                // past it so the whole repeat tract (and any nearby indel) sits inside the site.
-                const bool anchor_has_repeat =
-                    (stop_idx == 0) ? (run_len >= 4) : (run_len > node_end_off[stop_idx - 1]);
-                const bool can_step_past =
-                    anchor_has_repeat && graph.get_length(chain[stop_idx]) <= kMaxAnchorNodeLen
-                    && (snarl_bounds == nullptr || stop_idx == 0
-                        || !snarl_bounds->contains(graph.get_id(chain[stop_idx])));
-                if (can_step_past) {
-                    if (stop_idx + 1 < chain.size()
-                        && node_end_off[stop_idx] <= max_ext_bases + kMaxAnchorNodeLen) {
-                        ++stop_idx;
-                    } else if (chain.size() < kMaxRepeatExtNodes
-                               && node_end_off[stop_idx]
-                                      <= max_ext_bases + kMaxAnchorNodeLen) {
-                        handle_t prev;
-                        if (step_prev(chain[stop_idx], prev)
-                            && std::find(chain.begin(), chain.end(), prev) == chain.end()
-                            && prev != end) {
-                            const string ps = graph.get_sequence(prev);
-                            rev.append(ps.rbegin(), ps.rend());
-                            chain.push_back(prev);
-                            node_end_off.push_back(rev.size());
-                            ++stop_idx;
-                        }
-                    }
-                }
-            }
-            while (p >= 2 && stop_idx > 0 && snarl_bounds != nullptr
-                   && snarl_bounds->contains(graph.get_id(chain[stop_idx]))) {
-                const string anchor_seq = graph.get_sequence(chain[stop_idx]);
-                string interior_prefix;
-                for (size_t i = stop_idx; i > 0 && interior_prefix.size() < 16; --i) {
-                    interior_prefix += graph.get_sequence(chain[i - 1]);
-                }
-                if (boundary_ends_in_hp(anchor_seq, interior_prefix, true)
-                    || (p == 1 && run_len >= node_end_off[stop_idx - 1])) {
-                    --stop_idx;
-                } else {
+                append_walked(walked, graph.get_sequence(nxt));
+                chain.push_back(nxt);
+                node_end_off.push_back(walked.size());
+                cur = nxt;
+                if (snarl_bounds != nullptr && snarl_bounds->contains(graph.get_id(nxt))) {
                     break;
                 }
             }
-            const bool bounded_str_stop =
-                stop_idx > 0 && p >= 2 && snarl_bounds != nullptr
-                && snarl_bounds->contains(graph.get_id(chain[stop_idx]))
-                && node_end_off[stop_idx - 1] >= 4;
-            if (stop_idx > 0 && (run_len < node_end_off[stop_idx] || bounded_str_stop)) {
-                ext.ext_start = chain[stop_idx];
-                for (size_t i = stop_idx;; --i) {
-                    ext.left_nodes.push_back(chain[i]);
-                    if (i == 0) {
+            bool used_off = false;
+            auto [p, run_len] = detect_leading_repeat(walked, &used_off);
+            if (use_noisy_intervals) {
+                const size_t noisy_len =
+                    noisy_leading_repeat_len(walked, for_trigger ? 1 : kNoisyRepeatMaxLead);
+                if (!for_trigger && noisy_len > run_len) {
+                    run_len = std::min(noisy_len, walked.size());
+                    if (p == 0) {
+                        p = 2;
+                    }
+                } else if (for_trigger && p == 0 && noisy_len >= 12) {
+                    p = 2;
+                    run_len = std::min(noisy_len, walked.size());
+                }
+            }
+            const bool trigger_ok = !for_trigger || p == 1 || run_len >= (used_off ? 10 : 8);
+            if (p > 0 && trigger_ok) {
+                // Pick the node containing the first non-repeat base (offset `run_len`).
+                size_t stop_idx = 0;
+                while (stop_idx + 1 < chain.size() && run_len >= node_end_off[stop_idx]) {
+                    ++stop_idx;
+                }
+                if (run_len < node_end_off[stop_idx]) {
+                    // If `chain[stop_idx]` holds repeat bases at its inner end, step 1 node past
+                    // it so the whole repeat tract (and any nearby indel) sits inside the site.
+                    const bool anchor_has_repeat =
+                        (stop_idx == 0) ? (run_len >= 4) : (run_len > node_end_off[stop_idx - 1]);
+                    const bool can_step_past =
+                        anchor_has_repeat
+                        && graph.get_length(chain[stop_idx]) <= kMaxAnchorNodeLen
+                        && (snarl_bounds == nullptr || stop_idx == 0
+                            || !snarl_bounds->contains(graph.get_id(chain[stop_idx])));
+                    if (can_step_past && node_end_off[stop_idx] <= max_ext_bases + kMaxAnchorNodeLen) {
+                        if (stop_idx + 1 < chain.size()) {
+                            ++stop_idx;
+                        } else if (chain.size() < kMaxRepeatExtNodes) {
+                            handle_t nxt;
+                            if (step_linear(chain[stop_idx], nxt, is_left, other)
+                                && std::find(chain.begin(), chain.end(), nxt) == chain.end()) {
+                                append_walked(walked, graph.get_sequence(nxt));
+                                chain.push_back(nxt);
+                                node_end_off.push_back(walked.size());
+                                ++stop_idx;
+                            }
+                        }
+                    }
+                }
+                while (p >= 2 && stop_idx > 0 && snarl_bounds != nullptr
+                       && snarl_bounds->contains(graph.get_id(chain[stop_idx]))) {
+                    const string anchor_seq = graph.get_sequence(chain[stop_idx]);
+                    string interior;
+                    for (size_t i = stop_idx; i > 0 && interior.size() < 16; --i) {
+                        const string seg = graph.get_sequence(chain[i - 1]);
+                        interior = is_left ? (interior + seg) : (seg + interior);
+                    }
+                    if (boundary_ends_in_hp(anchor_seq, interior, is_left)
+                        || (p == 1 && run_len >= node_end_off[stop_idx - 1])) {
+                        --stop_idx;
+                    } else {
                         break;
                     }
                 }
-                for (size_t i = 1; i < ext.left_nodes.size(); ++i) {
-                    ext.left_seq += graph.get_sequence(ext.left_nodes[i]);
-                }
-                ext.ext_before = graph.get_sequence(ext.ext_start);
-            }
-        }
-    }
-    if (ext.left_nodes.empty() && start_gap >= 2 && graph.get_length(start) <= kMaxAnchorNodeLen) {
-        static constexpr size_t kMaxGapExtNodes = 64;
-        const size_t want_extra = std::min<size_t>(start_gap + 8, 40);
-        vector<handle_t> chain{start};
-        string acc = graph.get_sequence(start);
-        const size_t orig_len = acc.size();
-        handle_t cur = start;
-        bool committed = false;
-        while (chain.size() < kMaxGapExtNodes) {
-            handle_t prev;
-            if (!step_prev(cur, prev) || prev == end
-                || std::find(chain.begin(), chain.end(), prev) != chain.end()) {
-                break;
-            }
-            const string ps = graph.get_sequence(prev);
-            const bool hit_bound = (snarl_bounds != nullptr
-                                    && snarl_bounds->contains(graph.get_id(prev)));
-            const bool in_hp = boundary_ends_in_hp(ps, acc, true);
-            const size_t extra_len = acc.size() - orig_len;
-            if (!in_hp && extra_len >= want_extra) {
-                chain.push_back(prev);
-                committed = true;
-                break;
-            }
-            if (hit_bound) {
-                if (!in_hp && acc.size() >= start_gap) {
-                    chain.push_back(prev);
-                    committed = true;
-                }
-                break;
-            }
-            if (ps.size() > kMaxAnchorNodeLen || acc.size() + ps.size() > max_ext_bases) {
-                if (!in_hp && acc.size() >= start_gap) {
-                    chain.push_back(prev);
-                    committed = true;
-                }
-                break;
-            }
-            chain.push_back(prev);
-            acc = ps + acc;
-            cur = prev;
-        }
-        if (committed && chain.size() >= 2) {
-            ext.ext_start = chain.back();
-            ext.left_nodes.assign(chain.rbegin(), chain.rend());
-            ext.left_seq = std::move(acc);
-            ext.ext_before = graph.get_sequence(ext.ext_start);
-        }
-    }
-
-    // Walk forwards from `end` along unique linear nodes.
-    {
-        vector<handle_t> chain{end};
-        vector<size_t> node_end_off{ext.ext_after.size()};
-        string fwd = ext.ext_after;
-        handle_t cur = end;
-        while (fwd.size() < max_ext_bases && chain.size() < kMaxRepeatExtNodes) {
-            handle_t next;
-            if (!step_next(cur, next)
-                || std::find(chain.begin(), chain.end(), next) != chain.end()) {
-                break;
-            }
-            const string ns = graph.get_sequence(next);
-            fwd += ns;
-            chain.push_back(next);
-            node_end_off.push_back(fwd.size());
-            cur = next;
-            if (snarl_bounds != nullptr && snarl_bounds->contains(graph.get_id(next))) {
-                break;
-            }
-        }
-        bool used_off = false;
-        auto [p, run_len] = detect_leading_repeat(fwd, &used_off);
-        if (use_noisy_intervals) {
-            const size_t noisy_len = noisy_leading_repeat_len(fwd, for_trigger ? 1 : kNoisyRepeatMaxLead);
-            if (!for_trigger && noisy_len > run_len) {
-                run_len = std::min(noisy_len, fwd.size());
-                if (p == 0) {
-                    p = 2;
-                }
-            } else if (for_trigger && p == 0 && noisy_len >= 12) {
-                p = 2;
-                run_len = std::min(noisy_len, fwd.size());
-            }
-        }
-        const bool trigger_ok = !for_trigger || p == 1 || run_len >= (used_off ? 10 : 8);
-        if (p > 0 && trigger_ok) {
-            size_t stop_idx = 0;
-            while (stop_idx + 1 < chain.size() && run_len >= node_end_off[stop_idx]) {
-                ++stop_idx;
-            }
-            bool anchor_ok = run_len < node_end_off[stop_idx];
-            if (anchor_ok) {
-                const bool anchor_has_repeat =
-                    (stop_idx == 0) ? (run_len >= 4) : (run_len > node_end_off[stop_idx - 1]);
-                const bool can_step_past =
-                    anchor_has_repeat && graph.get_length(chain[stop_idx]) <= kMaxAnchorNodeLen
-                    && (snarl_bounds == nullptr || stop_idx == 0
-                        || !snarl_bounds->contains(graph.get_id(chain[stop_idx])));
-                if (can_step_past) {
-                    if (stop_idx + 1 < chain.size()
-                        && node_end_off[stop_idx] <= max_ext_bases + kMaxAnchorNodeLen) {
-                        ++stop_idx;
-                    } else if (chain.size() < kMaxRepeatExtNodes
-                               && node_end_off[stop_idx]
-                                      <= max_ext_bases + kMaxAnchorNodeLen) {
-                        handle_t next;
-                        if (step_next(chain[stop_idx], next)
-                            && std::find(chain.begin(), chain.end(), next) == chain.end()
-                            && next != start) {
-                            const string ns = graph.get_sequence(next);
-                            fwd += ns;
-                            chain.push_back(next);
-                            node_end_off.push_back(fwd.size());
-                            ++stop_idx;
+                const bool bounded_str_stop =
+                    stop_idx > 0 && p >= 2 && snarl_bounds != nullptr
+                    && snarl_bounds->contains(graph.get_id(chain[stop_idx]))
+                    && node_end_off[stop_idx - 1] >= 4;
+                if (stop_idx > 0 && (run_len < node_end_off[stop_idx] || bounded_str_stop)) {
+                    ext_bound = chain[stop_idx];
+                    if (is_left) {
+                        for (size_t i = stop_idx;; --i) {
+                            ext_nodes.push_back(chain[i]);
+                            if (i == 0) {
+                                break;
+                            }
+                        }
+                        for (size_t i = 1; i < ext_nodes.size(); ++i) {
+                            ext_seq += graph.get_sequence(ext_nodes[i]);
+                        }
+                    } else {
+                        for (size_t i = 0; i <= stop_idx; ++i) {
+                            ext_nodes.push_back(chain[i]);
+                        }
+                        for (size_t i = 0; i + 1 < ext_nodes.size(); ++i) {
+                            ext_seq += graph.get_sequence(ext_nodes[i]);
                         }
                     }
+                    flank_out = graph.get_sequence(ext_bound);
                 }
             }
-            while (p >= 2 && stop_idx > 0 && snarl_bounds != nullptr
-                   && snarl_bounds->contains(graph.get_id(chain[stop_idx]))) {
-                const string anchor_seq = graph.get_sequence(chain[stop_idx]);
-                string interior_suffix;
-                for (size_t i = stop_idx; i > 0 && interior_suffix.size() < 16; --i) {
-                    interior_suffix = graph.get_sequence(chain[i - 1]) + interior_suffix;
-                }
-                if (boundary_ends_in_hp(anchor_seq, interior_suffix, false)
-                    || (p == 1 && run_len >= node_end_off[stop_idx - 1])) {
-                    --stop_idx;
-                } else {
+        }
+        // Gap-extension fallback when repeat detection found no extension.
+        if (ext_nodes.empty() && gap >= 2 && graph.get_length(origin) <= kMaxAnchorNodeLen) {
+            static constexpr size_t kMaxGapExtNodes = 64;
+            const size_t want_extra = std::min<size_t>(gap + 8, 40);
+            vector<handle_t> chain{origin};
+            string acc = graph.get_sequence(origin);
+            const size_t orig_len = acc.size();
+            handle_t cur = origin;
+            bool committed = false;
+            while (chain.size() < kMaxGapExtNodes) {
+                handle_t nxt;
+                if (!step_linear(cur, nxt, is_left, other)
+                    || std::find(chain.begin(), chain.end(), nxt) != chain.end()) {
                     break;
                 }
-            }
-            const bool bounded_str_stop =
-                stop_idx > 0 && p >= 2 && snarl_bounds != nullptr
-                && snarl_bounds->contains(graph.get_id(chain[stop_idx]))
-                && node_end_off[stop_idx - 1] >= 4;
-            if (stop_idx > 0 && (run_len < node_end_off[stop_idx] || bounded_str_stop)) {
-                ext.ext_end = chain[stop_idx];
-                for (size_t i = 0; i <= stop_idx; ++i) {
-                    ext.right_nodes.push_back(chain[i]);
-                }
-                for (size_t i = 0; i + 1 < ext.right_nodes.size(); ++i) {
-                    ext.right_seq += graph.get_sequence(ext.right_nodes[i]);
-                }
-                ext.ext_after = graph.get_sequence(ext.ext_end);
-            }
-        }
-    }
-    if (ext.right_nodes.empty() && end_gap >= 2 && graph.get_length(end) <= kMaxAnchorNodeLen) {
-        static constexpr size_t kMaxGapExtNodes = 64;
-        const size_t want_extra = std::min<size_t>(end_gap + 8, 40);
-        vector<handle_t> chain{end};
-        string acc = graph.get_sequence(end);
-        const size_t orig_len = acc.size();
-        handle_t cur = end;
-        bool committed = false;
-        while (chain.size() < kMaxGapExtNodes) {
-            handle_t next;
-            if (!step_next(cur, next) || next == start
-                || std::find(chain.begin(), chain.end(), next) != chain.end()) {
-                break;
-            }
-            const string ns = graph.get_sequence(next);
-            const bool hit_bound = (snarl_bounds != nullptr
-                                    && snarl_bounds->contains(graph.get_id(next)));
-            const bool in_hp = boundary_ends_in_hp(ns, acc, false);
-            const size_t extra_len = acc.size() - orig_len;
-            if (!in_hp && extra_len >= want_extra) {
-                chain.push_back(next);
-                committed = true;
-                break;
-            }
-            if (hit_bound) {
-                if (!in_hp && acc.size() >= end_gap) {
-                    chain.push_back(next);
+                const string ns = graph.get_sequence(nxt);
+                const bool hit_bound = (snarl_bounds != nullptr
+                                        && snarl_bounds->contains(graph.get_id(nxt)));
+                const bool in_hp = boundary_ends_in_hp(ns, acc, is_left);
+                if (!in_hp && acc.size() - orig_len >= want_extra) {
+                    chain.push_back(nxt);
                     committed = true;
+                    break;
                 }
-                break;
-            }
-            if (ns.size() > kMaxAnchorNodeLen || acc.size() + ns.size() > max_ext_bases) {
-                if (!in_hp && acc.size() >= end_gap) {
-                    chain.push_back(next);
-                    committed = true;
+                if (hit_bound || ns.size() > kMaxAnchorNodeLen
+                    || acc.size() + ns.size() > max_ext_bases) {
+                    if (!in_hp && acc.size() >= gap) {
+                        chain.push_back(nxt);
+                        committed = true;
+                    }
+                    break;
                 }
-                break;
+                chain.push_back(nxt);
+                acc = is_left ? (ns + acc) : (acc + ns);
+                cur = nxt;
             }
-            chain.push_back(next);
-            acc += ns;
-            cur = next;
+            if (committed && chain.size() >= 2) {
+                ext_bound = chain.back();
+                if (is_left) {
+                    ext_nodes.assign(chain.rbegin(), chain.rend());
+                } else {
+                    ext_nodes = std::move(chain);
+                }
+                ext_seq = std::move(acc);
+                flank_out = graph.get_sequence(ext_bound);
+            }
         }
-        if (committed && chain.size() >= 2) {
-            ext.ext_end = chain.back();
-            ext.right_nodes = std::move(chain);
-            ext.right_seq = std::move(acc);
-            ext.ext_after = graph.get_sequence(ext.ext_end);
-        }
-    }
+    };
+
+    extend_side(true, start, end, start_gap, ext.ext_before, ext.left_nodes, ext.left_seq,
+                ext.ext_start);
+    extend_side(false, end, start, end_gap, ext.ext_after, ext.right_nodes, ext.right_seq,
+                ext.ext_end);
 
     // Gather at least `min_flank` sequence into `ext_before` / `ext_after` along unique linear
     // nodes without shifting `ext_start` / `ext_end`.
-    if (ext.ext_before.size() < min_flank) {
-        vector<handle_t> seen{ext.ext_start};
-        handle_t cur = ext.ext_start;
-        while (ext.ext_before.size() < min_flank && seen.size() < kMaxRepeatExtNodes) {
-            handle_t prev;
-            if (!step_prev(cur, prev)
-                || std::find(seen.begin(), seen.end(), prev) != seen.end()) {
+    auto gather_flank = [&](bool is_left, handle_t bound, handle_t forbid, string& flank) {
+        if (flank.size() >= min_flank) {
+            return;
+        }
+        vector<handle_t> seen{bound};
+        handle_t cur = bound;
+        while (flank.size() < min_flank && seen.size() < kMaxRepeatExtNodes) {
+            handle_t nxt;
+            if (!step_linear(cur, nxt, is_left, forbid)
+                || std::find(seen.begin(), seen.end(), nxt) != seen.end()) {
                 break;
             }
-            ext.ext_before = graph.get_sequence(prev) + ext.ext_before;
-            seen.push_back(prev);
-            cur = prev;
+            const string ns = graph.get_sequence(nxt);
+            flank = is_left ? (ns + flank) : (flank + ns);
+            seen.push_back(nxt);
+            cur = nxt;
         }
-    }
-    if (ext.ext_after.size() < min_flank) {
-        vector<handle_t> seen{ext.ext_end};
-        handle_t cur = ext.ext_end;
-        while (ext.ext_after.size() < min_flank && seen.size() < kMaxRepeatExtNodes) {
-            handle_t next;
-            if (!step_next(cur, next)
-                || std::find(seen.begin(), seen.end(), next) != seen.end()) {
-                break;
-            }
-            ext.ext_after += graph.get_sequence(next);
-            seen.push_back(next);
-            cur = next;
-        }
-    }
+    };
+    gather_flank(true, ext.ext_start, end, ext.ext_before);
+    gather_flank(false, ext.ext_end, start, ext.ext_after);
     return ext;
 }
 
@@ -1807,35 +1641,15 @@ void ReadConsensusStep::drop_spelled(const Parts& parts, const StagedSite& site,
     }
 }
 
-ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
-                                                             const AlleleSplicer& splicer,
-                                                             const vector<StagedSite*>& snarls,
-                                                             const Run& run,
-                                                             Run* effective_run_out,
-                                                             bool widen) const {
-    RunFinding found;
-    Run effective_run = run;
-    // What each strand is called as across the run: its called sequence at each member, with
-    // the junctions between them.
-    string called[2];
-    bool crosses[2] = {true, true};
-    ProposalStep::spell_called(parts, splicer, snarls, run, called, crosses);
-    if (!crosses[0] && !crosses[1]) {
-        return found;
-    }
-    for (int strand = 0; strand < 2; ++strand) {
-        if (crosses[strand] && called[strand].size() > max_bases) {
-            found.over_cap = true;
-            return found;
-        }
-    }
+bool ReadConsensusStep::try_direct_hp_consensus(const Parts& parts,
+                                                  const AlleleSplicer& splicer,
+                                                  const vector<StagedSite*>& snarls,
+                                                  const Run& run,
+                                                  const string (&called)[2],
+                                                  const bool (&crosses)[2],
+                                                  handle_t orig_start, handle_t orig_end,
+                                                  size_t& read_count, RunFinding& found) const {
     const StagedSite& first_site = *snarls[run.members.front()];
-    const StagedSite& last_site = *snarls[run.members.back()];
-    const handle_t orig_start = parts.sites->get_site_start(first_site.net);
-    const handle_t orig_end = parts.sites->get_site_end(last_site.net);
-
-    string win_called[2] = {called[0], called[1]};
-    size_t read_count = 0;
     bool handled_direct_hp = false;
 
     const HomopolymerModel* hp_model = parts.genotyper->calculator().hp_model();
@@ -2071,8 +1885,7 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                             // dip_ll - best_hom_ll >= 0): if the per-strand need_gain guard kept
                             // the called het over a weak hom argmax (which gave dph < 0), do not
                             // bypass that guard (e.g. chr20:9017145, 35697445, 38541569).
-                            static constexpr double kPhasedTwoLengthsNats =
-                                5.0 * 0.23025850929940457;
+                            static constexpr double kPhasedTwoLengthsNats = 5.0 * kDbToNats;
                             static constexpr int kLongHpHetMarginMinLen = 15;
                             if (!options.consensus.keep_homopolymer_lengths
                                 && !needs_ext_fallback && chosen_n[0] != chosen_n[1]
@@ -2238,6 +2051,313 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
         }
     }
 
+    return handled_direct_hp;
+}
+
+void ReadConsensusStep::run_plegma_diploid_consensus(
+        const Parts& parts, const vector<StagedSite*>& snarls, const Run& run,
+        const Run& effective_run, handle_t orig_start, handle_t orig_end,
+        handle_t win_start, handle_t win_end, const bool (&crosses)[2],
+        const string (&win_called)[2],
+        vector<AlleleLikelihoodCalculator::SpanningRead>& reads, RunFinding& found) const {
+    const StagedSite& first_site = *snarls[run.members.front()];
+    const HomopolymerModel* hp_model = parts.genotyper->calculator().hp_model();
+    bool phased_ok = false;
+    const vector<int> strand_of = strands_of(parts, snarls, run, reads, crosses, &phased_ok);
+    const size_t want_flank = std::max<size_t>(options.consensus.plegma_flank, 64);
+    const string win_before =
+        linear_flank_before(*parts.graph, win_start, want_flank);
+    const string win_after =
+        linear_flank_after(*parts.graph, win_end, want_flank);
+    const string flank_l = tail_flank(win_before, options.consensus.plegma_flank);
+    const string flank_r = head_flank(win_after, options.consensus.plegma_flank);
+
+    vector<string> read_bases;
+    vector<bool> read_rev;
+    vector<int> read_hap;
+    read_bases.reserve(reads.size());
+    read_rev.reserve(reads.size());
+    read_hap.reserve(reads.size());
+    for (size_t r = 0; r < reads.size(); ++r) {
+        if (reads[r].length > max_bases) {
+            found.long_reads.note(0, reads[r].length, max_bases);
+            continue;
+        }
+        read_bases.push_back(std::move(reads[r].bases));
+        read_rev.push_back(reads[r].is_reverse);
+        read_hap.push_back(strand_of[r]);
+    }
+
+    const AlleleLikelihoodCalculator& calculator = parts.genotyper->calculator();
+    if (!read_bases.empty()) {
+        const float min_freq = options.consensus.keep_homopolymer_lengths ? 0.25f : 0.18f;
+        auto has_hp5 = [](const string& a, const string& b, const string& c) -> bool {
+            return has_homopolymer_run_parts(a, b, c, 5, true);
+        };
+        bool unanimous_called = false;
+        size_t unan_support[2] = {0, 0};
+        if (phased_ok
+            && (options.consensus.keep_homopolymer_lengths
+                || options.consensus.hp_model == nullptr
+                || (!has_hp5(flank_l, win_called[0], flank_r)
+                    && !has_hp5(flank_l, win_called[1], flank_r)))) {
+            unanimous_called = true;
+            for (size_t ri = 0; ri < read_bases.size(); ++ri) {
+                const int h = read_hap[ri];
+                if ((h != 0 && h != 1) || read_bases[ri] != win_called[h]) {
+                    unanimous_called = false;
+                    break;
+                }
+                ++unan_support[h];
+            }
+            if (unan_support[0] == 0 || unan_support[1] == 0) {
+                unanimous_called = false;
+            }
+        }
+        PlegmaDiploidResult res;
+        if (unanimous_called) {
+            res.strand[0] = win_called[0];
+            res.strand[1] = win_called[1];
+            res.read_cluster = read_hap;
+        } else {
+            res = phased_ok
+                      ? plegma_phased_consensus_vg(read_bases, read_hap, read_rev, flank_l,
+                                                   flank_r, options.consensus.max_reads,
+                                                   options.consensus.hp_model.get())
+                      : plegma_clustered_consensus_vg(
+                            read_bases, read_rev, flank_l, flank_r,
+                            options.consensus.max_reads, options.consensus.hp_model.get(), 2,
+                            min_freq);
+        }
+        bool use_phased = phased_ok;
+        // HiFi-only collapsed non-HP het fallback: when phased consensus returns
+        // empty/single-part, or collapses a non-homopolymer heterozygous locus to a single
+        // sequence S despite heterozygous read support (also catching scrambled-phase
+        // collapses where S != win_called, guarded against 1-2 bp STR stutter splits), try
+        // unphased clustering with the binomial unevenness check.
+        // Collapsed non-HP het fallback stays HiFi-only (neutral/slightly noisy on ONT).
+        if (use_phased && !options.consensus.keep_homopolymer_lengths) {
+            const bool phased_empty = !res.strand[0] && !res.strand[1];
+            const bool phased_single = res.strand[0].has_value() != res.strand[1].has_value();
+            const bool phased_collapsed_called =
+                res.strand[0] && res.strand[1] && *res.strand[0] == *res.strand[1]
+                && win_called[0] == win_called[1] && *res.strand[0] == win_called[0]
+                && collapsed_non_hp_het_reads(read_bases, win_called[0], flank_l, flank_r,
+                                              (double)min_freq, 10);
+            const bool phased_collapsed_het =
+                phased_collapsed_called
+                || (res.strand[0] && res.strand[1] && *res.strand[0] == *res.strand[1]
+                    && collapsed_non_hp_het_reads(read_bases, *res.strand[0], flank_l, flank_r,
+                                                  (double)min_freq, 10));
+            if (phased_empty || phased_single || phased_collapsed_het) {
+                PlegmaDiploidResult cl = plegma_clustered_consensus_vg(
+                    read_bases, read_rev, flank_l, flank_r, options.consensus.max_reads,
+                    options.consensus.hp_model.get(), 2, min_freq);
+                if (cl.strand[0] && cl.strand[1]) {
+                    size_t c0 = 0;
+                    size_t c1 = 0;
+                    for (int c : cl.read_cluster) {
+                        if (c == 0) {
+                            ++c0;
+                        } else if (c == 1) {
+                            ++c1;
+                        }
+                    }
+                    const bool allow_collapsed_override =
+                        !phased_collapsed_het
+                        || collapsed_phased_override_allowed(phased_collapsed_called,
+                                                             *cl.strand[0], *cl.strand[1]);
+                    if (uneven_cluster_split(c0, c1)) {
+                        cl = plegma_clustered_consensus_vg(
+                            read_bases, read_rev, flank_l, flank_r,
+                            options.consensus.max_reads, options.consensus.hp_model.get(), 1,
+                            min_freq);
+                    } else if (*cl.strand[0] != *cl.strand[1] && allow_collapsed_override
+                               && !suppress_unphased_het_cluster(c0, read_bases.size())
+                               && !suppress_unphased_het_cluster(c1, read_bases.size())) {
+                        res = std::move(cl);
+                        use_phased = false;
+                    }
+                }
+                if (use_phased && phased_empty && cl.strand[0]) {
+                    res = std::move(cl);
+                    use_phased = false;
+                }
+            }
+        }
+        // When unphased clustering returns 2 clusters with P(Bin(a+b, 0.5) >= max(a, b))
+        // < 0.01, re-run with max_clusters=1
+        // so spurious minor error clusters cannot produce false hets.
+        if (!phased_ok && res.strand[0] && res.strand[1]) {
+            size_t c0 = 0;
+            size_t c1 = 0;
+            for (int c : res.read_cluster) {
+                if (c == 0) {
+                    ++c0;
+                } else if (c == 1) {
+                    ++c1;
+                }
+            }
+            if (uneven_cluster_split(c0, c1)) {
+                res = plegma_clustered_consensus_vg(
+                    read_bases, read_rev, flank_l, flank_r, options.consensus.max_reads,
+                    options.consensus.hp_model.get(), 1, min_freq);
+            }
+        }
+        // Match returned consensus part(s) to strands 0 and 1.
+        optional<string> cand[2];
+        int part_for_strand[2] = {-1, -1};
+        if (use_phased) {
+            cand[0] = res.strand[0];
+            cand[1] = res.strand[1];
+            part_for_strand[0] = 0;
+            part_for_strand[1] = 1;
+        } else if (res.strand[0] && res.strand[1]) {
+            auto len_diff = [](const string& a, const string& b) {
+                return a.size() > b.size() ? a.size() - b.size() : b.size() - a.size();
+            };
+            const size_t d_straight = len_diff(*res.strand[0], win_called[0])
+                                      + len_diff(*res.strand[1], win_called[1]);
+            const size_t d_swap = len_diff(*res.strand[0], win_called[1])
+                                  + len_diff(*res.strand[1], win_called[0]);
+            const bool swap = d_swap < d_straight;
+            part_for_strand[0] = swap ? 1 : 0;
+            part_for_strand[1] = swap ? 0 : 1;
+            cand[0] = res.strand[part_for_strand[0]];
+            cand[1] = res.strand[part_for_strand[1]];
+        } else if (res.strand[0]) {
+            cand[0] = res.strand[0];
+            cand[1] = res.strand[0];
+            part_for_strand[0] = 0;
+            part_for_strand[1] = 0;
+        }
+
+        for (int strand = 0; strand < 2; ++strand) {
+            vector<string> s_bases;
+            vector<bool> s_rev;
+            for (size_t i = 0; i < read_bases.size(); ++i) {
+                const bool take = use_phased ? (read_hap[i] == strand)
+                                            : (!res.strand[1]
+                                               || res.read_cluster[i] == part_for_strand[strand]);
+                if (take) {
+                    s_bases.push_back(read_bases[i]);
+                    s_rev.push_back(read_rev[i]);
+                }
+            }
+            found.strands[strand].reads = s_bases.size();
+            // Min-AF floor: suppress an unphased het consensus allele supported by < 15% of
+            // total spanning reads when depth >= 12.
+            if (!use_phased && res.strand[1]
+                && suppress_unphased_het_cluster(s_bases.size(), read_bases.size())) {
+                continue;
+            }
+            if (cand[strand] && options.consensus.keep_homopolymer_lengths
+                && options.consensus.homopolymer_min_run > 0) {
+                cand[strand] = apply_keep_hp(*cand[strand], win_called[strand],
+                                             options.consensus, win_before, win_after);
+            }
+            if (!cand[strand] || *cand[strand] == win_called[strand]
+                || clamp * (double)s_bases.size() < options.min_gain) {
+                continue;
+            }
+            found.strands[strand].candidate = true;
+            bool is_hp = false;
+            const double gain = score_candidate_gain(calculator, s_bases, s_rev,
+                                                     win_called[strand], *cand[strand],
+                                                     win_before, win_after, &is_hp);
+            const double hp_need = (use_phased && hp_model != nullptr) ? 0.2 : 2.0;
+            const bool compound_hp =
+                !options.consensus.keep_homopolymer_lengths && !is_hp
+                && use_phased && hp_model != nullptr && s_bases.size() >= 6
+                && (has_homopolymer_run(win_called[strand], 6)
+                    || has_homopolymer_run(*cand[strand], 6));
+            const double need_gain = (!options.consensus.keep_homopolymer_lengths && is_hp
+                                      && s_bases.size() >= 6)
+                                         ? std::min(options.min_gain, hp_need)
+                                         : (compound_hp ? std::min(options.min_gain, 1.0)
+                                                        : options.min_gain);
+            if (gain < need_gain) {
+                continue;
+            }
+            found.strands[strand].consensus = std::move(*cand[strand]);
+        }
+        if (!options.consensus.keep_homopolymer_lengths && hp_model != nullptr
+            && use_phased && found.treats()
+            && found.strands[0].reads >= 6 && found.strands[1].reads >= 6) {
+            tl_phased_hp_strands = std::array<string, 2>{
+                found.strands[0].consensus ? *found.strands[0].consensus : win_called[0],
+                found.strands[1].consensus ? *found.strands[1].consensus : win_called[1]};
+        }
+        if (!options.consensus.keep_homopolymer_lengths && hp_model != nullptr
+            && effective_run.members.size() == 1 && !effective_run.extended()
+            && found.treats() && first_site.alleles.walks.size() >= 2) {
+            const std::array<string, 2> chosen = {
+                found.strands[0].consensus ? *found.strands[0].consensus : win_called[0],
+                found.strands[1].consensus ? *found.strands[1].consensus : win_called[1]
+            };
+            const std::array<int, 2> allele_idx =
+                match_panel_genotype(*parts.graph, first_site, orig_start, orig_end, chosen);
+            const bool changes_length =
+                (chosen[0].size() != win_called[0].size())
+                || (chosen[1].size() != win_called[1].size());
+            if (allele_idx[0] >= 0 && allele_idx[1] >= 0 && changes_length) {
+                vector<int> gt = {allele_idx[0], allele_idx[1]};
+                if (!use_phased && gt[0] > gt[1]) {
+                    std::swap(gt[0], gt[1]);
+                }
+                found.homopolymer_genotype = std::move(gt);
+            }
+        }
+        if (!options.consensus.keep_homopolymer_lengths && hp_model != nullptr
+            && use_phased && !found.treats() && !found.homopolymer_genotype
+            && effective_run.members.size() == 1 && effective_run.extended()
+            && first_site.ploidy == 2 && first_site.alleles.walks.size() >= 2
+            && cand[0] && cand[1] && *cand[0] == win_called[0] && *cand[1] == win_called[1]
+            && win_called[0].size() != win_called[1].size()
+            && found.strands[0].reads >= 10 && found.strands[1].reads >= 10) {
+            if (const LinkageCollector::PhaseCall* phase =
+                    parts.phase_table->rendered(first_site.record_key);
+                phase != nullptr && phase->ploidy == 2
+                && phase->trav_first != phase->trav_second
+                && phase->trav_first >= 0 && phase->trav_second >= 0) {
+                found.homopolymer_genotype = vector<int>{phase->trav_first, phase->trav_second};
+            }
+        }
+    }
+}
+
+ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
+                                                             const AlleleSplicer& splicer,
+                                                             const vector<StagedSite*>& snarls,
+                                                             const Run& run,
+                                                             Run* effective_run_out,
+                                                             bool widen) const {
+    RunFinding found;
+    Run effective_run = run;
+    // What each strand is called as across the run: its called sequence at each member, with
+    // the junctions between them.
+    string called[2];
+    bool crosses[2] = {true, true};
+    ProposalStep::spell_called(parts, splicer, snarls, run, called, crosses);
+    if (!crosses[0] && !crosses[1]) {
+        return found;
+    }
+    for (int strand = 0; strand < 2; ++strand) {
+        if (crosses[strand] && called[strand].size() > max_bases) {
+            found.over_cap = true;
+            return found;
+        }
+    }
+    const StagedSite& first_site = *snarls[run.members.front()];
+    const StagedSite& last_site = *snarls[run.members.back()];
+    const handle_t orig_start = parts.sites->get_site_start(first_site.net);
+    const handle_t orig_end = parts.sites->get_site_end(last_site.net);
+
+    string win_called[2] = {called[0], called[1]};
+    size_t read_count = 0;
+    const bool handled_direct_hp = try_direct_hp_consensus(
+        parts, splicer, snarls, run, called, crosses, orig_start, orig_end, read_count, found);
+
     if (!handled_direct_hp) {
     const bool use_plegma_diploid =
         options.consensus.method == ConsensusMethod::plegma && have_plegma()
@@ -2369,296 +2489,10 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
     win_called[1] = use_ext ? (ext.left_seq + called[1] + ext.right_seq) : called[1];
 
     if (use_plegma_diploid) {
-        bool phased_ok = false;
-        const vector<int> strand_of = strands_of(parts, snarls, run, reads, crosses, &phased_ok);
-        const size_t want_flank = std::max<size_t>(options.consensus.plegma_flank, 64);
-        const string win_before =
-            linear_flank_before(*parts.graph, use_ext ? ext.ext_start : orig_start, want_flank);
-        const string win_after =
-            linear_flank_after(*parts.graph, use_ext ? ext.ext_end : orig_end, want_flank);
-        const string flank_l = tail_flank(win_before, options.consensus.plegma_flank);
-        const string flank_r = head_flank(win_after, options.consensus.plegma_flank);
-
-        vector<string> read_bases;
-        vector<bool> read_rev;
-        vector<int> read_hap;
-        read_bases.reserve(reads.size());
-        read_rev.reserve(reads.size());
-        read_hap.reserve(reads.size());
-        for (size_t r = 0; r < reads.size(); ++r) {
-            if (reads[r].length > max_bases) {
-                found.long_reads.note(0, reads[r].length, max_bases);
-                continue;
-            }
-            read_bases.push_back(reads[r].bases);
-            read_rev.push_back(reads[r].is_reverse);
-            read_hap.push_back(strand_of[r]);
-        }
-
-        const AlleleLikelihoodCalculator& calculator = parts.genotyper->calculator();
-        if (!read_bases.empty()) {
-            const float min_freq = options.consensus.keep_homopolymer_lengths ? 0.25f : 0.18f;
-            auto has_hp5 = [](const string& a, const string& b, const string& c) -> bool {
-                char prev = 0;
-                int run_len = 0;
-                for (const string* part : {&a, &b, &c}) {
-                    for (char ch : *part) {
-                        const char u = fast_upper(ch);
-                        if (u == prev && (u == 'A' || u == 'C' || u == 'G' || u == 'T')) {
-                            if (++run_len >= 5) {
-                                return true;
-                            }
-                        } else {
-                            prev = u;
-                            run_len = 1;
-                        }
-                    }
-                }
-                return false;
-            };
-            bool unanimous_called = false;
-            size_t unan_support[2] = {0, 0};
-            if (phased_ok
-                && (options.consensus.keep_homopolymer_lengths
-                    || options.consensus.hp_model == nullptr
-                    || (!has_hp5(flank_l, win_called[0], flank_r)
-                        && !has_hp5(flank_l, win_called[1], flank_r)))) {
-                unanimous_called = true;
-                for (size_t ri = 0; ri < read_bases.size(); ++ri) {
-                    const int h = read_hap[ri];
-                    if ((h != 0 && h != 1) || read_bases[ri] != win_called[h]) {
-                        unanimous_called = false;
-                        break;
-                    }
-                    ++unan_support[h];
-                }
-                if (unan_support[0] == 0 || unan_support[1] == 0) {
-                    unanimous_called = false;
-                }
-            }
-            PlegmaDiploidResult res;
-            if (unanimous_called) {
-                res.strand[0] = win_called[0];
-                res.strand[1] = win_called[1];
-                res.read_cluster = read_hap;
-            } else {
-                res = phased_ok
-                          ? plegma_phased_consensus_vg(read_bases, read_hap, read_rev, flank_l,
-                                                       flank_r, options.consensus.max_reads,
-                                                       options.consensus.hp_model.get())
-                          : plegma_clustered_consensus_vg(
-                                read_bases, read_rev, flank_l, flank_r,
-                                options.consensus.max_reads, options.consensus.hp_model.get(), 2,
-                                min_freq);
-            }
-            bool use_phased = phased_ok;
-            // HiFi-only port of pgphaseMojo's msa_passes.mojo:_collapsed_non_hp_het fallback:
-            // when phased consensus returns empty/single-part, or collapses a non-homopolymer
-            // heterozygous locus to a single sequence S despite heterozygous read support (also
-            // catching scrambled-phase collapses where S != win_called, guarded against 1-2 bp
-            // STR stutter splits), try unphased clustering with the _uneven check.
-            // Collapsed non-HP het fallback stays HiFi-only (neutral/slightly noisy on ONT).
-            if (use_phased && !options.consensus.keep_homopolymer_lengths) {
-                const bool phased_empty = !res.strand[0] && !res.strand[1];
-                const bool phased_single = res.strand[0].has_value() != res.strand[1].has_value();
-                const bool phased_collapsed_called =
-                    res.strand[0] && res.strand[1] && *res.strand[0] == *res.strand[1]
-                    && win_called[0] == win_called[1] && *res.strand[0] == win_called[0]
-                    && collapsed_non_hp_het_reads(read_bases, win_called[0], flank_l, flank_r,
-                                                  (double)min_freq, 10);
-                const bool phased_collapsed_het =
-                    phased_collapsed_called
-                    || (res.strand[0] && res.strand[1] && *res.strand[0] == *res.strand[1]
-                        && collapsed_non_hp_het_reads(read_bases, *res.strand[0], flank_l, flank_r,
-                                                      (double)min_freq, 10));
-                if (phased_empty || phased_single || phased_collapsed_het) {
-                    PlegmaDiploidResult cl = plegma_clustered_consensus_vg(
-                        read_bases, read_rev, flank_l, flank_r, options.consensus.max_reads,
-                        options.consensus.hp_model.get(), 2, min_freq);
-                    if (cl.strand[0] && cl.strand[1]) {
-                        size_t c0 = 0;
-                        size_t c1 = 0;
-                        for (int c : cl.read_cluster) {
-                            if (c == 0) {
-                                ++c0;
-                            } else if (c == 1) {
-                                ++c1;
-                            }
-                        }
-                        const bool allow_collapsed_override =
-                            !phased_collapsed_het
-                            || collapsed_phased_override_allowed(phased_collapsed_called,
-                                                                 *cl.strand[0], *cl.strand[1]);
-                        if (uneven_cluster_split(c0, c1)) {
-                            cl = plegma_clustered_consensus_vg(
-                                read_bases, read_rev, flank_l, flank_r,
-                                options.consensus.max_reads, options.consensus.hp_model.get(), 1,
-                                min_freq);
-                        } else if (*cl.strand[0] != *cl.strand[1] && allow_collapsed_override
-                                   && !suppress_unphased_het_cluster(c0, read_bases.size())
-                                   && !suppress_unphased_het_cluster(c1, read_bases.size())) {
-                            res = std::move(cl);
-                            use_phased = false;
-                        }
-                    }
-                    if (use_phased && phased_empty && cl.strand[0]) {
-                        res = std::move(cl);
-                        use_phased = false;
-                    }
-                }
-            }
-            // Port of pgphaseMojo's msa.mojo:_uneven: when unphased clustering returns 2
-            // clusters with P(Bin(a+b, 0.5) >= max(a, b)) < 0.01, re-run with max_clusters=1
-            // so spurious minor error clusters cannot produce false hets.
-            if (!phased_ok && res.strand[0] && res.strand[1]) {
-                size_t c0 = 0;
-                size_t c1 = 0;
-                for (int c : res.read_cluster) {
-                    if (c == 0) {
-                        ++c0;
-                    } else if (c == 1) {
-                        ++c1;
-                    }
-                }
-                if (uneven_cluster_split(c0, c1)) {
-                    res = plegma_clustered_consensus_vg(
-                        read_bases, read_rev, flank_l, flank_r, options.consensus.max_reads,
-                        options.consensus.hp_model.get(), 1, min_freq);
-                }
-            }
-            // Match returned consensus part(s) to strands 0 and 1.
-            optional<string> cand[2];
-            int part_for_strand[2] = {-1, -1};
-            if (use_phased) {
-                cand[0] = res.strand[0];
-                cand[1] = res.strand[1];
-                part_for_strand[0] = 0;
-                part_for_strand[1] = 1;
-            } else if (res.strand[0] && res.strand[1]) {
-                auto len_diff = [](const string& a, const string& b) {
-                    return a.size() > b.size() ? a.size() - b.size() : b.size() - a.size();
-                };
-                const size_t d_straight = len_diff(*res.strand[0], win_called[0])
-                                          + len_diff(*res.strand[1], win_called[1]);
-                const size_t d_swap = len_diff(*res.strand[0], win_called[1])
-                                      + len_diff(*res.strand[1], win_called[0]);
-                const bool swap = d_swap < d_straight;
-                part_for_strand[0] = swap ? 1 : 0;
-                part_for_strand[1] = swap ? 0 : 1;
-                cand[0] = res.strand[part_for_strand[0]];
-                cand[1] = res.strand[part_for_strand[1]];
-            } else if (res.strand[0]) {
-                cand[0] = res.strand[0];
-                cand[1] = res.strand[0];
-                part_for_strand[0] = 0;
-                part_for_strand[1] = 0;
-            }
-
-            for (int strand = 0; strand < 2; ++strand) {
-                vector<string> s_bases;
-                vector<bool> s_rev;
-                for (size_t i = 0; i < read_bases.size(); ++i) {
-                    const bool take = use_phased ? (read_hap[i] == strand)
-                                                : (!res.strand[1]
-                                                   || res.read_cluster[i] == part_for_strand[strand]);
-                    if (take) {
-                        s_bases.push_back(read_bases[i]);
-                        s_rev.push_back(read_rev[i]);
-                    }
-                }
-                found.strands[strand].reads = s_bases.size();
-                // Port of pgphaseMojo's msa_genotypes.mojo min-AF floor: suppress an unphased
-                // het consensus allele supported by < 15% of total spanning reads when depth >= 12.
-                if (!use_phased && res.strand[1]
-                    && suppress_unphased_het_cluster(s_bases.size(), read_bases.size())) {
-                    continue;
-                }
-                if (cand[strand] && options.consensus.keep_homopolymer_lengths
-                    && options.consensus.homopolymer_min_run > 0) {
-                    cand[strand] = apply_keep_hp(*cand[strand], win_called[strand],
-                                                 options.consensus, win_before, win_after);
-                }
-                if (!cand[strand] || *cand[strand] == win_called[strand]
-                    || clamp * (double)s_bases.size() < options.min_gain) {
-                    continue;
-                }
-                found.strands[strand].candidate = true;
-                bool is_hp = false;
-                const double gain = score_candidate_gain(calculator, s_bases, s_rev,
-                                                         win_called[strand], *cand[strand],
-                                                         win_before, win_after, &is_hp);
-                const double hp_need = (use_phased && hp_model != nullptr) ? 0.2 : 2.0;
-                const bool compound_hp =
-                    !options.consensus.keep_homopolymer_lengths && !is_hp
-                    && use_phased && hp_model != nullptr && s_bases.size() >= 6
-                    && (has_homopolymer_run(win_called[strand], 6)
-                        || has_homopolymer_run(*cand[strand], 6));
-                const double need_gain = (!options.consensus.keep_homopolymer_lengths && is_hp
-                                          && s_bases.size() >= 6)
-                                             ? std::min(options.min_gain, hp_need)
-                                             : (compound_hp ? std::min(options.min_gain, 1.0)
-                                                            : options.min_gain);
-                if (gain < need_gain) {
-                    continue;
-                }
-                found.strands[strand].consensus = std::move(*cand[strand]);
-            }
-            if (!options.consensus.keep_homopolymer_lengths && hp_model != nullptr
-                && use_phased && found.treats()
-                && found.strands[0].reads >= 6 && found.strands[1].reads >= 6) {
-                tl_phased_hp_strands = std::array<string, 2>{
-                    found.strands[0].consensus ? *found.strands[0].consensus : win_called[0],
-                    found.strands[1].consensus ? *found.strands[1].consensus : win_called[1]};
-            }
-            if (!options.consensus.keep_homopolymer_lengths && hp_model != nullptr
-                && effective_run.members.size() == 1 && !effective_run.extended()
-                && found.treats() && first_site.alleles.walks.size() >= 2) {
-                const string chosen[2] = {
-                    found.strands[0].consensus ? *found.strands[0].consensus : win_called[0],
-                    found.strands[1].consensus ? *found.strands[1].consensus : win_called[1]
-                };
-                const size_t bl = parts.graph->get_length(orig_start);
-                const size_t al = parts.graph->get_length(orig_end);
-                int allele_idx[2] = {-1, -1};
-                for (size_t a = 0; a < first_site.alleles.walks.size(); ++a) {
-                    const optional<string> spelled =
-                        bases_between(first_site.alleles.sequence(*parts.graph, a), bl, al);
-                    if (!spelled) {
-                        continue;
-                    }
-                    for (int s = 0; s < 2; ++s) {
-                        if (allele_idx[s] < 0 && *spelled == chosen[s]) {
-                            allele_idx[s] = (int)a;
-                        }
-                    }
-                }
-                const bool changes_length =
-                    (chosen[0].size() != win_called[0].size())
-                    || (chosen[1].size() != win_called[1].size());
-                if (allele_idx[0] >= 0 && allele_idx[1] >= 0 && changes_length) {
-                    vector<int> gt = {allele_idx[0], allele_idx[1]};
-                    if (!use_phased && gt[0] > gt[1]) {
-                        std::swap(gt[0], gt[1]);
-                    }
-                    found.homopolymer_genotype = std::move(gt);
-                }
-            }
-            if (!options.consensus.keep_homopolymer_lengths && hp_model != nullptr
-                && use_phased && !found.treats() && !found.homopolymer_genotype
-                && effective_run.members.size() == 1 && effective_run.extended()
-                && first_site.ploidy == 2 && first_site.alleles.walks.size() >= 2
-                && cand[0] && cand[1] && *cand[0] == win_called[0] && *cand[1] == win_called[1]
-                && win_called[0].size() != win_called[1].size()
-                && found.strands[0].reads >= 10 && found.strands[1].reads >= 10) {
-                if (const LinkageCollector::PhaseCall* phase =
-                        parts.phase_table->rendered(first_site.record_key);
-                    phase != nullptr && phase->ploidy == 2
-                    && phase->trav_first != phase->trav_second
-                    && phase->trav_first >= 0 && phase->trav_second >= 0) {
-                    found.homopolymer_genotype = vector<int>{phase->trav_first, phase->trav_second};
-                }
-            }
-        }
+        run_plegma_diploid_consensus(parts, snarls, run, effective_run, orig_start, orig_end,
+                                     use_ext ? ext.ext_start : orig_start,
+                                     use_ext ? ext.ext_end : orig_end,
+                                     crosses, win_called, reads, found);
     } else {
         const vector<int> strand_of = strands_of(parts, snarls, run, reads, crosses);
         const string fb = linear_flank_before(*parts.graph, orig_start, 64);

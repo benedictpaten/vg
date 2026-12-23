@@ -283,6 +283,31 @@ int64_t MultiPassCaller::StagedSiteEmitter::phase(const CalledSite& site,
                                         trav_to_allele, gt);
 }
 
+static void warn_vcf_line_too_long(vcflib::Variant& line) {
+    stringstream text;
+    text << line;
+    count_limit(Limit::vcf_line, 0, text.str().size(),
+                (size_t)SortedVCFWriter::max_vcf_line_length);
+    cerr << "Warning [vg call]: Skipping variant at " << line.sequenceName << ":"
+         << line.position << " with ID=" << line.id
+         << " because its line length of " << text.str().length()
+         << " exceeds vg's limit of " << SortedVCFWriter::max_vcf_line_length
+         << endl;
+}
+
+template <typename KeySet>
+static void record_non_op_indels(const vcflib::Variant& line, std::mutex& mu, KeySet& keys) {
+    if (line.infoFlags.count("OP") != 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    for (const string& alt : line.alt) {
+        if (line.ref.size() != alt.size()) {
+            keys.insert({line.sequenceName, line.position, line.ref, alt});
+        }
+    }
+}
+
 int MultiPassCaller::StagedSiteEmitter::write_blocks(const PathPositionHandleGraph& graph,
                                                      const CalledSite& site,
                                                      const SiteRecord& record) {
@@ -312,27 +337,12 @@ int MultiPassCaller::StagedSiteEmitter::write_blocks(const PathPositionHandleGra
                     }
                 }
                 const bool added = output.add_variant(line, cut, false, &order);
-                if (added && caller.off_panel_indel_min_qual > 0.0
-                    && line.infoFlags.count("OP") == 0) {
-                    std::lock_guard<std::mutex> lock(caller.op_dedup_mutex);
-                    for (const string& alt : line.alt) {
-                        if (line.ref.size() != alt.size()) {
-                            caller.emitted_non_op_keys.insert(
-                                VariantKey{line.sequenceName, line.position, line.ref, alt});
-                        }
-                    }
+                if (added && caller.off_panel_indel_min_qual > 0.0) {
+                    record_non_op_indels(line, caller.op_dedup_mutex, caller.emitted_non_op_keys);
                 }
                 if (!added) {
                     // The writer refuses a line longer than it holds.
-                    stringstream text;
-                    text << line;
-                    count_limit(Limit::vcf_line, 0, text.str().size(),
-                                (size_t)SortedVCFWriter::max_vcf_line_length);
-                    cerr << "Warning [vg call]: Skipping variant at " << line.sequenceName << ":"
-                         << line.position << " with ID=" << line.id
-                         << " because its line length of " << text.str().length()
-                         << " exceeds vg's limit of " << SortedVCFWriter::max_vcf_line_length
-                         << endl;
+                    warn_vcf_line_too_long(line);
                 }
                 return added;
             },
@@ -355,16 +365,8 @@ bool MultiPassCaller::StagedSiteEmitter::withholds_record(const CalledSite& site
 void MultiPassCaller::StagedSiteEmitter::finish_record(const CalledSite& site, SiteRecord& record) {
     caller.finish_moved_record(record.variant);
     caller.add_fill_field(caller.rendered_site(site), record);
-    if (caller.off_panel_indel_min_qual > 0.0 && !caller.withholds_lines(caller.rendered_site(site))
-        && record.variant.infoFlags.count("OP") == 0) {
-        std::lock_guard<std::mutex> lock(caller.op_dedup_mutex);
-        for (const string& alt : record.variant.alt) {
-            if (record.variant.ref.size() != alt.size()) {
-                caller.emitted_non_op_keys.insert(
-                    VariantKey{record.variant.sequenceName, record.variant.position,
-                               record.variant.ref, alt});
-            }
-        }
+    if (caller.off_panel_indel_min_qual > 0.0 && !caller.withholds_lines(caller.rendered_site(site))) {
+        record_non_op_indels(record.variant, caller.op_dedup_mutex, caller.emitted_non_op_keys);
     }
 }
 
@@ -1535,15 +1537,7 @@ void MultiPassCaller::render_retained_records() {
             }
             const bool added = output.add_variant(rec.line, rec.cut, false, &rec.order);
             if (!added) {
-                stringstream text;
-                text << rec.line;
-                count_limit(Limit::vcf_line, 0, text.str().size(),
-                            (size_t)SortedVCFWriter::max_vcf_line_length);
-                cerr << "Warning [vg call]: Skipping variant at " << rec.line.sequenceName << ":"
-                     << rec.line.position << " with ID=" << rec.line.id
-                     << " because its line length of " << text.str().length()
-                     << " exceeds vg's limit of " << SortedVCFWriter::max_vcf_line_length
-                     << endl;
+                warn_vcf_line_too_long(rec.line);
             }
         }
         if (op_dup_suppressed > 0) {

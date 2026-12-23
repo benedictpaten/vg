@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace vg {
@@ -42,17 +43,15 @@ bool have_plegma();
 double binomial_upper_tail_half(size_t a, size_t b);
 
 /// Whether two unphased cluster counts `a` and `b` are too uneven to represent two haplotypes
-/// (P(Bin(a + b, 0.5) >= max(a, b)) < 0.01, matching pgphaseMojo's `msa.mojo:_uneven`).
+/// (exact binomial upper-tail p-value P(Bin(a + b, 0.5) >= max(a, b)) < 0.01).
 bool uneven_cluster_split(size_t a, size_t b);
 
 /// Whether `seq` holds a homopolymer run of >= 6 identical ACGT bases (5 adjacent equal pairs)
-/// between its `flank`-bp ends, for a region of at most 50 bases between flanks (matching
-/// pgphaseMojo's `msa.mojo:_is_homopolymer`).
+/// between its `flank`-bp ends, for a region of at most 50 bases between flanks.
 bool is_homopolymer_region(const string& seq, size_t flank = 10);
 
 /// Whether a collapsed single-allele consensus over a non-homopolymer region still has
-/// heterozygous read support (`disagree >= 2` and `disagree >= min_af * reads.size()`, matching
-/// pgphaseMojo's `msa_passes.mojo:_collapsed_non_hp_het`).
+/// heterozygous read support (`disagree >= 2` and `disagree >= min_af * reads.size()`).
 bool collapsed_non_hp_het_reads(const vector<string>& reads, const string& called,
                                 const string& flank_left, const string& flank_right,
                                 double min_af, size_t hp_flank = 10);
@@ -67,8 +66,14 @@ bool collapsed_phased_override_allowed(bool matched_called, const string& cand0,
 /// Whether `seq` contains a homopolymer run of at least `min_len` identical ACGT bases.
 bool has_homopolymer_run(const string& seq, size_t min_len = 6);
 
-/// Default plegma POA scoring constants matching pgphaseMojo's `msa.mojo:_options` /
-/// `pairwise.mojo` (MATCH=2, MISMATCH=6, GAP_OPEN1=6, GAP_EXT1=2, GAP_OPEN2=24, GAP_EXT2=1).
+/// Whether the concatenation `before + mid + after` contains a homopolymer run of at least
+/// `min_len` identical ACGT bases without allocating a combined string.
+bool has_homopolymer_run_parts(std::string_view before, std::string_view mid,
+                               std::string_view after, size_t min_len = 6,
+                               bool case_insensitive = true);
+
+/// Default plegma two-piece affine POA scoring constants
+/// (MATCH=2, MISMATCH=6, GAP_OPEN1=6, GAP_EXT1=2, GAP_OPEN2=24, GAP_EXT2=1).
 inline constexpr int32_t PLEGMA_VG_MATCH = 2;
 inline constexpr int32_t PLEGMA_VG_MISMATCH = 6;
 inline constexpr int32_t PLEGMA_VG_GAP_OPEN1 = 6;

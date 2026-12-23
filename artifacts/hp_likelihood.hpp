@@ -40,8 +40,8 @@ int hp_flank_code(char c);
  *
  *   base,strand,left,right,n,m,count,probability,logProbabilityDb
  *
- * Stores natural-log emission probabilities ln P(m | n, base, strand, left, right), matching
- * `plegma/homopolymer.mojo` lookup and flank fallback semantics.
+ * Stores natural-log emission probabilities ln P(m | n, base, strand, left, right) with
+ * `(left, right)` -> `(*, *)` flank fallback.
  */
 class HomopolymerModel {
 public:
@@ -226,25 +226,6 @@ double hp_alignment_nats_delta(const string& allele, const string& read,
                                const HomopolymerModel& model, double log_base,
                                int32_t match_score, const StringAlignerParams& aligner,
                                double insertion_gap_nats);
-
-/**
- * Polish embedded homopolymer runs (`run_len >= min_run_len`, default 8 bp) inside a candidate
- * haplotype sequence using per-strand `HomopolymerModel` maximum-likelihood run-length scoring.
- *
- * For each run fully contained in `candidate`, anchors reads against `before_flank + candidate +
- * after_flank` using up to `anchor_len` bases on each side, scores candidate lengths by summing
- * per-strand `ln P(m | n, base, left, right, strand)`, and replaces the run when the ML length
- * beats the current length by at least `min_gain_nats`.
- *
- * Returns the polished sequence (unchanged if no run passes `min_gain_nats`).
- */
-string polish_embedded_homopolymers(const string& candidate, const string& before_flank,
-                                    const string& after_flank, const vector<string>& read_seqs,
-                                    const vector<bool>& read_is_reverse,
-                                    const HomopolymerModel& model,
-                                    double min_gain_nats = 2.5,
-                                    size_t min_run_len = 8,
-                                    size_t anchor_len = 4);
 
 }  // namespace vg
 

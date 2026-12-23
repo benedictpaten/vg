@@ -2023,10 +2023,10 @@ TEST_CASE("read consensus allows bounded STR stop at adjacent snarl bound", "[re
     REQUIRE(found_cr);
 }
 
-TEST_CASE("binomial_upper_tail_half and uneven_cluster_split match msa.mojo:_uneven",
+TEST_CASE("binomial_upper_tail_half and uneven_cluster_split reject skewed splits",
           "[read_consensus][read_consensus_step]") {
     REQUIRE(binomial_upper_tail_half(0, 0) == 1.0);
-    // 43 vs 7 (pgphaseMojo docstring example): P(Bin(50, 0.5) >= 43) < 0.01.
+    // 43 vs 7: P(Bin(50, 0.5) >= 43) < 0.01.
     REQUIRE(binomial_upper_tail_half(43, 7) < 1e-6);
     REQUIRE(uneven_cluster_split(43, 7));
     REQUIRE(uneven_cluster_split(7, 43));

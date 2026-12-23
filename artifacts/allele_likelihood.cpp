@@ -2423,6 +2423,16 @@ GraphAlignedAlleleLikelihoodCalculator::SequenceAlleles::SequenceAlleles(
     aligned = true;
 }
 
+namespace {
+
+inline void upper_inplace(string& s) {
+    for (char& b : s) {
+        b = (char)toupper((unsigned char)b);
+    }
+}
+
+}  // namespace
+
 void GraphAlignedAlleleLikelihoodCalculator::SequenceAlleles::widen_flanks(
     const HandleGraph& graph, const MaterializedSite& site,
     size_t new_start_flank, size_t new_end_flank) {
@@ -2436,12 +2446,8 @@ void GraphAlignedAlleleLikelihoodCalculator::SequenceAlleles::widen_flanks(
     }
     string prefix = sf > 0 ? graph.get_sequence(site.start).substr(start_len - sf, sf) : string();
     string suffix = ef > 0 ? graph.get_sequence(site.end).substr(0, ef) : string();
-    for (char& b : prefix) {
-        b = (char)toupper((unsigned char)b);
-    }
-    for (char& b : suffix) {
-        b = (char)toupper((unsigned char)b);
-    }
+    upper_inplace(prefix);
+    upper_inplace(suffix);
     for (string& inner : interiors) {
         const size_t core_len = inner.size() - start_flank - end_flank;
         inner = prefix + inner.substr(start_flank, core_len) + suffix;
@@ -2451,6 +2457,66 @@ void GraphAlignedAlleleLikelihoodCalculator::SequenceAlleles::widen_flanks(
 }
 
 namespace {
+
+void collect_hp_extra_nodes(const HandleGraph& graph, const GraphHomopolymerSite& hp_site,
+                            NodeSet& out) {
+    if (!hp_site.active() || !hp_site.extended()) {
+        return;
+    }
+    for (size_t i = 0; i + 1 < hp_site.left_chain.size(); ++i) {
+        out.insert(graph.get_id(hp_site.left_chain[i]));
+    }
+    for (size_t i = 1; i < hp_site.right_chain.size(); ++i) {
+        out.insert(graph.get_id(hp_site.right_chain[i]));
+    }
+}
+
+optional<int> measure_hp_read(const HandleGraph& graph, const GraphHomopolymerSite& hp_site,
+                              const Alignment& aln, const Mapping* first_map,
+                              const Mapping* last_map, size_t first_off, size_t last_off,
+                              size_t from, size_t to) {
+    if (hp_site.extended()) {
+        return measure_graph_homopolymer_read(graph, hp_site, aln, first_map, last_map, first_off,
+                                              last_off, from, to);
+    }
+    return measure_pure_homopolymer_read(hp_site.hp, aln.sequence().substr(from, to - from));
+}
+
+void build_effective_flanks(const string& before_flank, const string& after_flank,
+                            const string& ref_interior, size_t start_trim, size_t end_trim,
+                            string& eff_before, string& eff_after) {
+    const size_t s0 = ref_interior.size();
+    const size_t pre_take = std::min(start_trim, s0);
+    const size_t suf_take = std::min(end_trim, s0);
+    eff_before.reserve(before_flank.size() + pre_take);
+    eff_before.append(before_flank);
+    eff_before.append(ref_interior, 0, pre_take);
+    eff_after.reserve(suf_take + after_flank.size());
+    eff_after.append(ref_interior, s0 - suf_take, suf_take);
+    eff_after.append(after_flank);
+}
+
+size_t required_flank_support(const vector<size_t>& counts, size_t min_support) {
+    size_t cum = 0;
+    for (size_t req = counts.size(); req > 1; --req) {
+        cum += counts[req - 1];
+        if (cum >= min_support) {
+            return req - 1;
+        }
+    }
+    return 0;
+}
+
+string boundary_indel_seq(const Edit& edit, const string& rseq, const string& node_seq,
+                          size_t npos, size_t rpos, size_t fl, size_t tl) {
+    if (fl != 0) {
+        return node_seq.substr(npos, fl);
+    }
+    string seq = !edit.sequence().empty() ? edit.sequence()
+                                          : (rpos + tl <= rseq.size() ? rseq.substr(rpos, tl) : string());
+    upper_inplace(seq);
+    return seq;
+}
 
 /// Return true if `a` and `b` are cyclic rotations of each other (same length > 0).
 bool is_cyclic_rotation(const string& a, const string& b) {
@@ -2669,6 +2735,17 @@ GraphAlignedAlleleLikelihoodCalculator::spanned_bases(
         }
     };
 
+    auto score_edit = [&](const Edit& edit, size_t rpos, size_t from_len, size_t to_len) {
+        if (from_len == to_len) {
+            score_edit_slice(rpos, to_len, edit.sequence().empty());
+        } else if (from_len > to_len) {
+            score += read_scorer.score_gap(from_len - to_len);
+        } else {
+            score += read_scorer.score_gap(to_len - from_len);
+            nats += params.insertion_gap_nats;
+        }
+    };
+
     if (start_flank == 0) {
         score += score_shared_node(aln, first, read_scorer, nats);
         from = first.read_offset + first.read_length;
@@ -2704,14 +2781,7 @@ GraphAlignedAlleleLikelihoodCalculator::spanned_bases(
                     break;
                 }
                 if (node_pos + from_len <= start_split) {
-                    if (from_len == to_len) {
-                        score_edit_slice(read_pos, to_len, edit.sequence().empty());
-                    } else if (from_len > to_len) {
-                        score += read_scorer.score_gap(from_len - to_len);
-                    } else {
-                        score += read_scorer.score_gap(to_len - from_len);
-                        nats += params.insertion_gap_nats;
-                    }
+                    score_edit(edit, read_pos, from_len, to_len);
                     read_pos += to_len;
                     node_pos += from_len;
                 } else if (from_len == to_len) {
@@ -2783,14 +2853,7 @@ GraphAlignedAlleleLikelihoodCalculator::spanned_bases(
                 to = read_pos;
                 split_found = true;
             }
-            if (from_len == to_len) {
-                score_edit_slice(read_pos, to_len, edit.sequence().empty());
-            } else if (from_len > to_len) {
-                score += read_scorer.score_gap(from_len - to_len);
-            } else {
-                score += read_scorer.score_gap(to_len - from_len);
-                nats += params.insertion_gap_nats;
-            }
+            score_edit(edit, read_pos, from_len, to_len);
             read_pos += to_len;
             node_pos += from_len;
         }
@@ -2850,15 +2913,9 @@ bool GraphAlignedAlleleLikelihoodCalculator::score_spanned(const SpannedBases& s
         }
     }
     if (use_hp && trimmed) {
-        const size_t s0 = sequences.interiors[0].size();
-        const size_t pre_take = std::min(spanned.start_trim, s0);
-        const size_t suf_take = std::min(spanned.end_trim, s0);
-        eff_before.reserve(sequences.before_flank.size() + pre_take);
-        eff_before.append(sequences.before_flank);
-        eff_before.append(sequences.interiors[0], 0, pre_take);
-        eff_after.reserve(suf_take + sequences.after_flank.size());
-        eff_after.append(sequences.interiors[0], s0 - suf_take, suf_take);
-        eff_after.append(sequences.after_flank);
+        build_effective_flanks(sequences.before_flank, sequences.after_flank,
+                               sequences.interiors[0], spanned.start_trim, spanned.end_trim,
+                               eff_before, eff_after);
     }
     vector<double> aligned(row.size());
     double best = -numeric_limits<double>::infinity();
@@ -3677,14 +3734,7 @@ GraphAlignedAlleleLikelihoodCalculator::homopolymer_observations(
     bounds.set(graph, site);
 
     NodeSet hp_extra_nodes;
-    if (hp_site.extended()) {
-        for (size_t i = 0; i + 1 < hp_site.left_chain.size(); ++i) {
-            hp_extra_nodes.insert(graph.get_id(hp_site.left_chain[i]));
-        }
-        for (size_t i = 1; i < hp_site.right_chain.size(); ++i) {
-            hp_extra_nodes.insert(graph.get_id(hp_site.right_chain[i]));
-        }
-    }
+    collect_hp_extra_nodes(graph, hp_site, hp_extra_nodes);
     const NodeSet* hp_extra_ptr =
         hp_extra_nodes.empty() ? nullptr : &hp_extra_nodes;
 
@@ -3701,15 +3751,9 @@ GraphAlignedAlleleLikelihoodCalculator::homopolymer_observations(
         if (from > to || to > aln->sequence().size()) {
             return;
         }
-        optional<int> obs_m;
-        if (hp_site.extended()) {
-            obs_m = measure_graph_homopolymer_read(
-                graph, hp_site, *aln, read_steps.front().mapping, read_steps.back().mapping,
-                read_steps.front().read_offset, read_steps.back().read_offset, from, to);
-        } else {
-            obs_m = measure_pure_homopolymer_read(
-                hp_site.hp, aln->sequence().substr(from, to - from));
-        }
+        const optional<int> obs_m = measure_hp_read(
+            graph, hp_site, *aln, read_steps.front().mapping, read_steps.back().mapping,
+            read_steps.front().read_offset, read_steps.back().read_offset, from, to);
         if (obs_m.has_value()) {
             const int strand = (aln == &flipped) ? HP_STRAND_REV : HP_STRAND_FWD;
             out.push_back(HpReadObs{read.aln->name(), *obs_m, strand});
@@ -3789,14 +3833,7 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
         if (ok) {
             hp_site = detect_graph_homopolymer_site(graph, site.start, site.end, interiors,
                                                     *params.hp_model);
-            if (hp_site.active() && hp_site.extended()) {
-                for (size_t i = 0; i + 1 < hp_site.left_chain.size(); ++i) {
-                    hp_extra_nodes.insert(graph.get_id(hp_site.left_chain[i]));
-                }
-                for (size_t i = 1; i < hp_site.right_chain.size(); ++i) {
-                    hp_extra_nodes.insert(graph.get_id(hp_site.right_chain[i]));
-                }
-            }
+            collect_hp_extra_nodes(graph, hp_site, hp_extra_nodes);
         }
     }
     const NodeSet* hp_extra_ptr =
@@ -3824,13 +3861,9 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
             allele_diffs = pure_allele_indel_diffs(sequences.interiors);
             if (!allele_diffs.empty()) {
                 start_seq = graph.get_sequence(site.start);
-                for (char& b : start_seq) {
-                    b = (char)toupper((unsigned char)b);
-                }
+                upper_inplace(start_seq);
                 end_seq = graph.get_sequence(site.end);
-                for (char& b : end_seq) {
-                    b = (char)toupper((unsigned char)b);
-                }
+                upper_inplace(end_seq);
             }
         }
         auto bump_req = [](vector<size_t>& counts, size_t req) {
@@ -3869,21 +3902,9 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
                         if ((fl == 0) != (tl == 0) && npos + fl <= sequences.start_len) {
                             const size_t dist = sequences.start_len - (npos + fl);
                             if (dist <= MAX_EDGE_DIST) {
-                                string indel_seq;
-                                if (fl == 0) {
-                                    if (!edit.sequence().empty()) {
-                                        indel_seq = edit.sequence();
-                                    } else if (rpos + tl <= rseq.size()) {
-                                        indel_seq = rseq.substr(rpos, tl);
-                                    }
-                                    for (char& b : indel_seq) {
-                                        b = (char)toupper((unsigned char)b);
-                                    }
-                                } else {
-                                    indel_seq = start_seq.substr(npos, fl);
-                                }
-                                const string intervening =
-                                    start_seq.substr(npos + fl, dist);
+                                const string indel_seq =
+                                    boundary_indel_seq(edit, rseq, start_seq, npos, rpos, fl, tl);
+                                const string intervening = start_seq.substr(npos + fl, dist);
                                 const size_t rep_limit =
                                     indel_seq.size() == 1 ? 4 : std::max<size_t>(5, 2 * indel_seq.size() + 1);
                                 if (boundary_indel_matches_site(indel_seq, intervening, true,
@@ -3921,19 +3942,8 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
                         past_leading_ins = true;
                         if ((fl == 0) != (tl == 0) && npos <= MAX_EDGE_DIST
                             && npos + fl <= sequences.end_len) {
-                            string indel_seq;
-                            if (fl == 0) {
-                                if (!edit.sequence().empty()) {
-                                    indel_seq = edit.sequence();
-                                } else if (rpos + tl <= rseq.size()) {
-                                    indel_seq = rseq.substr(rpos, tl);
-                                }
-                                for (char& b : indel_seq) {
-                                    b = (char)toupper((unsigned char)b);
-                                }
-                            } else {
-                                indel_seq = end_seq.substr(npos, fl);
-                            }
+                            const string indel_seq =
+                                boundary_indel_seq(edit, rseq, end_seq, npos, rpos, fl, tl);
                             const string intervening = end_seq.substr(0, npos);
                             const size_t rep_limit =
                                 indel_seq.size() == 1 ? 4 : std::max<size_t>(5, 2 * indel_seq.size() + 1);
@@ -3954,25 +3964,9 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
                 }
             }
         });
-        size_t need_start_flank = 0;
-        size_t need_end_flank = 0;
         const size_t min_support = spanning >= 6 ? 2 : 1;
-        size_t cum = 0;
-        for (size_t req = start_req_counts.size(); req > 1; --req) {
-            cum += start_req_counts[req - 1];
-            if (cum >= min_support) {
-                need_start_flank = req - 1;
-                break;
-            }
-        }
-        cum = 0;
-        for (size_t req = end_req_counts.size(); req > 1; --req) {
-            cum += end_req_counts[req - 1];
-            if (cum >= min_support) {
-                need_end_flank = req - 1;
-                break;
-            }
-        }
+        const size_t need_start_flank = required_flank_support(start_req_counts, min_support);
+        const size_t need_end_flank = required_flank_support(end_req_counts, min_support);
         sequences.aligned = spanning * traversals.size() <= params.sequence_allele_max_alignments;
         if (!sequences.aligned) {
             count_limit(Limit::seq_alignments, spanning, spanning * traversals.size(),
@@ -4182,16 +4176,9 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
         bool hp_scored = false;
         optional<int> hp_obs_m;
         if (hp_site.active() && spans && !realigned_mapq.has_value()) {
-            if (hp_site.extended()) {
-                hp_obs_m = measure_graph_homopolymer_read(
-                    graph, hp_site, *scored_aln, read_steps.front().mapping,
-                    read_steps.back().mapping, read_steps.front().read_offset,
-                    read_steps.back().read_offset, span_from, span_to);
-            } else {
-                const string read_interior =
-                    scored_aln->sequence().substr(span_from, span_to - span_from);
-                hp_obs_m = measure_pure_homopolymer_read(hp_site.hp, read_interior);
-            }
+            hp_obs_m = measure_hp_read(
+                graph, hp_site, *scored_aln, read_steps.front().mapping, read_steps.back().mapping,
+                read_steps.front().read_offset, read_steps.back().read_offset, span_from, span_to);
             if (hp_obs_m.has_value()) {
                 for (size_t a = 0; a < row.size(); ++a) {
                     row[a] = params.hp_model->ln_prob(
@@ -4390,13 +4377,9 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
                 string eff_before;
                 string eff_after;
                 if (use_hp_loss && trimmed && !sequences.interiors.empty()) {
-                    const size_t s0 = sequences.interiors[0].size();
-                    eff_before = sequences.before_flank
-                                 + sequences.interiors[0].substr(
-                                     0, std::min(read.spanned->start_trim, s0));
-                    eff_after = sequences.interiors[0].substr(
-                                    s0 - std::min(read.spanned->end_trim, s0))
-                                + sequences.after_flank;
+                    build_effective_flanks(sequences.before_flank, sequences.after_flank,
+                                           sequences.interiors[0], read.spanned->start_trim,
+                                           read.spanned->end_trim, eff_before, eff_after);
                 }
                 const optional<double> perfect_interior = sequence_nats(
                     read.spanned->bases, read.spanned->bases, std::nullopt,

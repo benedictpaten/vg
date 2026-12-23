@@ -345,6 +345,23 @@ private:
                            const vector<StagedSite*>& snarls, const Run& run,
                            Run* effective_run_out = nullptr, bool widen = true) const;
 
+    /// Direct pure-homopolymer likelihood consensus for `run`. Returns true when handled.
+    bool try_direct_hp_consensus(const Parts& parts, const AlleleSplicer& splicer,
+                                 const vector<StagedSite*>& snarls, const Run& run,
+                                 const string (&called)[2], const bool (&crosses)[2],
+                                 handle_t orig_start, handle_t orig_end,
+                                 size_t& read_count, RunFinding& found) const;
+
+    /// Diploid plegma consensus (phased or unphased clustered) with collapsed-het fallback,
+    /// uneven-split rejection, and candidate scoring for `run`.
+    void run_plegma_diploid_consensus(const Parts& parts, const vector<StagedSite*>& snarls,
+                                      const Run& run, const Run& effective_run,
+                                      handle_t orig_start, handle_t orig_end,
+                                      handle_t win_start, handle_t win_end,
+                                      const bool (&crosses)[2], const string (&win_called)[2],
+                                      vector<AlleleLikelihoodCalculator::SpanningRead>& reads,
+                                      RunFinding& found) const;
+
     /// Return the reads that span `run` from its first bound to its last.
     vector<AlleleLikelihoodCalculator::SpanningRead> fetch_spanning(
         const Parts& parts, const vector<StagedSite*>& snarls, const Run& run) const;

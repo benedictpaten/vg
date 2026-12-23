@@ -164,17 +164,8 @@ ReadStrandTable::ExcludedSites ReadStrandTable::prepare_excluded_sites(
             if (!seen.insert(rk).second) {
                 continue;
             }
-        } else {
-            bool dup = false;
-            for (const size_t prev : ex.record_keys) {
-                if (prev == rk) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (dup) {
-                continue;
-            }
+        } else if (std::ranges::find(ex.record_keys, rk) != ex.record_keys.end()) {
+            continue;
         }
         const auto ps = lambda_phase_set.find(rk);
         if (ps != lambda_phase_set.end() && ps->second != NO_PHASE_SET) {

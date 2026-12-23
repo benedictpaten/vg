@@ -2,27 +2,25 @@
 #define VG_PGPHASE_NOISY_HPP_INCLUDED
 
 /** \file
- * Pure-C++ port of pgphaseMojo's low-complexity interval detection and
- * region-splitting helpers (pgphase/noisy.mojo and periodos/sdust.mojo).
+ * Low-complexity interval detection (SDUST + tandem repeats) and region-splitting helpers.
  */
 
 #include <cstddef>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 namespace vg {
 namespace pgphase_noisy {
 
-/// Default SDUST score threshold (T/10 = 0.5), matching pgphase/noisy.mojo.
+/// Default SDUST score threshold (T/10 = 0.5).
 constexpr int kDefaultSdustT = 5;
-/// Default SDUST window length, matching pgphase/noisy.mojo.
+/// Default SDUST window length.
 constexpr int kDefaultSdustW = 20;
-/// Default maximum tandem repeat period, matching pgphase/noisy.mojo.
+/// Default maximum tandem repeat period.
 constexpr int kDefaultTractMaxPeriod = 6;
-/// Default minimum tandem repeat tract length, matching pgphase/noisy.mojo.
+/// Default minimum tandem repeat tract length.
 constexpr int kDefaultTractMinLen = 10;
-/// Default maximum tandem repeat tract length, matching pgphase/noisy.mojo.
+/// Default maximum tandem repeat tract length.
 constexpr int kDefaultTractMaxLen = 500;
 /// Default flank around repeats/candidates when splitting oversized regions.
 constexpr int kDefaultSplitFlank = 30;
@@ -42,7 +40,7 @@ struct Interval {
 std::vector<Interval> merge_intervals(std::vector<Interval> intervals);
 
 /// SDUST low-complexity intervals over `seq` (0-based, half-open, merged).
-/// Port of periodos/sdust.mojo (byte-identical to lh3/sdust -t T -w W).
+/// Byte-identical to lh3/sdust -t T -w W.
 std::vector<Interval> sdust_intervals(std::string_view seq,
                                       int threshold = kDefaultSdustT,
                                       int window = kDefaultSdustW);
@@ -58,7 +56,7 @@ std::vector<Interval> tandem_tracts(std::string_view seq,
 
 /// Union of `sdust_intervals(seq, sdust_t, sdust_w)` and
 /// `tandem_tracts(seq, max_period, min_len, max_len, 1)`, sorted and merged
-/// (0-based, half-open). Matches pgphase/noisy.mojo's `extension_intervals()`.
+/// (0-based, half-open).
 std::vector<Interval> extension_intervals(std::string_view seq,
                                           int sdust_t = kDefaultSdustT,
                                           int sdust_w = kDefaultSdustW,
@@ -72,7 +70,7 @@ Interval widen_interval(const std::vector<Interval>& intervals, int beg, int end
 
 /// Return the midpoint of the widest gap within [lo, hi) (0-based, half-open)
 /// that is not covered by any interval in the sorted, merged `tight` list, or
-/// -1 if no uncovered base exists. Matches `widest_gap_middle()` in noisy.mojo.
+/// -1 if no uncovered base exists.
 int widest_gap_middle(const std::vector<Interval>& tight, int lo, int hi);
 
 /// Return true if no interval in the sorted, merged `intervals` list overlaps
