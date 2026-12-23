@@ -1033,7 +1033,56 @@ WindowedSiteReadSource::CacheEntry WindowedSiteReadSource::load_window(size_t wi
     });
     entry.offset_start.push_back((uint32_t)entry.offsets.size());
     // Sort once per fetch rather than per site query.
-    std::ranges::sort(entry.node_index);
+    // Entries were appended in ascending (read, mapping) order, so counting-sorting the
+    // in-window range [lo, hi] preserves exact (node, read, mapping) order in O(N + window_size).
+    constexpr size_t COUNTING_SORT_MIN_ENTRIES = 1024;
+    constexpr uint64_t COUNTING_SORT_MAX_SPAN = (1u << 18);
+    const uint64_t span = (uint64_t)(hi - lo) + 1;
+    if (entry.node_index.size() >= COUNTING_SORT_MIN_ENTRIES && span <= COUNTING_SORT_MAX_SPAN) {
+        vector<uint32_t> counts(span, 0);
+        size_t n_below = 0;
+        size_t n_above = 0;
+        for (const IndexEntry& item : entry.node_index) {
+            if (item.node < lo) {
+                ++n_below;
+            } else if (item.node > hi) {
+                ++n_above;
+            } else {
+                ++counts[(size_t)(item.node - lo)];
+            }
+        }
+        if (n_below + n_above < entry.node_index.size()) {
+            size_t pos = n_below;
+            for (uint32_t& c : counts) {
+                const uint32_t count = c;
+                c = (uint32_t)pos;
+                pos += count;
+            }
+            vector<IndexEntry> sorted(entry.node_index.size());
+            size_t below_pos = 0;
+            size_t above_pos = sorted.size() - n_above;
+            for (const IndexEntry& item : entry.node_index) {
+                if (item.node < lo) {
+                    sorted[below_pos++] = item;
+                } else if (item.node > hi) {
+                    sorted[above_pos++] = item;
+                } else {
+                    sorted[counts[(size_t)(item.node - lo)]++] = item;
+                }
+            }
+            if (n_below > 1) {
+                std::ranges::sort(sorted.begin(), sorted.begin() + (ptrdiff_t)n_below);
+            }
+            if (n_above > 1) {
+                std::ranges::sort(sorted.end() - (ptrdiff_t)n_above, sorted.end());
+            }
+            entry.node_index.swap(sorted);
+        } else {
+            std::ranges::sort(entry.node_index);
+        }
+    } else {
+        std::ranges::sort(entry.node_index);
+    }
     ++counters.whole_fetches;
     counters.whole_fetch_reads += entry.reads.size();
     return entry;
@@ -1631,22 +1680,47 @@ bool scan_plain_path(const char* path, const char* path_end,
                      const vector<pair<nid_t, nid_t>>& merged, NodeInterval& interval,
                      bool& may_touch) {
     const char* p = path;
+    const bool single_range = merged.size() == 1;
+    const nid_t single_lo = single_range ? merged[0].first : 0;
+    const nid_t single_hi = single_range ? merged[0].second : 0;
+    int64_t lowest = interval.lowest;
+    int64_t highest = interval.highest;
     while (p < path_end) {
+        const char orient = *p;
         // A leading zero is not plain, since strtoll's base 0 would read the ID as octal.
-        if ((*p != '>' && *p != '<') || p + 1 >= path_end || !isdigit((unsigned char)p[1]) ||
-            (p[1] == '0' && p + 2 < path_end && isdigit((unsigned char)p[2]))) {
+        if ((orient != '>' && orient != '<') || p + 1 >= path_end) {
             return false;
         }
-        ++p;
-        int64_t id = 0;
-        for (; p < path_end && isdigit((unsigned char)*p); ++p) {
-            id = id * 10 + (*p - '0');
+        unsigned digit = (unsigned)(unsigned char)p[1] - '0';
+        if (digit >= 10u ||
+            (digit == 0 && p + 2 < path_end && (unsigned)((unsigned char)p[2] - '0') < 10u)) {
+            return false;
         }
-        interval.add(id);
-        if (!may_touch && WindowedSiteReadSource::in_ranges((nid_t)id, merged)) {
-            may_touch = true;
+        int64_t id = (int64_t)digit;
+        p += 2;
+        while (p < path_end) {
+            digit = (unsigned)(unsigned char)*p - '0';
+            if (digit >= 10u) {
+                break;
+            }
+            id = id * 10 + (int64_t)digit;
+            ++p;
+        }
+        if (lowest == -1) {
+            lowest = id;
+            highest = id;
+        } else {
+            if (id < lowest) lowest = id;
+            if (id > highest) highest = id;
+        }
+        if (!may_touch) {
+            may_touch = single_range
+                ? (id >= single_lo && id <= single_hi)
+                : WindowedSiteReadSource::in_ranges((nid_t)id, merged);
         }
     }
+    interval.lowest = lowest;
+    interval.highest = highest;
     return true;
 }
 

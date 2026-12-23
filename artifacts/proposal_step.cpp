@@ -456,6 +456,7 @@ ProposalStep::Dispatched ProposalStep::dispatch(const Parts& parts, const Allele
     for (size_t i = 0; i < placed.size(); ++i) {
         dispatched.phased[i] = placed[i].second;
     }
+    dispatched.order.reserve(dispatched.phased.size());
     for (size_t i = 0; i < dispatched.phased.size(); ++i) {
         dispatched.order[dispatched.phased[i]] = i;
     }
@@ -584,31 +585,45 @@ size_t ProposalStep::run(ReadConsensusStep& consensus, AssemblyProposer& assembl
             build_site(parts, splicer, sites, aligner, run);
         });
     }
-    // One commit takes both proposers' sites, in the order of the snarls dispatch visited, so
-    // the members are renumbered as indices of both lists together.
-    vector<StagedSite*> both = sites;
-    for (const SiteProposals& one : assembled) {
-        for (const size_t member : one.run.members) {
-            both.push_back(dispatched.top_level[member]);
+    size_t filed = 0;
+    if (assembled.empty()) {
+        // Without assembled sites, `sites` is already in dispatch order and no renumbering is
+        // needed.
+        filed = commit(parts, sites, proposed);
+    } else {
+        // One commit takes both proposers' sites, in the order of the snarls dispatch visited, so
+        // the members are renumbered as indices of both lists together.
+        size_t extra = 0;
+        for (const SiteProposals& one : assembled) {
+            extra += one.run.members.size();
         }
-    }
-    std::ranges::sort(both, {}, [&](StagedSite* site) { return dispatched.order.at(site); });
-    unordered_map<const StagedSite*, size_t> index_of;
-    for (size_t i = 0; i < both.size(); ++i) {
-        index_of[both[i]] = i;
-    }
-    auto renumber = [&](vector<SiteProposals>& runs, const vector<StagedSite*>& from) {
-        for (SiteProposals& run : runs) {
-            for (size_t& member : run.run.members) {
-                member = index_of.at(from[member]);
+        vector<StagedSite*> both;
+        both.reserve(sites.size() + extra);
+        both.insert(both.end(), sites.begin(), sites.end());
+        for (const SiteProposals& one : assembled) {
+            for (const size_t member : one.run.members) {
+                both.push_back(dispatched.top_level[member]);
             }
         }
-    };
-    renumber(proposed, sites);
-    renumber(assembled, dispatched.top_level);
-    proposed.insert(proposed.end(), std::make_move_iterator(assembled.begin()),
-                    std::make_move_iterator(assembled.end()));
-    const size_t filed = commit(parts, both, proposed);
+        std::ranges::sort(both, {}, [&](StagedSite* site) { return dispatched.order.at(site); });
+        unordered_map<const StagedSite*, size_t> index_of;
+        index_of.reserve(both.size());
+        for (size_t i = 0; i < both.size(); ++i) {
+            index_of[both[i]] = i;
+        }
+        auto renumber = [&](vector<SiteProposals>& runs, const vector<StagedSite*>& from) {
+            for (SiteProposals& run : runs) {
+                for (size_t& member : run.run.members) {
+                    member = index_of.at(from[member]);
+                }
+            }
+        };
+        renumber(proposed, sites);
+        renumber(assembled, dispatched.top_level);
+        proposed.insert(proposed.end(), std::make_move_iterator(assembled.begin()),
+                        std::make_move_iterator(assembled.end()));
+        filed = commit(parts, both, proposed);
+    }
 
     // The phase is frozen again before the render, once it is final.
     parts.phase_table->freeze_for_render(false);
@@ -893,6 +908,8 @@ size_t ProposalStep::commit(const Parts& parts, const vector<StagedSite*>& sites
     // Parent keys whose children must be absorbed after all in-place replacements finish, so
     // children whose record_key changed in this same commit() pass are not orphaned.
     unordered_set<size_t> absorbed_parents;
+    vector<nid_t> junction_nodes;
+    vector<nid_t> ext_nodes;
     for (size_t t = 0; t < tasks.size(); ++t) {
         SiteProposals& treated = proposed[tasks[t]];
         const SiteRun& run = treated.run;
@@ -921,20 +938,20 @@ size_t ProposalStep::commit(const Parts& parts, const vector<StagedSite*>& sites
         } else if (parts.staged_sites->children_of(site.record_key) != nullptr) {
             absorbed_parents.insert(site.record_key);
         }
-        unordered_set<nid_t> junction_nodes;
-        unordered_set<nid_t> ext_nodes;
+        junction_nodes.clear();
+        ext_nodes.clear();
         if (!assembled && !treated.edits_between.empty()
             && (run.left_nodes.size() >= 2 || run.right_nodes.size() >= 2)) {
             for (const vector<handle_t>& junction : run.junctions) {
                 for (const handle_t& h : junction) {
-                    junction_nodes.insert(parts.graph->get_id(h));
+                    junction_nodes.push_back(parts.graph->get_id(h));
                 }
             }
             for (size_t i = 1; i < run.left_nodes.size(); ++i) {
-                ext_nodes.insert(parts.graph->get_id(run.left_nodes[i]));
+                ext_nodes.push_back(parts.graph->get_id(run.left_nodes[i]));
             }
             for (size_t i = 0; i + 1 < run.right_nodes.size(); ++i) {
-                ext_nodes.insert(parts.graph->get_id(run.right_nodes[i]));
+                ext_nodes.push_back(parts.graph->get_id(run.right_nodes[i]));
             }
         }
         for (const size_t edit_key : treated.edits_between) {
@@ -945,8 +962,8 @@ size_t ProposalStep::commit(const Parts& parts, const vector<StagedSite*>& sites
                     bool on_junc = false;
                     for (const handle_t& h : found->second->alleles.walks.front()) {
                         const nid_t id = parts.graph->get_id(h);
-                        on_ext = on_ext || ext_nodes.contains(id);
-                        on_junc = on_junc || junction_nodes.contains(id);
+                        on_ext = on_ext || std::ranges::find(ext_nodes, id) != ext_nodes.end();
+                        on_junc = on_junc || std::ranges::find(junction_nodes, id) != junction_nodes.end();
                     }
                     if (on_ext && !on_junc
                         && !edit_covered_by_merged(*parts.graph, *parts.phase_table,
