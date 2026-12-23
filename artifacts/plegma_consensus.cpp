@@ -92,6 +92,16 @@ bool collapsed_non_hp_het_reads(const vector<string>& reads, const string& calle
     return disagree >= 2 && (double)disagree >= min_af * (double)reads.size();
 }
 
+bool collapsed_phased_override_allowed(bool matched_called, const string& cand0,
+                                       const string& cand1) {
+    if (matched_called) {
+        return true;
+    }
+    const size_t len_diff = cand0.size() > cand1.size() ? cand0.size() - cand1.size()
+                                                        : cand1.size() - cand0.size();
+    return len_diff == 0 || len_diff >= 3;
+}
+
 using namespace std;
 
 #ifdef VG_PLEGMA

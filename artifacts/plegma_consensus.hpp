@@ -57,6 +57,13 @@ bool collapsed_non_hp_het_reads(const vector<string>& reads, const string& calle
                                 const string& flank_left, const string& flank_right,
                                 double min_af, size_t hp_flank = 10);
 
+/// Whether an unphased 2-cluster fallback (`cand0`, `cand1`) may override a collapsed phased
+/// consensus `S/S`. Always allowed when `S` also matches `win_called` (`matched_called`). When
+/// `S` differs from `win_called`, require either an equal-length change (SNV/MNV) or a length
+/// difference of at least 3 bp so 1-2 bp repeat-stutter splits cannot break homozygous STRs.
+bool collapsed_phased_override_allowed(bool matched_called, const string& cand0,
+                                       const string& cand1);
+
 /// Default plegma POA scoring constants matching pgphaseMojo's `msa.mojo:_options` /
 /// `pairwise.mojo` (MATCH=2, MISMATCH=6, GAP_OPEN1=6, GAP_EXT1=2, GAP_OPEN2=24, GAP_EXT2=1).
 inline constexpr int32_t PLEGMA_VG_MATCH = 2;

@@ -466,5 +466,19 @@ TEST_CASE("collapsed_non_hp_het_reads detects non-HP het support", "[read_consen
     REQUIRE(!collapsed_non_hp_het_reads(hp_het, "AAAAAAAA", fl, fr, 0.18, 10));
 }
 
+TEST_CASE("collapsed_phased_override_allowed blocks 1-2 bp stutter when S != win_called",
+          "[read_consensus][plegma]") {
+    // When collapsed S matches win_called, keep existing behavior for all length diffs.
+    REQUIRE(collapsed_phased_override_allowed(true, "ACGT", "ACGTA"));
+    REQUIRE(collapsed_phased_override_allowed(true, "ACGT", "ACGTAT"));
+    // When collapsed S != win_called (e.g. scrambled-phase collapse), allow SNV/MNV (0 bp)
+    // and >= 3 bp indel splits, but reject 1-2 bp STR stutter splits.
+    REQUIRE(collapsed_phased_override_allowed(false, "ACGT", "ACCT"));
+    REQUIRE(!collapsed_phased_override_allowed(false, "ACGT", "ACGTA"));
+    REQUIRE(!collapsed_phased_override_allowed(false, "ACGT", "ACGTAT"));
+    REQUIRE(collapsed_phased_override_allowed(false, "ACGT", "ACGTATA"));
+    REQUIRE(collapsed_phased_override_allowed(false, "AAAAAAAA", "AAAAAAAAAAAAAAAA"));
+}
+
 }
 }

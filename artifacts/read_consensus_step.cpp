@@ -2311,16 +2311,22 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
             bool use_phased = phased_ok;
             // HiFi-only port of pgphaseMojo's msa_passes.mojo:_collapsed_non_hp_het fallback:
             // when phased consensus returns empty/single-part, or collapses a non-homopolymer
-            // heterozygous locus back to the same called sequence despite heterozygous read
-            // support, try unphased clustering with the _uneven check.
+            // heterozygous locus to a single sequence S despite heterozygous read support (also
+            // catching scrambled-phase collapses where S != win_called, guarded against 1-2 bp
+            // STR stutter splits), try unphased clustering with the _uneven check.
             if (use_phased && !options.consensus.keep_homopolymer_lengths) {
                 const bool phased_empty = !res.strand[0] && !res.strand[1];
                 const bool phased_single = res.strand[0].has_value() != res.strand[1].has_value();
-                const bool phased_collapsed_het =
+                const bool phased_collapsed_called =
                     res.strand[0] && res.strand[1] && *res.strand[0] == *res.strand[1]
                     && win_called[0] == win_called[1] && *res.strand[0] == win_called[0]
                     && collapsed_non_hp_het_reads(read_bases, win_called[0], flank_l, flank_r,
                                                   (double)min_freq, 10);
+                const bool phased_collapsed_het =
+                    phased_collapsed_called
+                    || (res.strand[0] && res.strand[1] && *res.strand[0] == *res.strand[1]
+                        && collapsed_non_hp_het_reads(read_bases, *res.strand[0], flank_l, flank_r,
+                                                      (double)min_freq, 10));
                 if (phased_empty || phased_single || phased_collapsed_het) {
                     PlegmaDiploidResult cl = plegma_clustered_consensus_vg(
                         read_bases, read_rev, flank_l, flank_r, options.consensus.max_reads,
@@ -2335,12 +2341,16 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                                 ++c1;
                             }
                         }
+                        const bool allow_collapsed_override =
+                            !phased_collapsed_het
+                            || collapsed_phased_override_allowed(phased_collapsed_called,
+                                                                 *cl.strand[0], *cl.strand[1]);
                         if (uneven_cluster_split(c0, c1)) {
                             cl = plegma_clustered_consensus_vg(
                                 read_bases, read_rev, flank_l, flank_r,
                                 options.consensus.max_reads, options.consensus.hp_model.get(), 1,
                                 min_freq);
-                        } else if (*cl.strand[0] != *cl.strand[1]
+                        } else if (*cl.strand[0] != *cl.strand[1] && allow_collapsed_override
                                    && !suppress_unphased_het_cluster(c0, read_bases.size())
                                    && !suppress_unphased_het_cluster(c1, read_bases.size())) {
                             res = std::move(cl);
