@@ -82,6 +82,88 @@ TEST_CASE("A large indel or unaligned end is found in a read's path", "[assembly
     REQUIRE(large_indel_mappings(aln) == vector<size_t>{0, 3});
 }
 
+TEST_CASE("A read departs from both called walks along an inverted stretch or another path",
+          "[assembly_proposer]") {
+    // The walks take nodes 1 to 10 forwards, and node 5 both ways.
+    WalkOrientations walks;
+    for (nid_t node = 1; node <= 10; ++node) {
+        walks[node] = 1;
+    }
+    walks[5] = 3;
+    auto read = [](const vector<std::tuple<nid_t, bool, int>>& steps) {
+        Alignment aln;
+        for (const auto& [node, reverse, bases] : steps) {
+            Mapping* mapping = aln.mutable_path()->add_mapping();
+            mapping->mutable_position()->set_node_id(node);
+            mapping->mutable_position()->set_is_reverse(reverse);
+            Edit* edit = mapping->add_edit();
+            edit->set_from_length(bases);
+            edit->set_to_length(bases);
+        }
+        return aln;
+    };
+    const size_t min = LARGE_INDEL_MIN_LENGTH;
+    SECTION("A read along the walks, either way, does not depart") {
+        REQUIRE(departure_mappings(read({{1, false, 100}, {2, false, 100}, {3, false, 100}}),
+                                   walks, min).empty());
+        REQUIRE(departure_mappings(read({{3, true, 100}, {2, true, 100}, {1, true, 100}}),
+                                   walks, min).empty());
+    }
+    SECTION("An inverted stretch departs, marked with the mappings beside it") {
+        // Along nodes 1 and 2, then 7 and 6 backwards, then on along 8: the read's way is
+        // forwards, which more of its bases take.
+        const Alignment aln = read({{1, false, 100}, {2, false, 100}, {7, true, 30},
+                                    {6, true, 30}, {8, false, 100}});
+        REQUIRE(departure_mappings(aln, walks, min) == vector<size_t>{1, 2, 3, 4});
+        SECTION("unless it is shorter than the length") {
+            REQUIRE(departure_mappings(aln, walks, 61).empty());
+        }
+    }
+    SECTION("A read read backwards departs where it turns forwards") {
+        const Alignment aln = read({{9, true, 100}, {8, true, 100}, {3, false, 60},
+                                    {2, true, 100}});
+        REQUIRE(departure_mappings(aln, walks, min) == vector<size_t>{1, 2, 3});
+    }
+    SECTION("A node a walk takes either way does not depart") {
+        REQUIRE(departure_mappings(read({{4, false, 100}, {5, true, 100}, {6, false, 100}}),
+                                   walks, min).empty());
+    }
+    SECTION("A detour through nodes neither walk takes departs between two walk nodes") {
+        const Alignment aln = read({{1, false, 100}, {2, false, 100}, {20, false, 40},
+                                    {21, false, 40}, {4, false, 100}});
+        REQUIRE(departure_mappings(aln, walks, min) == vector<size_t>{1, 4});
+        SECTION("but not where it is short") {
+            REQUIRE(departure_mappings(aln, walks, 81).empty());
+        }
+        SECTION("nor where the read leaves the site there") {
+            const Alignment leaves = read({{1, false, 100}, {2, false, 100}, {20, false, 400}});
+            REQUIRE(departure_mappings(leaves, walks, min).empty());
+        }
+    }
+}
+
+TEST_CASE("The local share counts departures from the walks as events", "[assembly_proposer]") {
+    const vector<size_t> lengths(10, 500);
+    vector<ReadMarks> reads(10);
+    for (size_t r = 0; r < 10; ++r) {
+        for (size_t step = 0; step < 6; ++step) {
+            reads[r].visited.push_back(step);
+        }
+    }
+    // Two reads with a large indel at step 2, and two others that depart at step 3: four of the
+    // ten reads in the second stretch disagree with the call.
+    reads[0].events = {2};
+    reads[1].events = {2};
+    reads[2].departures = {3};
+    reads[3].departures = {2, 3};
+    REQUIRE(local_share(lengths, reads, 1000) == Approx(0.4));
+    REQUIRE(local_share(lengths, reads, 1000, false) == Approx(0.2));
+    SECTION("A read with both counts once") {
+        reads[0].departures = {3};
+        REQUIRE(local_share(lengths, reads, 1000) == Approx(0.4));
+    }
+}
+
 TEST_CASE("Both strands' alleles are proposed where either has a large insertion or deletion",
           "[assembly_proposer]") {
     Placement small;

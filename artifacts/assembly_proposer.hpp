@@ -6,6 +6,7 @@
  * cannot take and whose reads disagree with the call.
  */
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -390,25 +391,47 @@ array<vector<BoundCandidate>, 2> bound_candidates(
         const function<optional<ScaffoldBoundPair>(int, const handle_t&)>& position,
         size_t& stopped);
 
-/// The visits of one read to the steps of a walk, by step index, and the steps at which it has
-/// a large indel.
+/// The visits of one read to the steps of a walk, by step index, the steps at which it has a
+/// large indel, and those at which it departs from both of the site's called walks
+/// (`departure_mappings`).
 struct ReadMarks {
     vector<size_t> visited;
     vector<size_t> events;
+    vector<size_t> departures;
 };
 
 /**
  * Return the share of the reads over one stretch of `window` bases of a walk whose steps have
- * `step_lengths` bases that have a large indel there: in the stretch where most of `reads` have
- * one, that number over the number of reads that visit a step of the stretch. Return 0 where no
- * read has one.
+ * `step_lengths` bases that disagree with the call there: in the stretch where most of `reads`
+ * have an event (a large indel, or, where `departures` is set, a departure from the called
+ * walks), that number over the number of reads that visit a step of the stretch. A read counts
+ * once in a stretch, whatever its events there. Return 0 where no read has one.
  */
 double local_share(const vector<size_t>& step_lengths, const vector<ReadMarks>& reads,
-                   size_t window);
+                   size_t window, bool departures = true);
 
 /// Return the steps of `aln`'s path, by mapping index, at which it has an insertion or a
 /// deletion of `LARGE_INDEL_MIN_LENGTH` bases or more, an unaligned end among them.
 vector<size_t> large_indel_mappings(const Alignment& aln);
+
+/// The orientations in which a site's two called walks take each node inside the site: bit 1
+/// where a walk reads it forwards, bit 2 where a walk reads it backwards.
+using WalkOrientations = unordered_map<nid_t, uint8_t>;
+
+/**
+ * Return the mappings of `aln`'s path that mark where it departs from both of a site's called
+ * walks, whose nodes inside the site `walks` gives, along `min_length` graph bases or more.
+ *
+ * The read's orientation against the walks is the one that more of its bases on the walks'
+ * nodes agree with. A mapping departs where it is on a walk's node in the orientation neither
+ * walk takes the node in, read the read's way (an inverted stretch), or where it is on a node
+ * neither walk takes, between two mappings on the walks' nodes (another path through the site).
+ * For each run of consecutive departing mappings with `min_length` graph bases or more, return
+ * those of its mappings on the walks' nodes and the mapping on a walk's node next to the run on
+ * either side, in order. The test reads only the graph and the walks, not the reference.
+ */
+vector<size_t> departure_mappings(const Alignment& aln, const WalkOrientations& walks,
+                                  size_t min_length);
 
 /// Return which strands of a site a read counts on when the site is selected: the strand the
 /// read strand table puts it on (`ReadStrandTable::read_strand_of`, `strand`), where that is in
@@ -534,10 +557,14 @@ void walk_on(const PathPositionHandleGraph& graph, const AlleleSplicer& splicer,
  * ## Which sites
  *
  * A read counts on the strands `read_sets_of` gives. A site is selected
- * where, on either strand, enough of the strand's reads have a large indel or
- * an unaligned end inside the site in one stretch of its called walk (`local_share`,
- * `min_share`). The selected sites whose read windows (below) share a node are
- * one unit, assembled once.
+ * where, on either strand, enough of the strand's reads disagree with the call in one stretch
+ * of its called walk (`local_share`, `min_share`): they have a large indel or an unaligned end
+ * inside the site, or they depart from both strands' called walks for `LARGE_INDEL_MIN_LENGTH`
+ * bases or more, along a stretch of the site's nodes taken in the orientation neither walk takes
+ * them in (an inversion the panel holds) or along nodes neither walk takes
+ * (`departure_mappings`). A read that follows the graph's own copy of an allele the call does not
+ * have thus counts as well as one that has to leave the graph for it. The selected sites whose
+ * read windows (below) share a node are one unit, assembled once.
  *
  * ## A unit of several sites
  *
@@ -796,9 +823,20 @@ private:
                                const StrandWalks& walks, const StagedSite& site,
                                int strand) const;
 
-    /// Return the larger of the two strands' `local_share` at `site`, from the reads on it.
-    double share_at(const Parts& parts, const AlleleSplicer& splicer, const StagedSite& site,
-                    double (&shares)[2]) const;
+    /// What the reads on a site say of its call, for each strand: the reads it counts, the
+    /// `local_share` of its large indels alone, and that of its large indels and departures from
+    /// both called walks together, which selects the site.
+    struct SiteShares {
+        size_t reads[2] = {0, 0};
+        double indels[2] = {0.0, 0.0};
+        double shares[2] = {0.0, 0.0};
+        /// The larger of the two strands' shares.
+        double share() const { return std::max(shares[0], shares[1]); }
+    };
+
+    /// Return what the reads on `site` say of its call.
+    SiteShares share_at(const Parts& parts, const AlleleSplicer& splicer,
+                        const StagedSite& site) const;
 
     /// Return the footprint on the reference of `unit`'s windows, whose sites are on the reference
     /// path of `site`, its first, with the repeat content of the stretch of that path the windows

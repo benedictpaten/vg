@@ -42,8 +42,8 @@ namespace vg::multipass {
 using namespace std;
 
 /// A site is assembled where, on either strand, at least this share of the strand's reads over
-/// one stretch of `signal_window` bases of its called walk have a large indel there (see
-/// `local_share`).
+/// one stretch of `signal_window` bases of its called walk have a large indel there or depart
+/// from both called walks there (see `local_share` and `departure_mappings`).
 static constexpr double min_share = 0.1;
 static constexpr size_t signal_window = 1000;
 /// A strand's reads are those with a record that has `min_window_bases` bases or more on the
@@ -656,7 +656,7 @@ AssemblyCounts& AssemblyCounts::operator+=(const AssemblyCounts& other) {
 }
 
 double local_share(const vector<size_t>& step_lengths, const vector<ReadMarks>& reads,
-                   size_t window) {
+                   size_t window, bool departures) {
     // The stretches each step lies in.
     vector<pair<size_t, size_t>> stretches(step_lengths.size());
     size_t at = 0;
@@ -685,13 +685,19 @@ double local_share(const vector<size_t>& step_lengths, const vector<ReadMarks>& 
                 }
             }
         }
-        for (const size_t step : reads[r].events) {
-            for (size_t w = stretches[step].first; w <= stretches[step].second; ++w) {
-                if (seen_mark[w] != r) {
-                    seen_mark[w] = r;
-                    ++marked[w];
+        auto mark = [&](const vector<size_t>& steps) {
+            for (const size_t step : steps) {
+                for (size_t w = stretches[step].first; w <= stretches[step].second; ++w) {
+                    if (seen_mark[w] != r) {
+                        seen_mark[w] = r;
+                        ++marked[w];
+                    }
                 }
             }
+        };
+        mark(reads[r].events);
+        if (departures) {
+            mark(reads[r].departures);
         }
     }
     size_t best = 0;
@@ -717,6 +723,70 @@ vector<size_t> large_indel_mappings(const Alignment& aln) {
                 break;
             }
         }
+    }
+    return found;
+}
+
+vector<size_t> departure_mappings(const Alignment& aln, const WalkOrientations& walks,
+                                  size_t min_length) {
+    const Path& path = aln.path();
+    const int count = path.mapping_size();
+    // Each mapping's orientations on the walks, read the read's way (0 where its node is on
+    // neither walk), and its graph bases.
+    vector<uint8_t> way(count, 0);
+    vector<size_t> bases(count, 0);
+    size_t along = 0;
+    size_t against = 0;
+    int first_on = -1;
+    int last_on = -1;
+    for (int m = 0; m < count; ++m) {
+        const Mapping& mapping = path.mapping(m);
+        bases[m] = (size_t)std::max(0, mapping_from_length(mapping));
+        const auto found = walks.find(mapping.position().node_id());
+        if (found == walks.end() || found->second == 0) {
+            continue;
+        }
+        uint8_t taken = found->second;
+        if (mapping.position().is_reverse()) {
+            taken = (uint8_t)(((taken & 1) << 1) | ((taken & 2) >> 1));
+        }
+        way[m] = taken;
+        along += taken == 1 ? bases[m] : 0;
+        against += taken == 2 ? bases[m] : 0;
+        first_on = first_on < 0 ? m : first_on;
+        last_on = m;
+    }
+    // The orientation, of the read's, that no walk takes where the read is read its own way.
+    const uint8_t other = along >= against ? 2 : 1;
+    auto departs = [&](int m) {
+        return way[m] == other || (way[m] == 0 && m > first_on && m < last_on);
+    };
+    vector<size_t> found;
+    for (int m = 0; m < count;) {
+        if (!departs(m)) {
+            ++m;
+            continue;
+        }
+        int end = m;
+        size_t run = 0;
+        while (end < count && departs(end)) {
+            run += bases[end];
+            ++end;
+        }
+        if (run >= min_length) {
+            if (m > 0 && way[m - 1] != 0) {
+                found.push_back((size_t)(m - 1));
+            }
+            for (int k = m; k < end; ++k) {
+                if (way[k] != 0) {
+                    found.push_back((size_t)k);
+                }
+            }
+            if (end < count && way[end] != 0) {
+                found.push_back((size_t)end);
+            }
+        }
+        m = end;
     }
     return found;
 }
@@ -779,17 +849,19 @@ array<bool, 2> strands_to_propose(const array<optional<Placement>, 2>& placed,
     return proposed;
 }
 
-double AssemblyProposer::share_at(const Parts& parts, const AlleleSplicer& splicer,
-                                  const StagedSite& site, double (&shares)[2]) const {
+AssemblyProposer::SiteShares AssemblyProposer::share_at(const Parts& parts,
+                                                         const AlleleSplicer& splicer,
+                                                         const StagedSite& site) const {
     const HandleGraph& graph = *parts.graph;
-    // Each strand's steps inside the site, and the step each of their nodes first is.
+    SiteShares found;
+    // Each strand's steps inside the site, and the step each of their nodes first is; and the
+    // orientations either walk takes each node inside the site in.
     vector<size_t> lengths[2];
     unordered_map<nid_t, size_t> step_of[2];
-    unordered_set<nid_t> inside;
+    WalkOrientations orientations;
     for (int strand = 0; strand < 2; ++strand) {
         Traversal walk;
         StepSequences steps;
-        shares[strand] = 0.0;
         if (!splicer.strand_walk(site, strand, walk, steps) || walk.size() < 3) {
             continue;
         }
@@ -797,13 +869,19 @@ double AssemblyProposer::share_at(const Parts& parts, const AlleleSplicer& splic
             const nid_t id = graph.get_id(walk[k]);
             step_of[strand].try_emplace(id, k - 1);
             lengths[strand].push_back(steps.empty() ? graph.get_length(walk[k]) : steps[k].size());
-            inside.insert(id);
+            orientations[id] |= graph.get_is_reverse(walk[k]) ? 2 : 1;
         }
     }
-    if (inside.empty()) {
-        return 0.0;
+    if (orientations.empty()) {
+        return found;
     }
-    const vector<pair<nid_t, nid_t>> ranges = id_ranges(inside);
+    vector<nid_t> inside;
+    inside.reserve(orientations.size());
+    for (const auto& [id, taken] : orientations) {
+        inside.push_back(id);
+    }
+    const vector<pair<nid_t, nid_t>> ranges =
+        id_ranges(unordered_set<nid_t>(inside.begin(), inside.end()));
     // Each read's marks on the steps of the strands it goes to, as for the read sets.
     const array<bool, 2> has{!lengths[0].empty(), !lengths[1].empty()};
     const size_t phase_set = parts.read_strands->phase_set_of(site.record_key);
@@ -813,32 +891,53 @@ double AssemblyProposer::share_at(const Parts& parts, const AlleleSplicer& splic
         const array<bool, 2> sets =
             read_sets_of(parts.read_strands->read_strand_of(aln.name()), phase_set, has);
         const vector<size_t> events = large_indel_mappings(aln);
+        const vector<size_t> departures =
+            departure_mappings(aln, orientations, LARGE_INDEL_MIN_LENGTH);
         for (int strand = 0; strand < 2; ++strand) {
             if (!sets[strand]) {
                 continue;
             }
             ReadMarks marked;
-            for (const Mapping& mapping : aln.path().mapping()) {
-                const auto step = step_of[strand].find(mapping.position().node_id());
+            // The step of each mapping on the strand's walk, by mapping.
+            vector<optional<size_t>> on(aln.path().mapping_size());
+            for (int m = 0; m < aln.path().mapping_size(); ++m) {
+                const auto step = step_of[strand].find(aln.path().mapping(m).position().node_id());
                 if (step != step_of[strand].end()) {
                     marked.visited.push_back(step->second);
+                    on[m] = step->second;
                 }
+            }
+            if (marked.visited.empty()) {
+                continue;
             }
             for (const size_t m : events) {
-                const auto step = step_of[strand].find(aln.path().mapping((int)m).position().node_id());
-                if (step != step_of[strand].end()) {
-                    marked.events.push_back(step->second);
+                if (on[m]) {
+                    marked.events.push_back(*on[m]);
                 }
             }
-            if (!marked.visited.empty()) {
-                marks[strand].push_back(std::move(marked));
+            // A departure on a node of the other strand's walk alone is marked at the nearest
+            // mapping on this strand's walk.
+            for (const size_t m : departures) {
+                for (size_t d = 0; d < on.size(); ++d) {
+                    if (m >= d && on[m - d]) {
+                        marked.departures.push_back(*on[m - d]);
+                        break;
+                    }
+                    if (m + d < on.size() && on[m + d]) {
+                        marked.departures.push_back(*on[m + d]);
+                        break;
+                    }
+                }
             }
+            marks[strand].push_back(std::move(marked));
         }
     });
     for (int strand = 0; strand < 2; ++strand) {
-        shares[strand] = local_share(lengths[strand], marks[strand], signal_window);
+        found.reads[strand] = marks[strand].size();
+        found.indels[strand] = local_share(lengths[strand], marks[strand], signal_window, false);
+        found.shares[strand] = local_share(lengths[strand], marks[strand], signal_window, true);
     }
-    return std::max(shares[0], shares[1]);
+    return found;
 }
 
 struct AssemblyProposer::Selected {
@@ -995,12 +1094,26 @@ AssemblyProposer::Selection AssemblyProposer::select(const Parts& parts,
     // are then taken in their order.
     vector<char> chosen(sites.size(), 0);
     vector<double> took(sites.size(), 0.0);
+    vector<SiteShares> said(sites.size());
 #pragma omp parallel for schedule(dynamic, 1)
     for (size_t i = 0; i < sites.size(); ++i) {
         const auto started = std::chrono::steady_clock::now();
-        double shares[2];
-        chosen[i] = share_at(parts, splicer, *sites[i], shares) >= min_share;
+        said[i] = share_at(parts, splicer, *sites[i]);
+        chosen[i] = said[i].share() >= min_share;
         took[i] = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    }
+    // Each site whose reads come near selecting it, with what they say.
+    for (size_t i = 0; i < sites.size(); ++i) {
+        const SiteShares& one = said[i];
+        if (std::max({one.share(), one.indels[0], one.indels[1]}) < min_share / 2) {
+            continue;
+        }
+        std::ostringstream line;
+        line << std::fixed << std::setprecision(3) << "[vg call] assembly: site " << sites[i]->id
+             << " reads " << one.reads[0] << "," << one.reads[1] << " large-indel share "
+             << one.indels[0] << "," << one.indels[1] << " with departures " << one.shares[0]
+             << "," << one.shares[1] << (chosen[i] ? ": selected" : ": not selected");
+        cerr << line.str() << endl;
     }
     vector<pair<size_t, int>> strands;
     for (size_t i = 0; i < sites.size(); ++i) {
