@@ -2650,5 +2650,105 @@ TEST_CASE("Phased DIRECT_HP retains spelled second-strand allele when rebuilding
     REQUIRE(saw_hp_cr);
 }
 
+TEST_CASE("read consensus gap extension measures extra bases beyond a long end node",
+          "[read_consensus_step]") {
+    auto make = [](bdsg::HashGraph& g) {
+        // Node 4 is 35 bp (long enough that acc.size() already exceeds end_gap + 12 on hop 1).
+        // Node 5 is the 1-bp "C" completing the 16-bp repeat "TGTCCATTTATCCATC".
+        // Nodes 6, 7, 8 provide the trailing repeat and a long anchor node.
+        const handle_t n1 = g.create_handle("ACGTACGTACGTACGTACGT");
+        const handle_t n2 = g.create_handle("G");
+        const handle_t n3 = g.create_handle("A");
+        const handle_t n4 = g.create_handle("AGGCCACAAGCTCATCCATGTGTCCATTTATCCAT");
+        const handle_t n5 = g.create_handle("C");
+        const handle_t n6 = g.create_handle("TGTCCATTTAT");
+        const handle_t n7 = g.create_handle("CCATCTGTCCATTTAT");
+        const handle_t n8 = g.create_handle(
+            "CCATCTGTTTACAGAGTGTCTATTGCATGCACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT");
+        g.create_edge(n1, n2);
+        g.create_edge(n1, n3);
+        g.create_edge(n2, n4);
+        g.create_edge(n3, n4);
+        g.create_edge(n4, n5);
+        g.create_edge(n5, n6);
+        g.create_edge(n6, n7);
+        g.create_edge(n7, n8);
+    };
+    bdsg::HashGraph g;
+    make(g);
+    const vector<vector<nid_t>> panel{
+        {1, 2, 4, 5, 6, 7, 8},
+        {1, 3, 4, 5, 6, 7, 8},
+        {1, 2, 4, 5, 6, 7, 8},
+        {1, 3, 4, 5, 6, 7, 8},
+    };
+    vector<Alignment> reads;
+    int rid = 0;
+    // Strand 0 carries a 16-bp deletion removing the last 15 bp of node 4 plus node 5 ("C").
+    for (int i = 0; i < 12; ++i) {
+        Alignment aln;
+        aln.set_name("del_" + std::to_string(rid++));
+        aln.set_mapping_quality(60);
+        string seq;
+        for (nid_t n : {nid_t(1), nid_t(2), nid_t(4), nid_t(5), nid_t(6), nid_t(7), nid_t(8)}) {
+            const string ns = g.get_sequence(g.get_handle(n, false));
+            Mapping* m = aln.mutable_path()->add_mapping();
+            m->mutable_position()->set_node_id(n);
+            if (n == 4) {
+                Edit* e1 = m->add_edit();
+                e1->set_from_length(20);
+                e1->set_to_length(20);
+                seq += ns.substr(0, 20);
+                Edit* e2 = m->add_edit();
+                e2->set_from_length(15);
+                e2->set_to_length(0);
+            } else if (n == 5) {
+                Edit* e = m->add_edit();
+                e->set_from_length(1);
+                e->set_to_length(0);
+            } else {
+                Edit* e = m->add_edit();
+                e->set_from_length((int32_t)ns.size());
+                e->set_to_length((int32_t)ns.size());
+                seq += ns;
+            }
+        }
+        aln.set_sequence(seq);
+        reads.push_back(std::move(aln));
+    }
+    // Strand 1 matches the reference.
+    for (int i = 0; i < 12; ++i) {
+        reads.push_back(read_of(g, "ref_" + std::to_string(rid++), {1, 3, 4, 5, 6, 7, 8}));
+    }
+
+    ReadConsensusOptions opts;
+    opts.enabled = true;
+    opts.consensus.method = ConsensusMethod::plegma;
+    opts.consensus.keep_homopolymer_lengths = false;
+    opts.consensus.homopolymer_min_run = 0;
+    const Called called = call_graph(make, panel, reads, opts);
+    CAPTURE(called.report, called.records);
+    bool saw_16bp_del = false;
+    for (const string& rec : called.records) {
+        if (field(rec, 2) == ">1>8" && field(rec, 7).find("CR") != string::npos) {
+            const string ref = field(rec, 3);
+            const string alts = field(rec, 4);
+            size_t pos = 0;
+            while (pos <= alts.size()) {
+                const size_t comma = alts.find(',', pos);
+                const string alt = alts.substr(pos, comma == string::npos ? string::npos : comma - pos);
+                if (ref.size() == alt.size() + 16) {
+                    saw_16bp_del = true;
+                }
+                if (comma == string::npos) {
+                    break;
+                }
+                pos = comma + 1;
+            }
+        }
+    }
+    REQUIRE(saw_16bp_del);
+}
+
 }
 }

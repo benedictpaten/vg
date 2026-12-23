@@ -1310,9 +1310,10 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
     }
     if (ext.left_nodes.empty() && start_gap >= 2 && graph.get_length(start) <= kMaxAnchorNodeLen) {
         static constexpr size_t kMaxGapExtNodes = 64;
-        const size_t want_len = start_gap + 12;
+        const size_t want_extra = std::min<size_t>(start_gap + 8, 40);
         vector<handle_t> chain{start};
         string acc = graph.get_sequence(start);
+        const size_t orig_len = acc.size();
         handle_t cur = start;
         bool committed = false;
         while (chain.size() < kMaxGapExtNodes) {
@@ -1325,7 +1326,8 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
             const bool hit_bound = (snarl_bounds != nullptr
                                     && snarl_bounds->contains(graph.get_id(prev)));
             const bool in_hp = boundary_ends_in_hp(ps, acc, true);
-            if (!in_hp && acc.size() >= want_len) {
+            const size_t extra_len = acc.size() - orig_len;
+            if (!in_hp && extra_len >= want_extra) {
                 chain.push_back(prev);
                 committed = true;
                 break;
@@ -1338,6 +1340,10 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
                 break;
             }
             if (ps.size() > kMaxAnchorNodeLen || acc.size() + ps.size() > max_ext_bases) {
+                if (!in_hp && acc.size() >= start_gap) {
+                    chain.push_back(prev);
+                    committed = true;
+                }
                 break;
             }
             chain.push_back(prev);
@@ -1453,9 +1459,10 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
     }
     if (ext.right_nodes.empty() && end_gap >= 2 && graph.get_length(end) <= kMaxAnchorNodeLen) {
         static constexpr size_t kMaxGapExtNodes = 64;
-        const size_t want_len = end_gap + 12;
+        const size_t want_extra = std::min<size_t>(end_gap + 8, 40);
         vector<handle_t> chain{end};
         string acc = graph.get_sequence(end);
+        const size_t orig_len = acc.size();
         handle_t cur = end;
         bool committed = false;
         while (chain.size() < kMaxGapExtNodes) {
@@ -1468,7 +1475,8 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
             const bool hit_bound = (snarl_bounds != nullptr
                                     && snarl_bounds->contains(graph.get_id(next)));
             const bool in_hp = boundary_ends_in_hp(ns, acc, false);
-            if (!in_hp && acc.size() >= want_len) {
+            const size_t extra_len = acc.size() - orig_len;
+            if (!in_hp && extra_len >= want_extra) {
                 chain.push_back(next);
                 committed = true;
                 break;
@@ -1481,6 +1489,10 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
                 break;
             }
             if (ns.size() > kMaxAnchorNodeLen || acc.size() + ns.size() > max_ext_bases) {
+                if (!in_hp && acc.size() >= end_gap) {
+                    chain.push_back(next);
+                    committed = true;
+                }
                 break;
             }
             chain.push_back(next);
@@ -2622,6 +2634,21 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                         std::swap(gt[0], gt[1]);
                     }
                     found.homopolymer_genotype = std::move(gt);
+                }
+            }
+            if (!options.consensus.keep_homopolymer_lengths && hp_model != nullptr
+                && use_phased && !found.treats() && !found.homopolymer_genotype
+                && effective_run.members.size() == 1 && effective_run.extended()
+                && first_site.ploidy == 2 && first_site.alleles.walks.size() >= 2
+                && cand[0] && cand[1] && *cand[0] == win_called[0] && *cand[1] == win_called[1]
+                && win_called[0].size() != win_called[1].size()
+                && found.strands[0].reads >= 10 && found.strands[1].reads >= 10) {
+                if (const LinkageCollector::PhaseCall* phase =
+                        parts.phase_table->rendered(first_site.record_key);
+                    phase != nullptr && phase->ploidy == 2
+                    && phase->trav_first != phase->trav_second
+                    && phase->trav_first >= 0 && phase->trav_second >= 0) {
+                    found.homopolymer_genotype = vector<int>{phase->trav_first, phase->trav_second};
                 }
             }
         }
