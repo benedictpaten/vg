@@ -12,6 +12,7 @@
 #include <cmath>
 #include <list>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 
 #include "subcommand.hpp"
@@ -20,6 +21,7 @@
 #include "../graph_caller.hpp"
 #include "../flow_caller.hpp"
 #include "../legacy_caller.hpp"
+#include "../../artifacts/coverage_estimate.hpp"
 #include "../../artifacts/external_program.hpp"
 #include "../../artifacts/limit_counts.hpp"
 #include "../../artifacts/multipass_caller.hpp"
@@ -109,6 +111,8 @@ struct CallOptions {
     // The output graph (as GFA) and GAF, and whether the graph's nodes are split at changes.
     string graph_out;
     string gaf_out;
+    // The called strands as FASTA.
+    string fasta_out;
     bool graph_out_split = false;
     bool graph_out_uncompressed = false;
     bool check_output = false;
@@ -309,7 +313,8 @@ static const vector<pair<string, vector<PresetSetting>>> PRESETS = {
               {"insertion-nats", "-1.8"}, {"hp-prior", "0"}, {"linkage-weight", "1"},
               {"off-panel-indels", "7,0.25,5"},
               {"linkage-gqn", "-0.01"}}},
-    {"illumina", {{"linkage-prior", "2"}, {"sv-prior", "4"}}},
+    {"illumina", {{"read-phasing", nullptr}, {"regenotype", nullptr}, {"linkage-prior", "2"},
+                  {"sv-prior", "4"}}},
 };
 
 /// Return the settings of each preset for the --preset help, wrapped at the description column of
@@ -457,14 +462,17 @@ void help_call(char** argv) {
          << "                            copy's reads (a haploid region, or one haplotype's" << endl
          << "                            reads under --assemble-per-strand) gets none, as" << endl
          << "                            hifiasm would then drop the k-mers of its repeats;" << endl
-         << "                            0 gives no genome size; give X where a call's" << endl
-         << "                            snarls are few or all in one repeat; X > 0 also" << endl
-         << "                            lowers the K of both off-panel bars to the larger" << endl
-         << "                            of 3 (the candidate floor) and F x X rounded up," << endl
-         << "                            where that is below K [for assembly, the median" << endl
-         << "                            read depth (DP) of the top-level snarls called at" << endl
-         << "                            two copies, off-panel variants left out; none" << endl
-         << "                            where fewer than "
+         << "                            0 gives no genome size; give X where a call is" << endl
+         << "                            short or all in one repeat; X > 0 also lowers the" << endl
+         << "                            K of both off-panel bars to the larger of 3 (the" << endl
+         << "                            candidate floor) and F x X rounded up, where that" << endl
+         << "                            is below K [the median coverage of evenly spaced" << endl
+         << "                            diploid reference positions with reads; where" << endl
+         << "                            fewer than " << multipass::COVERAGE_MIN_SAMPLES
+         << ", or under half, of them have" << endl
+         << "                            reads, K is unchanged, and assembly takes the" << endl
+         << "                            median read depth (DP) of the top-level snarls" << endl
+         << "                            called at two copies, if at least "
          << multipass::AssemblyOptions().min_depth_sites << " are]" << endl
          << "      --assemble-chain-predecessors" << endl
          << "                            N: pass --max-chain-predecessors N to the giraffe" << endl
@@ -629,7 +637,7 @@ void help_call(char** argv) {
          << "      --no-mosaic-patch-gaps" << endl
          << "                            leave a gap where no haplotype can be followed," << endl
          << "                            instead of filling it with the reference" << endl
-         << "  output graph and GAF:" << endl
+         << "  output graph, GAF and FASTA:" << endl
          << "      --graph-out FILE      write the input graph with the called strands as" << endl
          << "                            paths of sample <sample>.vgcall to FILE, as GFA" << endl
          << "                            compressed with BGZF (gzip -dc FILE > g.gfa first" << endl
@@ -637,6 +645,9 @@ void help_call(char** argv) {
          << "      --gaf-out FILE        write the --gaf-reads records to FILE (BGZF), with" << endl
          << "                            each read's strand, and the reads of a rebuilt" << endl
          << "                            allele aligned to it" << endl
+         << "      --fasta-out FILE      write the called strands to FILE as FASTA: the" << endl
+         << "                            bases of each --graph-out path of <sample>.vgcall," << endl
+         << "                            under the path's name (BGZF if FILE ends in .gz)" << endl
          << "      --graph-out-split     split input nodes where a called change begins or" << endl
          << "                            ends, writing FILE.translation" << endl
          << "      --graph-out-uncompressed" << endl
@@ -855,10 +866,11 @@ constexpr int OPT_GRAPH_OUT = 1134;
 constexpr int OPT_GAF_OUT = 1135;
 constexpr int OPT_GRAPH_OUT_SPLIT = 1136;
 constexpr int OPT_GRAPH_OUT_UNCOMPRESSED = 1137;
+constexpr int OPT_FASTA_OUT = 1161;
 constexpr int OPT_CHECK_OUTPUT = 1138;
 constexpr int OPT_DIST_NAME = 1151;
 constexpr int OPT_LINKAGE_HAPLOTYPES = 1152;
-constexpr int OPT_LINKAGE_MIN_OVERRIDE_GQN = 1162;
+constexpr int OPT_LINKAGE_MIN_OVERRIDE_GQN = 1164;
 constexpr int OPT_CONSENSUS_METHOD = 1153;
 constexpr int OPT_CONSENSUS_HP_MODEL = 1154;
 constexpr int OPT_CONSENSUS_HP_MIN_RUN = 1155;
@@ -866,7 +878,7 @@ constexpr int OPT_CONSENSUS_MAX_READS = 1156;
 constexpr int OPT_CONSENSUS_FLANK = 1157;
 constexpr int OPT_CONSENSUS_NO_BACKBONE = 1158;
 constexpr int OPT_CONSENSUS_RUN_MIN_GAIN = 1159;
-constexpr int OPT_HP_MODEL = 1161;
+constexpr int OPT_HP_MODEL = 1163;
 
 /// Return the long options of vg call, grouped by the subsystem they configure, by its name.
 /// Every subsystem with a switch is part of the read-likelihood genotyper.
@@ -978,6 +990,7 @@ static map<string, OptionGroup> call_option_groups() {
             {"mosaic-out", required_argument, nullptr, OPT_MOSAIC_OUT},
             {"graph-out", required_argument, nullptr, OPT_GRAPH_OUT},
             {"gaf-out", required_argument, nullptr, OPT_GAF_OUT},
+            {"fasta-out", required_argument, nullptr, OPT_FASTA_OUT},
             {"anchors-out", required_argument, nullptr, OPT_ANCHORS_OUT},
             {"marks-out", required_argument, nullptr, OPT_MARKS_OUT},
             {"read-min-mapq", required_argument, nullptr, OPT_READ_MIN_MAPQ},
@@ -1138,6 +1151,9 @@ static void apply_call_option(CallOptions& opts, int c, const char* optarg,
         break;
     case OPT_GAF_OUT:
         opts.gaf_out = optarg;
+        break;
+    case OPT_FASTA_OUT:
+        opts.fasta_out = optarg;
         break;
     case OPT_CHECK_OUTPUT:
         opts.check_output = true;
@@ -2621,11 +2637,17 @@ static void resolve_phasing_settings(CallOptions& opts, const gbwt::GBWT* gbwt_i
         logger.error() << "--mosaic-out needs the linkage model, which needs haplotype "
                        << "enumeration (-z or -g) and reads (--gam, --gaf-reads or --gaf-base)" << endl;
     }
-    if ((!opts.graph_out.empty() || !opts.gaf_out.empty())
+    if ((!opts.graph_out.empty() || !opts.gaf_out.empty() || !opts.fasta_out.empty())
         && (opts.linkage_weight <= 0.0 || !opts.phased_output)) {
         // The called paths are the strands of the phase, as the exact mosaic rebuilds them.
-        logger.error() << "--graph-out and --gaf-out need the phase the linkage model gives each "
-                       << "site (--phased), which needs haplotype enumeration (-z or -g)" << endl;
+        logger.error() << "--graph-out, --gaf-out and --fasta-out need the phase the linkage model "
+                       << "gives each site (--phased), which needs haplotype enumeration (-z or -g)"
+                       << endl;
+    }
+    if (!opts.fasta_out.empty() && !ofstream(opts.fasta_out, std::ios::app)) {
+        // Like the marks, the FASTA is written once the call finishes, so a path that cannot be
+        // written must stop the run before it starts.
+        logger.error() << "cannot write --fasta-out to " << opts.fasta_out << endl;
     }
     if (!opts.gaf_out.empty() && opts.reads.gaf.empty()) {
         logger.error() << "--gaf-out needs --gaf-reads, whose records it writes" << endl;
@@ -3071,11 +3093,13 @@ static void set_up_linkage(CallOptions& opts, const CallGraph& loaded,
                 .patch_gaps = opts.mosaic_patch_gaps,
                 .keep_nested = opts.mosaic_keep_nested,
                 .connect_unexplained = opts.mosaic_connect_unexplained,
-                .called_paths = !opts.graph_out.empty() || !opts.gaf_out.empty(),
+                .called_paths = !opts.graph_out.empty() || !opts.gaf_out.empty()
+                                || !opts.fasta_out.empty(),
             };
             settings.graph_out = multipass::GraphOutParams{
                 .graph_path = opts.graph_out,
                 .gaf_path = opts.gaf_out,
+                .fasta_path = opts.fasta_out,
                 .split = opts.graph_out_split,
                 .compress = !opts.graph_out_uncompressed,
                 .reads_gaf = opts.reads.gaf,
@@ -3086,6 +3110,41 @@ static void set_up_linkage(CallOptions& opts, const CallGraph& loaded,
                           << loaded.gbwt_index->sequences() << " GBWT sequences" << endl;
         }
     }
+}
+
+/**
+ * Estimate the sample's read coverage of a diploid region from `reads`, for a call not given
+ * --base-coverage. Return nothing where too few reference positions have reads (see
+ * `multipass::estimate_coverage`). With --progress, report the estimate.
+ */
+static optional<double> estimate_base_coverage(const CallOptions& opts, const CallGraph& loaded,
+                                               const ReferenceSelection& refs,
+                                               const SiteReadSource& reads,
+                                               const optional<PloidyRegions>& ploidy_regions) {
+    // The fragments of a gRef are alleles few samples carry, not the reference.
+    vector<string> names;
+    std::ranges::copy_if(opts.ref_paths, std::back_inserter(names), [](const string& name) {
+        return !GrefCover::is_gref_fragment(name);
+    });
+    const multipass::CoverageEstimate estimate = multipass::estimate_coverage(
+        *dynamic_cast<const PathPositionHandleGraph*>(loaded.graph), reads, names,
+        multipass::ReferencePathTable(opts.ref_paths, opts.ref_path_offsets,
+                                      refs.ref_path_ploidies),
+        ploidy_regions.has_value() ? &*ploidy_regions : nullptr);
+    if (opts.show_progress) {
+        // Format the line in its own stream, so that the precision stays off `cerr`.
+        std::ostringstream line;
+        line << "[vg call] base coverage: ";
+        if (estimate.coverage > 0) {
+            line << std::fixed << std::setprecision(1) << estimate.coverage << "x, the median of ";
+        } else {
+            line << "not estimated, from ";
+        }
+        line << estimate.covered << " positions with reads of " << estimate.sampled
+             << " diploid reference positions sampled";
+        cerr << line.str() << endl;
+    }
+    return estimate.coverage > 0 ? optional<double>(estimate.coverage) : std::nullopt;
 }
 
 int main_call(int argc, char** argv) {
@@ -3593,6 +3652,12 @@ int main_call(int argc, char** argv) {
         if (multipass_caller != nullptr) {
             multipass_settings.read_phasing = opts.read_phasing;
             multipass_settings.read_phasing_params = opts.read_phasing_params;
+            optional<double> coverage = opts.assembly.coverage;
+            if (!coverage.has_value() && (opts.off_panel || opts.assembly.enabled)) {
+                coverage = estimate_base_coverage(opts, loaded, refs, *genotyper.read_source,
+                                                  multipass_settings.ploidy_regions);
+                multipass_settings.assembly.coverage = coverage;
+            }
             if (opts.off_panel) {
                 // The reads are counted as they are fetched, from the first site on.
                 EditCountParams count_params;
@@ -3600,9 +3665,8 @@ int main_call(int argc, char** argv) {
                     count_params.max_indel_length = 1000;
                     count_params.cluster_large_indels = true;
                 }
-                if (opts.assembly.coverage.value_or(0.0) > 0) {
-                    opts.off_panel_bar.scale_to_coverage(*opts.assembly.coverage,
-                                                         count_params.min_fragments);
+                if (coverage.value_or(0.0) > 0) {
+                    opts.off_panel_bar.scale_to_coverage(*coverage, count_params.min_fragments);
                 }
                 if (opts.preset == "hifi" && genotyper.likelihood_calculator->hp_model() != nullptr) {
                     opts.off_panel_bar.hp_model = genotyper.likelihood_calculator->hp_model();
