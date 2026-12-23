@@ -2547,5 +2547,108 @@ TEST_CASE("Nested level=1 intra-parent repeat extension runs on HiFi without cro
     }
 }
 
+
+TEST_CASE("Phased DIRECT_HP retains spelled second-strand allele when rebuilding single site",
+          "[read_consensus_step][hp_likelihood]") {
+    const string tmp_path = "/tmp/vg_test_phased_hp_pin_handoff.csv";
+    {
+        std::ofstream out(tmp_path);
+        out << "base,strand,left,right,n,m,count,probability,logProbabilityDb\n";
+        for (int strand = 0; strand <= 1; ++strand) {
+            for (int n = 10; n <= 30; ++n) {
+                for (int m = 10; m <= 30; ++m) {
+                    const int d = std::abs(n - m);
+                    const double db = (d == 0) ? -0.5 : (-6.0 * d);
+                    const double prob = std::pow(10.0, db / 10.0);
+                    out << "A," << strand << ",*,*," << n << "," << m << ",100," << prob << ","
+                        << db << "\n";
+                }
+            }
+        }
+    }
+    string err;
+    auto model = HomopolymerModel::load(tmp_path, err);
+    std::remove(tmp_path.c_str());
+    REQUIRE(model != nullptr);
+
+    // Adjacent SNV (2 vs 3) phases reads into strand 0 and strand 1 ahead of a 21A extended HP.
+    // Panel spells 21A (node 5, ref) and 23A (node 7) on both haplotypes; 22A (node 6) is an
+    // existing uncalled graph allele, and 25A is absent from the graph.
+    auto make = [](bdsg::HashGraph& g) {
+        const string flank = "CGTACGTTAGCGATCGATGCTAGCATCGATCGATCGATCG";
+        g.create_handle(flank + "G", 1);
+        g.create_handle("C", 2);
+        g.create_handle("T", 3);
+        string sep;
+        for (int i = 0; i < 210; ++i) {
+            sep += "CGTAG";
+        }
+        g.create_handle(sep + "GCTAGCATCGATCGATCGATCGATCGATCGATCGATCC", 4);
+        g.create_handle("G", 5);       // 0 extra A (ref, 21A total via node 8)
+        g.create_handle("GA", 6);      // 1 extra A (uncalled existing allele, 22A)
+        g.create_handle("GAA", 7);     // 2 extra A (called on both strands, 23A)
+        g.create_handle(string(21, 'A') + "GCTAGCATCGATCGATCGATCGATCGATCGATCGATC", 8);
+        for (nid_t snv : {nid_t(2), nid_t(3)}) {
+            g.create_edge(g.get_handle(1), g.get_handle(snv));
+            g.create_edge(g.get_handle(snv), g.get_handle(4));
+        }
+        for (nid_t hp : {nid_t(5), nid_t(6), nid_t(7)}) {
+            g.create_edge(g.get_handle(4), g.get_handle(hp));
+            g.create_edge(g.get_handle(hp), g.get_handle(8));
+        }
+    };
+    bdsg::HashGraph g;
+    make(g);
+    // Panel has 23A (node 7) on both haplotypes, so linkage initially calls 23A|23A.
+    const vector<vector<nid_t>> panel{
+        {1, 2, 4, 7, 8},
+        {1, 3, 4, 7, 8},
+        {1, 2, 4, 7, 8},
+        {1, 3, 4, 7, 8},
+    };
+    vector<Alignment> reads;
+    int rid = 0;
+    // Strand 0 (SNV node 2): 12 reads with 25A (inserted AA on node 7).
+    for (int i = 0; i < 12; ++i) {
+        reads.push_back(read_with(g, "s0_" + std::to_string(rid++), {1, 2, 4, 7, 8}, {}, {},
+                                  {{nid_t(7), {1, "AAAA"}}}));
+    }
+    // Strand 1 (SNV node 3): 12 reads with 22A (existing uncalled allele node 6).
+    for (int i = 0; i < 12; ++i) {
+        reads.push_back(read_of(g, "s1_" + std::to_string(rid++), {1, 3, 4, 6, 8}));
+    }
+
+    ReadConsensusOptions opts;
+    opts.enabled = true;
+    opts.consensus.method = ConsensusMethod::plegma;
+    opts.consensus.keep_homopolymer_lengths = false;
+    opts.consensus.homopolymer_min_run = 0;
+    const Called called = call_graph(make, panel, reads, opts, false, false, false, nullptr, nullptr, model);
+    CAPTURE(called.report, called.records);
+
+    bool saw_hp_cr = false;
+    for (const string& rec : called.records) {
+        if (field(rec, 2).find(">4>8") == string::npos) {
+            continue;
+        }
+        saw_hp_cr = true;
+        const string info = field(rec, 7);
+        const string fmt = field(rec, 8);
+        const string sample = field(rec, 9);
+        const string alts = field(rec, 4);
+        CAPTURE(rec);
+        REQUIRE(info.find("CR") != string::npos);
+        // Pinned genotype has no GL field.
+        REQUIRE(fmt.find("GL") == string::npos);
+        // Both GAAAA (25A) and GA (22A) must be present and called as the diploid het.
+        REQUIRE(alts.find("GAAAA") != string::npos);
+        REQUIRE(alts.find("GA") != string::npos);
+        const string gt = sample.substr(0, sample.find(':'));
+        REQUIRE((gt == "1|2" || gt == "2|1" || gt == "1/2" || gt == "2/1"
+                 || gt == "2|3" || gt == "3|2" || gt == "2/3" || gt == "3/2"));
+    }
+    REQUIRE(saw_hp_cr);
+}
+
 }
 }

@@ -2658,7 +2658,19 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
 
     if (effective_run.members.size() == 1 && !effective_run.extended()) {
         // A snarl on its own gains no consensus that one of its alleles spells.
+        const optional<string> saved_consensus[2] = {
+            found.strands[0].consensus, found.strands[1].consensus};
         drop_spelled(parts, *snarls[effective_run.members.front()], found);
+        if (!options.consensus.keep_homopolymer_lengths && tl_phased_hp_strands && found.treats()) {
+            // When one strand introduces a new allele so `build_site` rebuilds the site from
+            // {ref, called, proposals}, retain the other strand's already-spelled consensus so
+            // `treat_run` can match both phased HP alleles on the rebuilt site and pin them.
+            for (int strand = 0; strand < 2; ++strand) {
+                if (!found.strands[strand].consensus && saved_consensus[strand]) {
+                    found.strands[strand].consensus = saved_consensus[strand];
+                }
+            }
+        }
     }
     if (!found.treats()) {
         leave_alone();
