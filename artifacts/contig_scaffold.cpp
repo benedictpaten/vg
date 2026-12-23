@@ -126,14 +126,16 @@ vector<uint64_t> kmers_not_in(const string& bases, const string* other) {
     return out;
 }
 
-/// Return how many of the first bases of `prefix` the bases of `held` already spell: the
-/// length of the stretch of `prefix` from its start that its 31-mers found in `held` cover, each
-/// 31-mer of the stretch being one. A prefix shorter than a 31-mer, or whose first 31-mer
-/// `held` lacks, gives 0.
+/// Return how many of the first bases of `prefix` the bases of `held` already spell. Where at
+/// least a quarter of the 31-mers of `prefix` are in `held`, all of it: a copy that differs from
+/// the guide by an edit every few dozen bases, as an assembled satellite does from called bases,
+/// still shares that many. Otherwise the length of the stretch of `prefix` from its start that
+/// its 31-mers found in `held` cover, each 31-mer of the stretch being one. A prefix shorter than
+/// a 31-mer, or whose first 31-mer `held` lacks and that shares less than the quarter, gives 0.
 size_t held_prefix(const string& prefix, const string& held) {
     vector<pair<uint64_t, uint32_t>> wanted;
     for_each_kmer(prefix, [&](uint64_t code, uint32_t at) { wanted.emplace_back(code, at); });
-    if (wanted.empty() || wanted.front().second != 0) {
+    if (wanted.empty()) {
         return 0;
     }
     std::sort(wanted.begin(), wanted.end());
@@ -144,6 +146,10 @@ size_t held_prefix(const string& prefix, const string& held) {
             found[at->second] = 1;
         }
     });
+    const size_t shared = std::count(found.begin(), found.end(), char(1));
+    if (4 * shared >= wanted.size()) {
+        return prefix.size();
+    }
     // The 31-mers of `prefix` start at every base up to its last 31 bases, unless a base other
     // than ACGT breaks them; the stretch ends at the first start not found.
     size_t start = 0;
@@ -1492,8 +1498,9 @@ Walk Scaffolder::walk(int strand, int64_t start, int64_t end, const vector<const
                 // over. Where those are copies of the called bases that open the gap after it, as
                 // where a panel sizes or orders a repeat array differently, filling them would
                 // give them twice: as many of the gap's first bases as the contig already spells,
-                // up to the surplus, are left out of the fill. A surplus that is an insertion
-                // the guide lacks spells none of them and leaves the fill whole.
+                // up to the surplus, are left out of the fill, all of them where it shares a
+                // quarter of their 31-mers. A surplus that is an insertion the guide lacks spells
+                // none of them and leaves the fill whole.
                 const int64_t most = std::min(fill_to, reached + surplus) - reached;
                 const size_t held = held_prefix(guide.substr(reached, most),
                                                 allele.bases.substr(previous_at, previous_length));

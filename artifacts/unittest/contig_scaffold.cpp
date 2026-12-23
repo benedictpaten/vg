@@ -755,6 +755,21 @@ TEST_CASE("Called bases between two contigs are cut by those the first already s
             REQUIRE(abutting.alleles[0]->fill_bases == 0);
             REQUIRE(junction_names(*abutting.alleles[0]) == vector<string>{"bound", "abut", "bound"});
         }
+        SECTION("and where it holds the whole gap with a substitution every 60 bases, as well") {
+            // No 31-mer from the gap's first base is in the contig, but half of the gap's are.
+            string copy = called.substr(2000, 600);
+            for (size_t i = 30; i < copy.size(); i += 60) {
+                copy[i] = copy[i] == 'A' ? 'C' : 'A';
+            }
+            const string diverged = before.substr(2000) + called.substr(0, 1000) + copy + called.substr(1000, 1000);
+            const ScaffoldResult abutting =
+                scaffold_alleles(one, {{"a", diverged, nullopt}, {"z", z, nullopt}}, {});
+            REQUIRE(abutting.alleles[0]->contigs == vector<string>{"a+", "z+"});
+            REQUIRE(abutting.alleles[0]->fill_bases == 0);
+            REQUIRE(abutting.alleles[0]->bases
+                    == called.substr(0, 1000) + copy + called.substr(1000, 1000) + called.substr(2600));
+            REQUIRE(junction_names(*abutting.alleles[0]) == vector<string>{"bound", "abut", "bound"});
+        }
     }
 }
 

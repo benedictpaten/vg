@@ -248,8 +248,8 @@ struct ScaffoldResult {
  *    to its first anchor wholly inside the site and it is used from there (`fill`); a contig
  *    with neither is not used. Each later contig: where it projects
  *    to start at or past the position reached, called bases fill to there (`fill`), less those
- *    first ones that the previous contig already spells (31-mers of its bases used covering them
- *    from the first), up to as many as it gave beyond the guide it took the walk over (its bases
+ *    first ones that the previous contig already spells (all of them where its bases used hold a
+ *    quarter of their 31-mers, else those its 31-mers cover from the first), up to as many as it gave beyond the guide it took the walk over (its bases
  *    used less the guide from where it started to where the walk resumed); `abut` where none
  *    are left;
  *    otherwise,
