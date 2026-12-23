@@ -204,6 +204,9 @@ static bool hp_indel_touches_branch(const HandleGraph& graph, const EditCandidat
     if (!c.is_indel() || c.sequence.empty() || c.walk.empty()) {
         return false;
     }
+    if (c.homopolymer != 0 && c.homopolymer < 2) {
+        return false;
+    }
     const char bc = static_cast<char>(std::toupper(static_cast<unsigned char>(c.sequence[0])));
     if (bc != 'A' && bc != 'C' && bc != 'G' && bc != 'T') {
         return false;
@@ -283,6 +286,9 @@ static bool hp_indel_touches_branch(const HandleGraph& graph, const EditCandidat
                 + (c.kind == 'D' ? static_cast<int64_t>(c.sequence.size()) : 0);
     while (r < static_cast<int64_t>(walk_seq.size()) && is_bc(walk_seq[r])) {
         ++r;
+    }
+    if (c.homopolymer == 0 && (r - (l + 1)) < 2) {
+        return false;
     }
 
     // Check internal node boundaries inside `c.walk` overlapped by the `bc` tract `[l + 1, r]`.

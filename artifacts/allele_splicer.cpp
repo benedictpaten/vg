@@ -502,23 +502,51 @@ bool AlleleSplicer::apply_step_edits(vector<StepEdit> step_edits, StepSequences&
     std::sort(step_edits.begin(), step_edits.end(),
               [](const StepEdit& a, const StepEdit& b) {
                   // Right to left. At one offset, put a replacement before an insertion in front
-                  // of it.
-                  return std::tie(a.step, b.at, b.removed, a.key)
-                         < std::tie(b.step, a.at, a.removed, b.key);
+                  // of it, and a non-empty replacement before a deletion (so a colliding 1-bp
+                  // homopolymer deletion + SNV resolves deterministically regardless of key order).
+                  const bool a_del = a.added.empty();
+                  const bool b_del = b.added.empty();
+                  return std::tie(a.step, b.at, b.removed, a_del, a.key)
+                         < std::tie(b.step, a.at, a.removed, b_del, b.key);
               });
     bool changed = false;
     // The last edit made, which is the one to the right of the next. An edit that was skipped
     // took no base, so it is in no other edit's way.
     const StepEdit* made = nullptr;
+    char made_orig_base = 0;
     for (const StepEdit& edit : step_edits) {
         if (made != nullptr && made->step == edit.step && edit.at + edit.removed > made->at
             && !(edit.removed == 0 && made->removed == 0 && edit.at == made->at)) {
+            // When a 1-bp deletion and a 1-bp substitution on the same strand left-align to the
+            // exact same homopolymer base (e.g. across a 1-bp panel node inside a run), apply the
+            // deletion to the immediately following identical base rather than silently dropping it.
+            if (made->at == edit.at && made->removed == 1 && edit.removed == 1
+                && made->added.size() == 1 && edit.added.empty() && made_orig_base != 0) {
+                const size_t after = made->at + made->added.size();
+                if (after < steps[made->step].size()) {
+                    if (steps[made->step][after] == made_orig_base) {
+                        steps[made->step].erase(after, 1);
+                        changed = true;
+                    }
+                } else {
+                    for (size_t s = made->step + 1; s < steps.size(); ++s) {
+                        if (!steps[s].empty()) {
+                            if (steps[s][0] == made_orig_base) {
+                                steps[s].erase(0, 1);
+                                changed = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
             continue;
         }
         string& spelled = steps[edit.step];
         if (edit.at + edit.removed > spelled.size()) {
             continue;
         }
+        made_orig_base = edit.removed == 1 ? spelled[edit.at] : 0;
         if (spelled.compare(edit.at, edit.removed, edit.added) != 0) {
             spelled.replace(edit.at, edit.removed, edit.added);
             changed = true;

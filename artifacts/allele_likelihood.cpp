@@ -1920,9 +1920,12 @@ void GraphAlignedAlleleLikelihoodCalculator::WalkChanges::adjust_row(
                     row[a] = hp_model->ln_prob(hp_site.base, hp_site.left, hp_site.right,
                                                hp_site.allele_lengths[a], obs_m, strand);
                 }
+                return;
             }
         }
-        return;
+        if (window_scored) {
+            return;
+        }
     }
     if (window_scored) {
         charge_window(walked, sequence, plain_scorer, row);
