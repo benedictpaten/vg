@@ -425,5 +425,65 @@ TEST_CASE("Called edits on widened run extensions are preserved when uncovered b
     REQUIRE(found == vector<size_t>({called_uncovered.record_key}));
 }
 
+
+TEST_CASE("Absorbed single-site parents remove children whose record_key changed in the same commit pass",
+          "[proposal_step]") {
+    StagedSiteTable staged; staged.start(1);
+    StagedSite parent;
+    parent.id = ">10>20";
+    parent.record_key = record_key_of(parent.id);
+    const size_t old_parent_key = parent.record_key;
+    staged.add_top_level(std::move(parent));
+
+    StagedSite child;
+    child.id = ">12>18";
+    child.record_key = record_key_of(child.id);
+    const size_t old_child_key = child.record_key;
+    child.placement.level = 1;
+    child.placement.parent_record_key = old_parent_key;
+    staged.add_nested(std::move(child));
+
+    StagedSite grandchild;
+    grandchild.id = ">14>16";
+    grandchild.record_key = record_key_of(grandchild.id);
+    const size_t old_grand_key = grandchild.record_key;
+    grandchild.placement.level = 2;
+    grandchild.placement.parent_record_key = old_child_key;
+    staged.add_nested(std::move(grandchild));
+
+    staged.gather_nested();
+    REQUIRE(staged.children_of(old_parent_key) != nullptr);
+
+    // Record the parent before in-place replacements run in commit().
+    unordered_set<size_t> absorbed_parents{old_parent_key, old_child_key};
+    unordered_set<size_t> absorbed;
+
+    // Simulate both parent (extended single-site run) and child (merged nested run) being replaced
+    // in place with new record keys while child keeps parent_record_key == old_parent_key.
+    const size_t new_parent_key = record_key_of(">9>21");
+    staged.queue(0)[0].id = ">9>21";
+    staged.queue(0)[0].record_key = new_parent_key;
+
+    const size_t new_child_key = record_key_of(">11>19");
+    staged.nested()[0].id = ">11>19";
+    staged.nested()[0].record_key = new_child_key;
+
+    // Deferred expansion reads the child's new record_key instead of the stale old_child_key.
+    ProposalStep::expand_absorbed_parents(staged, absorbed_parents, absorbed);
+    REQUIRE(absorbed.contains(new_child_key));
+    REQUIRE_FALSE(absorbed.contains(old_child_key));
+
+    unordered_set<size_t> removed;
+    staged.remove_with_nested(absorbed, [&](const StagedSite& gone) {
+        removed.insert(gone.record_key);
+    });
+    REQUIRE(removed.contains(new_child_key));
+    REQUIRE(removed.contains(old_grand_key));
+    REQUIRE_FALSE(removed.contains(new_parent_key));
+    REQUIRE(staged.queue(0).size() == 1);
+    REQUIRE(staged.queue(0)[0].record_key == new_parent_key);
+    REQUIRE(staged.nested().empty());
+}
+
 }
 }

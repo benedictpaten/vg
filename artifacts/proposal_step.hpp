@@ -194,6 +194,13 @@ public:
     static bool should_build_without_new_walk(bool assembled, const SiteRun& run,
                                               bool proposal_changes_called, bool hifi_hp_model);
 
+    /// Expand `absorbed_parents` through `staged_sites.children_of()` into `absorbed` using each
+    /// child's current `record_key`, so children replaced in place during the same commit pass
+    /// are removed instead of orphaned with a dangling `parent_record_key`.
+    static void expand_absorbed_parents(StagedSiteTable& staged_sites,
+                                        const unordered_set<size_t>& absorbed_parents,
+                                        unordered_set<size_t>& absorbed);
+
 private:
     /// Make the one site that `proposed.run`, of `sites`, becomes, with what each strand is
     /// called as across the run and each proposal as its alleles, and genotype it, into

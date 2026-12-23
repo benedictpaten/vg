@@ -857,6 +857,18 @@ bool edit_covered_by_merged(const HandleGraph& graph, const PhaseTable& phases,
     return true;
 }
 
+void ProposalStep::expand_absorbed_parents(StagedSiteTable& staged_sites,
+                                           const unordered_set<size_t>& absorbed_parents,
+                                           unordered_set<size_t>& absorbed) {
+    for (const size_t parent_key : absorbed_parents) {
+        if (const vector<size_t>* kids = staged_sites.children_of(parent_key)) {
+            for (const size_t kid : *kids) {
+                absorbed.insert(staged_sites.nested()[kid].record_key);
+            }
+        }
+    }
+}
+
 size_t ProposalStep::commit(const Parts& parts, const vector<StagedSite*>& sites,
                             vector<SiteProposals>& proposed) {
     // Every treated run takes the place of its members, whatever is treated under it: the
@@ -878,6 +890,9 @@ size_t ProposalStep::commit(const Parts& parts, const vector<StagedSite*>& sites
     }
     // The record keys of the sites that a run made one site takes the place of.
     unordered_set<size_t> absorbed;
+    // Parent keys whose children must be absorbed after all in-place replacements finish, so
+    // children whose record_key changed in this same commit() pass are not orphaned.
+    unordered_set<size_t> absorbed_parents;
     for (size_t t = 0; t < tasks.size(); ++t) {
         SiteProposals& treated = proposed[tasks[t]];
         const SiteRun& run = treated.run;
@@ -903,10 +918,8 @@ size_t ProposalStep::commit(const Parts& parts, const vector<StagedSite*>& sites
             for (const size_t i : run.members) {
                 absorbed.insert(sites[i]->record_key);
             }
-        } else if (const vector<size_t>* kids = parts.staged_sites->children_of(site.record_key)) {
-            for (const size_t kid : *kids) {
-                absorbed.insert(parts.staged_sites->nested()[kid].record_key);
-            }
+        } else if (parts.staged_sites->children_of(site.record_key) != nullptr) {
+            absorbed_parents.insert(site.record_key);
         }
         unordered_set<nid_t> junction_nodes;
         unordered_set<nid_t> ext_nodes;
@@ -954,6 +967,7 @@ size_t ProposalStep::commit(const Parts& parts, const vector<StagedSite*>& sites
     // Remove what the merged sites take the place of, which can be a site that gained an allele
     // or was made of a run itself. This moves the staged sites, so nothing above is read after
     // it.
+    expand_absorbed_parents(*parts.staged_sites, absorbed_parents, absorbed);
     if (!absorbed.empty()) {
         unordered_set<size_t> removed;
         parts.staged_sites->remove_with_nested(absorbed, [&](const StagedSite& gone) {
