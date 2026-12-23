@@ -19,19 +19,149 @@ using namespace std;
 namespace {
 struct LinearRepeatExt;
 
+inline char fast_upper(char c) {
+    return (c >= 'a' && c <= 'z') ? static_cast<char>(c - 32) : c;
+}
+
+bool has_edge_repeat(std::string_view s, bool from_end = false) {
+    const size_t floor_len = (s.size() > 100) ? 10 : 6;
+    for (size_t p = 1; p <= 6; ++p) {
+        const size_t need = std::max<size_t>(2 * p, floor_len);
+        if (s.size() < need) {
+            continue;
+        }
+        bool ok = true;
+        for (size_t k = p; k < need; ++k) {
+            const char a = from_end ? s[s.size() - 1 - k] : s[k];
+            const char b = from_end ? s[s.size() - 1 - (k - p)] : s[k - p];
+            if (fast_upper(a) != fast_upper(b)) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_low_complexity_repeat(std::string_view s) {
+    if (s.size() < 8) {
+        return false;
+    }
+    thread_local vector<uint8_t> covered;
+    covered.assign(s.size(), 0);
+    for (size_t p = 1; p <= 6; ++p) {
+        const size_t min_run = std::max<size_t>(2 * p, 6);
+        if (s.size() < min_run) {
+            continue;
+        }
+        size_t i = 0;
+        while (i + p < s.size()) {
+            size_t j = i + p;
+            while (j < s.size() && fast_upper(s[j]) == fast_upper(s[j - p])) {
+                ++j;
+            }
+            if (j - i >= min_run) {
+                for (size_t k = i; k < j; ++k) {
+                    covered[k] = 1;
+                }
+                i = j;
+            } else {
+                ++i;
+            }
+        }
+    }
+    const size_t cov = static_cast<size_t>(std::count(covered.begin(), covered.end(), uint8_t{1}));
+    return cov * 5 >= s.size() * 4;
+}
+
+int repeat_junction_kind(const HandleGraph& graph, const vector<handle_t>& junction_nodes,
+                         string* jseq_out = nullptr) {
+    string local_jseq;
+    string& jseq = (jseq_out != nullptr) ? *jseq_out : local_jseq;
+    jseq.clear();
+    for (const handle_t& h : junction_nodes) {
+        jseq += graph.get_sequence(h);
+    }
+    if (jseq.size() < 4) {
+        return 0;
+    }
+    size_t period = 0;
+    for (size_t p = 1; p <= 6; ++p) {
+        const size_t need = std::max<size_t>(2 * p, 4);
+        if (jseq.size() < need) {
+            continue;
+        }
+        bool ok = true;
+        for (size_t k = p; k < need; ++k) {
+            if (fast_upper(jseq[k]) != fast_upper(jseq[k - p])) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            period = p;
+            break;
+        }
+    }
+    if (period != 0 && (jseq.size() >= 6 || period <= 2)) {
+        bool all_match = true;
+        for (size_t k = period; k < jseq.size(); ++k) {
+            if (fast_upper(jseq[k]) != fast_upper(jseq[k - period])) {
+                all_match = false;
+                break;
+            }
+        }
+        if (all_match) {
+            return 1;
+        }
+    }
+    // Compound low-complexity tandem junctions (e.g., (CCCT)*n (CTTC)*m).
+    if (jseq.size() < 8 || jseq.size() > 200) {
+        return 0;
+    }
+    if (is_low_complexity_repeat(jseq)) {
+        return 1;
+    }
+    // Boundary-touching repeat run (e.g., pos794829: leading A*14 followed by unique seq).
+    if (has_edge_repeat(jseq, false) || has_edge_repeat(jseq, true)) {
+        return 2;
+    }
+    return 0;
+}
+
+struct RefNoisyPath {
+    vector<pgphase_noisy::Interval> raw;
+    vector<pgphase_noisy::Interval> padded;
+    int length = 0;
+};
+
+struct SnarlRefSpan {
+    int path_idx = -1;
+    int beg = 0;
+    int end = 0;
+    int iv_idx = -1;
+};
+
+struct RefNoisyIndex {
+    vector<RefNoisyPath> paths;
+    vector<SnarlRefSpan> spans;
+};
+
 /// Return whether the boundary between `anchor` and `interior` cuts through a pure homopolymer
 /// run of length >= 4 (with at least 1 base of the run inside `anchor`).
 bool boundary_ends_in_hp(const string& anchor, const string& interior, bool left_side) {
     if (anchor.empty() || interior.empty()) {
         return false;
     }
-    const char bc = static_cast<char>(
-        std::toupper(static_cast<unsigned char>(left_side ? anchor.back() : anchor.front())));
+    const char bc = fast_upper(left_side ? anchor.back() : anchor.front());
     if (bc != 'A' && bc != 'C' && bc != 'G' && bc != 'T') {
         return false;
     }
     auto is_bc = [bc](char ch) {
-        return static_cast<char>(std::toupper(static_cast<unsigned char>(ch))) == bc;
+        return fast_upper(ch) == bc;
     };
     size_t in_anchor = 0;
     if (left_side) {
@@ -349,20 +479,11 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
     constexpr int kCleanAnchorMinLen = 30;
     constexpr bool kEnableRuleA = true;
     constexpr bool kEnableRuleB = false;
-    struct RefNoisyPath {
-        vector<pgphase_noisy::Interval> raw;
-        vector<pgphase_noisy::Interval> padded;
-        int length = 0;
-    };
-    struct SnarlRefSpan {
-        int path_idx = -1;
-        int beg = 0;
-        int end = 0;
-        int iv_idx = -1;
-    };
+    RefNoisyIndex ref_idx;
+    ref_idx.spans.resize(snarls.size());
+    auto& ref_paths = ref_idx.paths;
+    auto& ref_spans = ref_idx.spans;
     unordered_map<string, int> ref_path_idx;
-    vector<RefNoisyPath> ref_paths;
-    vector<SnarlRefSpan> ref_spans(snarls.size());
     if (hifi_ref_noisy) {
         const PathPositionHandleGraph& pgraph = *parts.graph;
         for (size_t i = 0; i < snarls.size(); ++i) {
@@ -480,162 +601,6 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
         constexpr size_t kCleanJunctionMinBases = 40;
         constexpr size_t kOversizedRunMaxBases = 950;
         constexpr size_t kOversizedRunMaxSnarls = 10;
-        auto has_edge_repeat = [](const string& s, bool from_end = false) -> bool {
-            const size_t floor_len = (s.size() > 100) ? 10 : 6;
-            for (size_t p = 1; p <= 6; ++p) {
-                const size_t need = std::max<size_t>(2 * p, floor_len);
-                if (s.size() < need) {
-                    continue;
-                }
-                bool ok = true;
-                for (size_t k = p; k < need; ++k) {
-                    const char a = from_end ? s[s.size() - 1 - k] : s[k];
-                    const char b = from_end ? s[s.size() - 1 - (k - p)] : s[k - p];
-                    if (toupper((unsigned char)a) != toupper((unsigned char)b)) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if (ok) {
-                    return true;
-                }
-            }
-            return false;
-        };
-        auto is_low_complexity_repeat = [](const string& s) -> bool {
-            if (s.size() < 8) {
-                return false;
-            }
-            vector<uint8_t> covered(s.size(), 0);
-            for (size_t p = 1; p <= 6; ++p) {
-                const size_t min_run = std::max<size_t>(2 * p, 6);
-                if (s.size() < min_run) {
-                    continue;
-                }
-                size_t i = 0;
-                while (i + p < s.size()) {
-                    size_t j = i + p;
-                    while (j < s.size()
-                           && toupper((unsigned char)s[j])
-                                  == toupper((unsigned char)s[j - p])) {
-                        ++j;
-                    }
-                    if (j - i >= min_run) {
-                        for (size_t k = i; k < j; ++k) {
-                            covered[k] = 1;
-                        }
-                        i = j;
-                    } else {
-                        ++i;
-                    }
-                }
-            }
-            const size_t cov = (size_t)std::count(covered.begin(), covered.end(), (uint8_t)1);
-            return cov * 5 >= s.size() * 4;
-        };
-        auto repeat_junction_kind = [&](const vector<handle_t>& junction_nodes) -> int {
-            string jseq;
-            for (const handle_t& h : junction_nodes) {
-                jseq += graph.get_sequence(h);
-            }
-            if (jseq.size() < 4) {
-                return 0;
-            }
-            size_t period = 0;
-            for (size_t p = 1; p <= 6; ++p) {
-                const size_t need = std::max<size_t>(2 * p, 4);
-                if (jseq.size() < need) {
-                    continue;
-                }
-                bool ok = true;
-                for (size_t k = p; k < need; ++k) {
-                    if (toupper((unsigned char)jseq[k]) != toupper((unsigned char)jseq[k - p])) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if (ok) {
-                    period = p;
-                    break;
-                }
-            }
-            if (period != 0 && (jseq.size() >= 6 || period <= 2)) {
-                bool all_match = true;
-                for (size_t k = period; k < jseq.size(); ++k) {
-                    if (toupper((unsigned char)jseq[k])
-                        != toupper((unsigned char)jseq[k - period])) {
-                        all_match = false;
-                        break;
-                    }
-                }
-                if (all_match) {
-                    return 1;
-                }
-            }
-            // Compound low-complexity tandem junctions (e.g., (CCCT)*n (CTTC)*m).
-            if (jseq.size() < 8 || jseq.size() > 200) {
-                return 0;
-            }
-            vector<uint8_t> covered(jseq.size(), 0);
-            for (size_t p = 1; p <= 6; ++p) {
-                const size_t min_run = std::max<size_t>(2 * p, 6);
-                if (jseq.size() < min_run) {
-                    continue;
-                }
-                size_t i = 0;
-                while (i + p < jseq.size()) {
-                    size_t j = i + p;
-                    while (j < jseq.size()
-                           && toupper((unsigned char)jseq[j])
-                                  == toupper((unsigned char)jseq[j - p])) {
-                        ++j;
-                    }
-                    if (j - i >= min_run) {
-                        for (size_t k = i; k < j; ++k) {
-                            covered[k] = 1;
-                        }
-                        i = j;
-                    } else {
-                        ++i;
-                    }
-                }
-            }
-            const size_t cov = (size_t)std::count(covered.begin(), covered.end(), (uint8_t)1);
-            if (cov * 5 >= jseq.size() * 4) {
-                return 1;
-            }
-            // Boundary-touching repeat run (e.g., pos794829: leading A*14 followed by unique seq).
-            if (jseq.size() <= 200) {
-                auto edge_repeat = [](const string& s) -> bool {
-                    const size_t floor_len = (s.size() > 100) ? 10 : 6;
-                    for (size_t p = 1; p <= 6; ++p) {
-                        const size_t need = std::max<size_t>(2 * p, floor_len);
-                        if (s.size() < need) {
-                            continue;
-                        }
-                        bool ok = true;
-                        for (size_t k = p; k < need; ++k) {
-                            if (toupper((unsigned char)s[k]) != toupper((unsigned char)s[k - p])) {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if (ok) {
-                            return true;
-                        }
-                    }
-                    return false;
-                };
-                if (edge_repeat(jseq)) {
-                    return 2;
-                }
-                const string rev_jseq(jseq.rbegin(), jseq.rend());
-                if (edge_repeat(rev_jseq)) {
-                    return 2;
-                }
-            }
-            return 0;
-        };
         for (size_t i = 0; i < snarls.size(); ++i) {
             if (next[i] == none || blocked[i] || blocked[next[i]]) {
                 continue;
@@ -649,60 +614,51 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
                 sig[i] = std::max(sig[i], gap_signal);
                 sig[next[i]] = std::max(sig[next[i]], gap_signal);
             } else if (hifi_plegma) {
-                int jkind = repeat_junction_kind(nodes_after[i]);
+                string jseq;
+                int jkind = repeat_junction_kind(graph, nodes_after[i], &jseq);
                 double min_sig = (jkind == 1) ? 0.5 : 1.5;
-                if (jkind == 0) {
-                    string jseq;
-                    for (const handle_t& h : nodes_after[i]) {
-                        jseq += graph.get_sequence(h);
-                        if (jseq.size() > 20) {
-                            break;
-                        }
-                    }
-                    if (!jseq.empty() && jseq.size() <= 20) {
-                        const char bc = (char)toupper((unsigned char)jseq[0]);
-                        const bool single_base =
-                            (bc == 'A' || bc == 'C' || bc == 'G' || bc == 'T')
-                            && std::all_of(jseq.begin(), jseq.end(), [bc](char c) {
-                                   return (char)toupper((unsigned char)c) == bc;
-                               });
-                        if (single_base) {
-                            auto pure_hp_side = [&](const StagedSite& st, bool from_end) {
-                                const CandidateAlleles& ca = st.alleles;
-                                if (ca.walks.size() < 2) {
+                if (jkind == 0 && !jseq.empty() && jseq.size() <= 20) {
+                    const char bc = fast_upper(jseq[0]);
+                    const bool single_base =
+                        (bc == 'A' || bc == 'C' || bc == 'G' || bc == 'T')
+                        && std::all_of(jseq.begin(), jseq.end(), [bc](char c) {
+                               return fast_upper(c) == bc;
+                           });
+                    if (single_base) {
+                        auto pure_hp_side = [&](const StagedSite& st, bool from_end) {
+                            const CandidateAlleles& ca = st.alleles;
+                            if (ca.walks.size() < 2) {
+                                return false;
+                            }
+                            const handle_t hs = parts.sites->get_site_start(st.net);
+                            const handle_t he = parts.sites->get_site_end(st.net);
+                            const size_t bl = graph.get_length(hs);
+                            const size_t al = graph.get_length(he);
+                            size_t min_l = std::numeric_limits<size_t>::max();
+                            size_t max_l = 0;
+                            for (size_t a = 0; a < ca.walks.size(); ++a) {
+                                const string sp = ca.sequence(graph, a);
+                                if (ca.walks[a].size() < 2 || ca.walks[a].front() != hs
+                                    || ca.walks[a].back() != he || sp.size() < bl + al) {
                                     return false;
                                 }
-                                const handle_t hs = parts.sites->get_site_start(st.net);
-                                const handle_t he = parts.sites->get_site_end(st.net);
-                                const size_t bl = graph.get_length(hs);
-                                const size_t al = graph.get_length(he);
-                                size_t min_l = std::numeric_limits<size_t>::max();
-                                size_t max_l = 0;
-                                for (size_t a = 0; a < ca.walks.size(); ++a) {
-                                    const string sp = ca.sequence(graph, a);
-                                    if (ca.walks[a].size() < 2 || ca.walks[a].front() != hs
-                                        || ca.walks[a].back() != he || sp.size() < bl + al) {
+                                const std::string_view inner(sp.data() + bl, sp.size() - bl - al);
+                                min_l = std::min(min_l, inner.size());
+                                max_l = std::max(max_l, inner.size());
+                                if (!inner.empty()) {
+                                    const char edge =
+                                        fast_upper(from_end ? inner.back() : inner.front());
+                                    if (edge != bc) {
                                         return false;
                                     }
-                                    const string inner = sp.substr(bl, sp.size() - bl - al);
-                                    min_l = std::min(min_l, inner.size());
-                                    max_l = std::max(max_l, inner.size());
-                                    if (!inner.empty()) {
-                                        const char edge =
-                                            (char)toupper((unsigned char)(from_end ? inner.back()
-                                                                                   : inner.front()));
-                                        if (edge != bc) {
-                                            return false;
-                                        }
-                                    }
                                 }
-                                return min_l != max_l;
-                            };
-                            if (pure_hp_side(*snarls[i], true)
-                                && pure_hp_side(*snarls[next[i]], false)) {
-                                jkind = 1;
-                                min_sig = 0.25;
                             }
+                            return min_l != max_l;
+                        };
+                        if (pure_hp_side(*snarls[i], true)
+                            && pure_hp_side(*snarls[next[i]], false)) {
+                            jkind = 1;
+                            min_sig = 0.25;
                         }
                     }
                 }
@@ -830,32 +786,30 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
                     || alone[left].run_end_gap != 0 || alone[right].run_start_gap != 0) {
                     return false;
                 }
-                if (repeat_junction_kind(nodes_after[left]) != 0) {
-                    return false;
-                }
                 string jseq;
-                for (const handle_t& h : nodes_after[left]) {
-                    jseq += graph.get_sequence(h);
+                if (repeat_junction_kind(graph, nodes_after[left], &jseq) != 0) {
+                    return false;
                 }
                 if (jseq.size() < kCleanJunctionMinBases) {
                     return false;
                 }
                 if (jseq.size() > 200) {
-                    const string head = jseq.substr(0, 100);
-                    const string tail = jseq.substr(jseq.size() - 100);
+                    const std::string_view head(jseq.data(), 100);
+                    const std::string_view tail(jseq.data() + jseq.size() - 100, 100);
                     if (is_low_complexity_repeat(head) || is_low_complexity_repeat(tail)
                         || has_edge_repeat(head, false) || has_edge_repeat(tail, true)) {
                         return false;
                     }
+                    const size_t edge_len = std::min<size_t>(jseq.size(), 150);
                     const auto head_ivs = pgphase_noisy::extension_intervals(
-                        jseq.substr(0, std::min<size_t>(jseq.size(), 150)));
+                        std::string_view(jseq.data(), edge_len));
                     const auto tail_ivs = pgphase_noisy::extension_intervals(
-                        jseq.substr(jseq.size() - std::min<size_t>(jseq.size(), 150)));
+                        std::string_view(jseq.data() + jseq.size() - edge_len, edge_len));
                     const auto hw = pgphase_noisy::widen_interval(head_ivs, 0, 1);
                     if (hw.end >= pgphase_noisy::kDefaultSplitFlank) {
                         return false;
                     }
-                    const int tlen = static_cast<int>(std::min<size_t>(jseq.size(), 150));
+                    const int tlen = static_cast<int>(edge_len);
                     const auto tw = pgphase_noisy::widen_interval(tail_ivs, tlen - 1, tlen);
                     if (tlen - tw.beg >= pgphase_noisy::kDefaultSplitFlank) {
                         return false;
@@ -1081,7 +1035,7 @@ size_t detect_leading_period(const string& s) {
         }
         bool ok = true;
         for (size_t i = p; i < need; ++i) {
-            if (toupper((unsigned char)s[i]) != toupper((unsigned char)s[i - p])) {
+            if (fast_upper(s[i]) != fast_upper(s[i - p])) {
                 ok = false;
                 break;
             }
@@ -1115,8 +1069,7 @@ std::pair<size_t, size_t> detect_leading_repeat(const string& s, bool* used_offs
                 }
                 bool ok = true;
                 for (size_t i = cand_p; i < need; ++i) {
-                    if (toupper((unsigned char)s[off + i])
-                        != toupper((unsigned char)s[off + i - cand_p])) {
+                    if (fast_upper(s[off + i]) != fast_upper(s[off + i - cand_p])) {
                         ok = false;
                         break;
                     }
@@ -1139,8 +1092,7 @@ std::pair<size_t, size_t> detect_leading_repeat(const string& s, bool* used_offs
         return {0, 0};
     }
     size_t run_len = start_off + p;
-    while (run_len < s.size()
-           && toupper((unsigned char)s[run_len]) == toupper((unsigned char)s[run_len - p])) {
+    while (run_len < s.size() && fast_upper(s[run_len]) == fast_upper(s[run_len - p])) {
         ++run_len;
     }
     // For period >= 2 repeats, tolerate a single 1-bp mismatch or interruption when >= 10 bp
@@ -1154,7 +1106,7 @@ std::pair<size_t, size_t> detect_leading_repeat(const string& s, bool* used_offs
         size_t cont = mm + 1;
         while (cont < s.size()) {
             const size_t ref_idx = (cont == mm + p) ? (cont - 2 * p) : (cont - p);
-            if (toupper((unsigned char)s[cont]) != toupper((unsigned char)s[ref_idx])) {
+            if (fast_upper(s[cont]) != fast_upper(s[ref_idx])) {
                 break;
             }
             ++cont;
@@ -1162,9 +1114,7 @@ std::pair<size_t, size_t> detect_leading_repeat(const string& s, bool* used_offs
         // Case B: 1-bp insertion/interruption at `mm` (period-p repeat resumes at `mm + 1`).
         if (cont < mm + 1 + 10 && mm + 1 + p < s.size()) {
             size_t cont_b = mm + 1 + p;
-            while (cont_b < s.size()
-                   && toupper((unsigned char)s[cont_b])
-                          == toupper((unsigned char)s[cont_b - p])) {
+            while (cont_b < s.size() && fast_upper(s[cont_b]) == fast_upper(s[cont_b - p])) {
                 ++cont_b;
             }
             if (cont_b >= mm + 1 + std::max<size_t>(10, 2 * p)) {
@@ -1190,17 +1140,14 @@ std::pair<size_t, size_t> detect_leading_repeat(const string& s, bool* used_offs
                 }
                 bool ok = true;
                 for (size_t i = p2; i < need; ++i) {
-                    if (toupper((unsigned char)s[base_off + i])
-                        != toupper((unsigned char)s[base_off + i - p2])) {
+                    if (fast_upper(s[base_off + i]) != fast_upper(s[base_off + i - p2])) {
                         ok = false;
                         break;
                     }
                 }
                 if (ok) {
                     size_t end2 = base_off + p2;
-                    while (end2 < s.size()
-                           && toupper((unsigned char)s[end2])
-                                  == toupper((unsigned char)s[end2 - p2])) {
+                    while (end2 < s.size() && fast_upper(s[end2]) == fast_upper(s[end2 - p2])) {
                         ++end2;
                     }
                     if (end2 > best_end) {
@@ -1259,12 +1206,8 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
     // Walk backwards from `start` along unique linear nodes, building reversed text.
     {
         vector<handle_t> chain{start};
-        vector<size_t> node_end_off{graph.get_sequence(start).size()};
-        string rev;
-        {
-            const string s0 = graph.get_sequence(start);
-            rev.assign(s0.rbegin(), s0.rend());
-        }
+        vector<size_t> node_end_off{ext.ext_before.size()};
+        string rev(ext.ext_before.rbegin(), ext.ext_before.rend());
         handle_t cur = start;
         while (rev.size() < max_ext_bases && chain.size() < kMaxRepeatExtNodes) {
             handle_t prev;
@@ -1412,8 +1355,8 @@ LinearRepeatExt extend_linear_repeat_bounds(const HandleGraph& graph, handle_t s
     // Walk forwards from `end` along unique linear nodes.
     {
         vector<handle_t> chain{end};
-        vector<size_t> node_end_off{graph.get_sequence(end).size()};
-        string fwd = graph.get_sequence(end);
+        vector<size_t> node_end_off{ext.ext_after.size()};
+        string fwd = ext.ext_after;
         handle_t cur = end;
         while (fwd.size() < max_ext_bases && chain.size() < kMaxRepeatExtNodes) {
             handle_t next;
@@ -1951,12 +1894,13 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                         strand_of.assign(obs.size(), -1);
                         size_t told = 0;
                         const size_t key = first_site.record_key;
-                        unordered_map<uint64_t, double> own;
+                        thread_local unordered_map<uint64_t, double> tl_own;
+                        tl_own.clear();
                         const bool have_own =
-                            parts.read_strands->site_own_strand_log_odds(key, own);
+                            parts.read_strands->site_own_strand_log_odds(key, tl_own);
                         for (size_t r = 0; r < obs.size(); ++r) {
                             const double log_odds = parts.read_strands->read_strand_log_odds(
-                                key, obs[r].name, have_own ? &own : nullptr);
+                                key, obs[r].name, have_own ? &tl_own : nullptr);
                             if (std::isfinite(log_odds) && log_odds != 0.0) {
                                 strand_of[r] = log_odds > 0.0 ? 0 : 1;
                                 ++told;
@@ -2436,14 +2380,59 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
         const AlleleLikelihoodCalculator& calculator = parts.genotyper->calculator();
         if (!read_bases.empty()) {
             const float min_freq = options.consensus.keep_homopolymer_lengths ? 0.25f : 0.18f;
-            PlegmaDiploidResult res =
-                phased_ok
-                    ? plegma_phased_consensus_vg(read_bases, read_hap, read_rev, flank_l, flank_r,
-                                                 options.consensus.max_reads,
-                                                 options.consensus.hp_model.get())
-                    : plegma_clustered_consensus_vg(
-                          read_bases, read_rev, flank_l, flank_r, options.consensus.max_reads,
-                          options.consensus.hp_model.get(), 2, min_freq);
+            auto has_hp5 = [](const string& a, const string& b, const string& c) -> bool {
+                char prev = 0;
+                int run_len = 0;
+                for (const string* part : {&a, &b, &c}) {
+                    for (char ch : *part) {
+                        const char u = fast_upper(ch);
+                        if (u == prev && (u == 'A' || u == 'C' || u == 'G' || u == 'T')) {
+                            if (++run_len >= 5) {
+                                return true;
+                            }
+                        } else {
+                            prev = u;
+                            run_len = 1;
+                        }
+                    }
+                }
+                return false;
+            };
+            bool unanimous_called = false;
+            size_t unan_support[2] = {0, 0};
+            if (phased_ok
+                && (options.consensus.keep_homopolymer_lengths
+                    || options.consensus.hp_model == nullptr
+                    || (!has_hp5(flank_l, win_called[0], flank_r)
+                        && !has_hp5(flank_l, win_called[1], flank_r)))) {
+                unanimous_called = true;
+                for (size_t ri = 0; ri < read_bases.size(); ++ri) {
+                    const int h = read_hap[ri];
+                    if ((h != 0 && h != 1) || read_bases[ri] != win_called[h]) {
+                        unanimous_called = false;
+                        break;
+                    }
+                    ++unan_support[h];
+                }
+                if (unan_support[0] == 0 || unan_support[1] == 0) {
+                    unanimous_called = false;
+                }
+            }
+            PlegmaDiploidResult res;
+            if (unanimous_called) {
+                res.strand[0] = win_called[0];
+                res.strand[1] = win_called[1];
+                res.read_cluster = read_hap;
+            } else {
+                res = phased_ok
+                          ? plegma_phased_consensus_vg(read_bases, read_hap, read_rev, flank_l,
+                                                       flank_r, options.consensus.max_reads,
+                                                       options.consensus.hp_model.get())
+                          : plegma_clustered_consensus_vg(
+                                read_bases, read_rev, flank_l, flank_r,
+                                options.consensus.max_reads, options.consensus.hp_model.get(), 2,
+                                min_freq);
+            }
             bool use_phased = phased_ok;
             // HiFi-only port of pgphaseMojo's msa_passes.mojo:_collapsed_non_hp_het fallback:
             // when phased consensus returns empty/single-part, or collapses a non-homopolymer
@@ -2872,16 +2861,80 @@ vector<SiteProposals> ReadConsensusStep::treat_all(const Parts& parts,
             treat(w);
         }
     } else {
+        // Sort each window batch by descending estimated cost so heavy multi-site runs and long
+        // spans start first (the leader also fetches the window) and do not become tail
+        // stragglers inside their taskgroup. `found_run`/`found_alone` are indexed by
+        // `work[w].index`, so the output order is unchanged.
+        auto work_cost = [&](const Work& item) -> size_t {
+            if (item.alone) {
+                return alone[item.index].longest;
+            }
+            const Run& r = tested[item.index];
+            size_t span = 0;
+            for (const size_t m : r.members) {
+                span += alone[m].longest;
+            }
+            // Bias multi-site runs ahead of single sites of equal span.
+            return (1ULL << 32) + r.members.size() * 1024 + span;
+        };
+        vector<size_t> order(work.size());
+        for (size_t w = 0; w < work.size(); ++w) {
+            order[w] = w;
+        }
+        for (size_t b = 0; b + 1 < starts.size(); ++b) {
+            const size_t beg = starts[b];
+            const size_t end = starts[b + 1];
+            // Keep a lightweight single-site item in `order[beg]` so window prefetch completes
+            // immediately before `#pragma omp taskgroup` launches heavy multi-site runs in parallel.
+            if (beg + 1 < end && !work[order[beg]].alone) {
+                for (size_t k = beg + 1; k < end; ++k) {
+                    if (work[order[k]].alone) {
+                        std::swap(order[beg], order[k]);
+                        break;
+                    }
+                }
+            }
+            if (beg + 2 < end) {
+                std::sort(order.begin() + static_cast<ptrdiff_t>(beg + 1),
+                          order.begin() + static_cast<ptrdiff_t>(end),
+                          [&](size_t a, size_t c) {
+                              const size_t ca = work_cost(work[a]);
+                              const size_t cc = work_cost(work[c]);
+                              if (ca != cc) {
+                                  return ca > cc;
+                              }
+                              return a < c;
+                          });
+            }
+        }
 #pragma omp parallel
 #pragma omp single
         for (size_t b = 0; b + 1 < starts.size(); ++b) {
 #pragma omp task firstprivate(b) default(shared)
             {
-                treat(starts[b]);
+                const size_t beg = starts[b];
+                const size_t end = starts[b + 1];
+                treat(order[beg]);
 #pragma omp taskgroup
-                for (size_t w = starts[b] + 1; w < starts[b + 1]; ++w) {
+                for (size_t pos = beg + 1; pos < end; ) {
+                    const size_t w = order[pos];
+                    if (!work[w].alone) {
+                        ++pos;
 #pragma omp task firstprivate(w) default(shared)
-                    treat(w);
+                        treat(w);
+                    } else {
+                        // Batch up to 4 single-site items per task to reduce libgomp task overhead.
+                        size_t chunk_end = pos + 1;
+                        while (chunk_end < end && chunk_end - pos < 4
+                               && work[order[chunk_end]].alone) {
+                            ++chunk_end;
+                        }
+#pragma omp task firstprivate(pos, chunk_end) default(shared)
+                        for (size_t k = pos; k < chunk_end; ++k) {
+                            treat(order[k]);
+                        }
+                        pos = chunk_end;
+                    }
                 }
             }
         }
@@ -2924,28 +2977,38 @@ vector<SiteProposals> ReadConsensusStep::treat_all(const Parts& parts,
     unordered_set<nid_t> claimed_ext_outer;
     vector<SiteProposals> kept;
     kept.reserve(proposed.size());
+    vector<nid_t> own_bounds;
+    vector<nid_t> interior;
+    vector<nid_t> outer;
     for (SiteProposals& p : proposed) {
         if (!p.run.extended()) {
             kept.push_back(std::move(p));
             continue;
         }
-        unordered_set<nid_t> own_bounds;
+        own_bounds.clear();
         for (const size_t idx : p.run.members) {
-            own_bounds.insert(parts.graph->get_id(parts.sites->get_site_start(snarls[idx]->net)));
-            own_bounds.insert(parts.graph->get_id(parts.sites->get_site_end(snarls[idx]->net)));
+            own_bounds.push_back(parts.graph->get_id(parts.sites->get_site_start(snarls[idx]->net)));
+            own_bounds.push_back(parts.graph->get_id(parts.sites->get_site_end(snarls[idx]->net)));
         }
-        vector<nid_t> interior;
+        interior.clear();
         for (size_t i = 1; i < p.run.left_nodes.size(); ++i) {
             interior.push_back(parts.graph->get_id(p.run.left_nodes[i]));
         }
         for (size_t i = 0; i + 1 < p.run.right_nodes.size(); ++i) {
             interior.push_back(parts.graph->get_id(p.run.right_nodes[i]));
         }
-        const vector<nid_t> outer = widened_outer_bounds(*parts.graph, p.run);
+        outer.clear();
+        if (p.run.left_nodes.size() >= 2) {
+            outer.push_back(parts.graph->get_id(p.run.left_nodes.front()));
+        }
+        if (p.run.right_nodes.size() >= 2) {
+            outer.push_back(parts.graph->get_id(p.run.right_nodes.back()));
+        }
         bool conflict = false;
         for (const nid_t nid : interior) {
             if (claimed_ext_interior.contains(nid) || claimed_ext_outer.contains(nid)
-                || (!own_bounds.contains(nid) && snarl_bounds.contains(nid))) {
+                || (std::find(own_bounds.begin(), own_bounds.end(), nid) == own_bounds.end()
+                    && snarl_bounds.contains(nid))) {
                 conflict = true;
                 break;
             }

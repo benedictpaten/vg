@@ -1,3 +1,4 @@
+#include <omp.h>
 #include "pgphase_noisy.hpp"
 
 #include <algorithm>
@@ -28,6 +29,48 @@ const std::array<uint8_t, 256>& nt4_table() {
     return table;
 }
 
+const std::array<uint8_t, 256>& upper_table() {
+    static const std::array<uint8_t, 256> table = [] {
+        std::array<uint8_t, 256> t;
+        for (int i = 0; i < 256; ++i) {
+            t[static_cast<size_t>(i)] =
+                (i >= 'a' && i <= 'z') ? static_cast<uint8_t>(i - 32) : static_cast<uint8_t>(i);
+        }
+        return t;
+    }();
+    return table;
+}
+
+void merge_intervals_in_place(std::vector<Interval>& intervals) {
+    if (intervals.empty()) {
+        return;
+    }
+    if (intervals.size() == 1) {
+        if (intervals[0].end <= intervals[0].beg) {
+            intervals.clear();
+        }
+        return;
+    }
+    std::sort(intervals.begin(), intervals.end(), [](const Interval& a, const Interval& b) {
+        if (a.beg != b.beg) {
+            return a.beg < b.beg;
+        }
+        return a.end < b.end;
+    });
+    size_t write = 0;
+    for (const Interval& iv : intervals) {
+        if (iv.end <= iv.beg) {
+            continue;
+        }
+        if (write > 0 && iv.beg <= intervals[write - 1].end) {
+            intervals[write - 1].end = std::max(intervals[write - 1].end, iv.end);
+        } else {
+            intervals[write++] = iv;
+        }
+    }
+    intervals.resize(write);
+}
+
 struct Perfect {
     int start = 0;
     int finish = 0;
@@ -46,9 +89,20 @@ struct SdustWalk {
     int rv = 0;
     int big_l = 0;
     std::vector<Perfect> perfect;
-    std::vector<Interval> emitted;
 
     SdustWalk() : w(64, 0) {}
+
+    void reset(std::vector<Interval>& out) {
+        w_front = 0;
+        w_count = 0;
+        cw.fill(0);
+        cv.fill(0);
+        rw = 0;
+        rv = 0;
+        big_l = 0;
+        perfect.clear();
+        (void)out;
+    }
 
     int at(int i) const {
         return w[(w_front + i) & static_cast<int>(w.size() - 1)];
@@ -106,11 +160,11 @@ struct SdustWalk {
         }
     }
 
-    void save(int start) {
+    void save(int start, std::vector<Interval>& emitted_out) {
         if (perfect.empty() || perfect.back().start >= start) {
             return;
         }
-        emitted.push_back(Interval{perfect.back().start, perfect.back().finish});
+        emitted_out.push_back(Interval{perfect.back().start, perfect.back().finish});
         while (!perfect.empty() && perfect.back().start < start) {
             perfect.pop_back();
         }
@@ -148,7 +202,8 @@ struct SdustWalk {
         }
     }
 
-    void run(std::string_view seq, int threshold, int window) {
+    void run(std::string_view seq, int threshold, int window, std::vector<Interval>& emitted_out) {
+        reset(emitted_out);
         const auto& nt4 = nt4_table();
         const int n = static_cast<int>(seq.size());
         int l = 0;
@@ -160,7 +215,7 @@ struct SdustWalk {
                 t = ((t << 2) | b) & kWmsk;
                 if (l >= kWlen) {
                     const int start = (l - window > 0 ? l - window : 0) + (i + 1 - l);
-                    save(start);
+                    save(start, emitted_out);
                     shift_window(t, threshold, window);
                     if (rw * 10 > big_l * threshold) {
                         find_perfect(threshold, start);
@@ -169,7 +224,7 @@ struct SdustWalk {
             } else {
                 int start = (l - window + 1 > 0 ? l - window + 1 : 0) + (i + 1 - l);
                 while (!perfect.empty()) {
-                    save(start);
+                    save(start, emitted_out);
                     ++start;
                 }
                 l = 0;
@@ -179,40 +234,67 @@ struct SdustWalk {
     }
 };
 
+void sdust_intervals_into(std::string_view seq, int threshold, int window,
+                          std::vector<Interval>& out) {
+    // At least kWlen + 1 bases are needed for two 3-mers to appear (rw > 0).
+    if (seq.size() <= static_cast<size_t>(kWlen) || window < kWlen) {
+        return;
+    }
+    thread_local SdustWalk walk;
+    walk.run(seq, threshold, window, out);
+}
+
+void tandem_tracts_into(std::string_view seq,
+                        int max_period,
+                        int min_len,
+                        int max_len,
+                        int pad,
+                        std::vector<Interval>& out) {
+    const int n = static_cast<int>(seq.size());
+    if (n < min_len || max_period < 1) {
+        return;
+    }
+    const auto& up = upper_table();
+    const char* data = seq.data();
+    for (int period = 1; period <= max_period; ++period) {
+        int i = period;
+        while (i < n) {
+            const uint8_t ci = up[static_cast<unsigned char>(data[i])];
+            if (ci == 'N' || ci != up[static_cast<unsigned char>(data[i - period])]) {
+                ++i;
+                continue;
+            }
+            int j = i + 1;
+            while (j < n) {
+                const uint8_t cj = up[static_cast<unsigned char>(data[j])];
+                if (cj == 'N' || cj != up[static_cast<unsigned char>(data[j - period])]) {
+                    break;
+                }
+                ++j;
+            }
+            const int length = j - i + period;
+            if (length >= min_len && length >= 3 * period && length <= max_len) {
+                const int beg = std::max(0, i - period - pad);
+                const int end = std::min(n, j + pad);
+                out.push_back(Interval{beg, end});
+            }
+            i = j;
+        }
+    }
+}
+
 }  // namespace
 
 std::vector<Interval> merge_intervals(std::vector<Interval> intervals) {
-    if (intervals.empty()) {
-        return intervals;
-    }
-    std::sort(intervals.begin(), intervals.end(), [](const Interval& a, const Interval& b) {
-        if (a.beg != b.beg) {
-            return a.beg < b.beg;
-        }
-        return a.end < b.end;
-    });
-    std::vector<Interval> out;
-    out.reserve(intervals.size());
-    for (const Interval& iv : intervals) {
-        if (iv.end <= iv.beg) {
-            continue;
-        }
-        if (!out.empty() && iv.beg <= out.back().end) {
-            out.back().end = std::max(out.back().end, iv.end);
-        } else {
-            out.push_back(iv);
-        }
-    }
-    return out;
+    merge_intervals_in_place(intervals);
+    return intervals;
 }
 
 std::vector<Interval> sdust_intervals(std::string_view seq, int threshold, int window) {
-    if (seq.size() < static_cast<size_t>(kWlen) || window < kWlen) {
-        return {};
-    }
-    SdustWalk walk;
-    walk.run(seq, threshold, window);
-    return merge_intervals(std::move(walk.emitted));
+    std::vector<Interval> out;
+    sdust_intervals_into(seq, threshold, window, out);
+    merge_intervals_in_place(out);
+    return out;
 }
 
 std::vector<Interval> tandem_tracts(std::string_view seq,
@@ -220,38 +302,10 @@ std::vector<Interval> tandem_tracts(std::string_view seq,
                                     int min_len,
                                     int max_len,
                                     int pad) {
-    const int n = static_cast<int>(seq.size());
-    if (n < min_len || max_period < 1) {
-        return {};
-    }
-    std::string upper(seq.size(), '\0');
-    for (size_t i = 0; i < seq.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(seq[i]);
-        upper[i] = (c >= 'a' && c <= 'z') ? static_cast<char>(c - 32) : static_cast<char>(c);
-    }
-
     std::vector<Interval> raw;
-    for (int period = 1; period <= max_period; ++period) {
-        int i = period;
-        while (i < n) {
-            if (upper[i] == 'N' || upper[i] != upper[i - period]) {
-                ++i;
-                continue;
-            }
-            int j = i + 1;
-            while (j < n && upper[j] != 'N' && upper[j] == upper[j - period]) {
-                ++j;
-            }
-            const int length = j - i + period;
-            if (length >= min_len && length >= 3 * period && length <= max_len) {
-                const int beg = std::max(0, i - period - pad);
-                const int end = std::min(n, j + pad);
-                raw.push_back(Interval{beg, end});
-            }
-            i = j;
-        }
-    }
-    return merge_intervals(std::move(raw));
+    tandem_tracts_into(seq, max_period, min_len, max_len, pad, raw);
+    merge_intervals_in_place(raw);
+    return raw;
 }
 
 std::vector<Interval> extension_intervals(std::string_view seq,
@@ -260,10 +314,68 @@ std::vector<Interval> extension_intervals(std::string_view seq,
                                           int max_period,
                                           int min_len,
                                           int max_len) {
-    std::vector<Interval> combined = sdust_intervals(seq, sdust_t, sdust_w);
-    std::vector<Interval> tracts = tandem_tracts(seq, max_period, min_len, max_len, 1);
-    combined.insert(combined.end(), tracts.begin(), tracts.end());
-    return merge_intervals(std::move(combined));
+    const size_t n = seq.size();
+    const int max_threads = omp_get_max_threads();
+    if (n >= 256 * 1024 && !omp_in_parallel() && max_threads > 1) {
+        const size_t n_chunks = std::min<size_t>(static_cast<size_t>(max_threads), n / (128 * 1024));
+        if (n_chunks > 1) {
+            const size_t pad = std::max<size_t>(
+                static_cast<size_t>(std::max(0, sdust_w)) * 4,
+                static_cast<size_t>(std::max(0, max_len)) * 2) + 512;
+            const size_t chunk_len = (n + n_chunks - 1) / n_chunks;
+            std::vector<std::vector<Interval>> parts(n_chunks);
+#pragma omp parallel for schedule(static)
+            for (size_t c = 0; c < n_chunks; ++c) {
+                const size_t c_beg = c * chunk_len;
+                const size_t c_end = std::min(n, c_beg + chunk_len);
+                if (c_beg >= c_end) {
+                    continue;
+                }
+                const size_t p_beg = c_beg > pad ? c_beg - pad : 0;
+                const size_t p_end = std::min(n, c_end + pad);
+                std::vector<Interval> local;
+                sdust_intervals_into(seq.substr(p_beg, p_end - p_beg), sdust_t, sdust_w, local);
+                tandem_tracts_into(seq.substr(p_beg, p_end - p_beg), max_period, min_len, max_len, 1, local);
+                merge_intervals_in_place(local);
+                auto& out = parts[c];
+                out.reserve(local.size());
+                const int ibeg = static_cast<int>(c_beg);
+                const int iend = static_cast<int>(c_end);
+                const int ipbeg = static_cast<int>(p_beg);
+                const int ipend = static_cast<int>(p_end);
+                const int in = static_cast<int>(n);
+                for (const Interval& iv : local) {
+                    const int b = iv.beg + ipbeg;
+                    const int e = iv.end + ipbeg;
+                    if (ipbeg > 0 && b == ipbeg) {
+                        continue;
+                    }
+                    if (ipend < in && e == ipend) {
+                        continue;
+                    }
+                    if (e > ibeg && b < iend) {
+                        out.push_back(Interval{b, e});
+                    }
+                }
+            }
+            std::vector<Interval> combined;
+            size_t total = 0;
+            for (const auto& part : parts) {
+                total += part.size();
+            }
+            combined.reserve(total);
+            for (const auto& part : parts) {
+                combined.insert(combined.end(), part.begin(), part.end());
+            }
+            merge_intervals_in_place(combined);
+            return combined;
+        }
+    }
+    std::vector<Interval> combined;
+    sdust_intervals_into(seq, sdust_t, sdust_w, combined);
+    tandem_tracts_into(seq, max_period, min_len, max_len, 1, combined);
+    merge_intervals_in_place(combined);
+    return combined;
 }
 
 Interval widen_interval(const std::vector<Interval>& intervals, int beg, int end) {

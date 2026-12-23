@@ -170,12 +170,31 @@ plegma_options make_vg_plegma_options() {
     return options;
 }
 
-optional<string> strip_flanks(const string& seq, const string& left, const string& right) {
+struct PlegmaCallBuffers {
+    vector<size_t> h0;
+    vector<size_t> h1;
+    vector<size_t> hu;
+    vector<size_t> chosen;
+    vector<int32_t> haps;
+    vector<int32_t> strands;
+    vector<int32_t> chosen_anchors;
+    string packed;
+    vector<const uint8_t*> ptrs;
+    vector<size_t> lens;
+    vector<size_t> sort_scratch;
+};
+
+PlegmaCallBuffers& thread_call_buffers() {
+    thread_local PlegmaCallBuffers bufs;
+    return bufs;
+}
+
+optional<string> strip_flanks(std::string_view seq, const string& left, const string& right) {
     if (seq.size() < left.size() + right.size() || !seq.starts_with(left)
         || !seq.ends_with(right)) {
         return std::nullopt;
     }
-    return seq.substr(left.size(), seq.size() - left.size() - right.size());
+    return string(seq.substr(left.size(), seq.size() - left.size() - right.size()));
 }
 
 PlegmaDiploidResult extract_diploid_result(plegma_result* result,
@@ -197,7 +216,7 @@ PlegmaDiploidResult extract_diploid_result(plegma_result* result,
             fail.read_cluster.assign(total_reads, -1);
             return fail;
         }
-        string raw(reinterpret_cast<const char*>(bases), len);
+        const std::string_view raw(reinterpret_cast<const char*>(bases), len);
         if (strip) {
             optional<string> stripped = strip_flanks(raw, flank_left, flank_right);
             if (!stripped) {
@@ -207,7 +226,7 @@ PlegmaDiploidResult extract_diploid_result(plegma_result* result,
             }
             out.strand[p] = std::move(*stripped);
         } else {
-            out.strand[p] = std::move(raw);
+            out.strand[p].emplace(raw);
         }
         const int32_t* members = nullptr;
         const size_t n_mem = plegma_result_members(result, p, &members);
@@ -224,33 +243,54 @@ PlegmaDiploidResult extract_diploid_result(plegma_result* result,
     return out;
 }
 
-vector<size_t> pick_longest_evenly(const vector<size_t>& pool, const vector<string>& reads,
-                                   size_t limit) {
+void append_longest_evenly(const vector<size_t>& pool, const vector<string>& reads,
+                           size_t limit, vector<size_t>& sorted_scratch, vector<size_t>& out) {
     if (pool.size() <= limit) {
-        return pool;
+        out.insert(out.end(), pool.begin(), pool.end());
+        return;
     }
-    vector<size_t> sorted = pool;
-    std::stable_sort(sorted.begin(), sorted.end(), [&](size_t a, size_t b) {
+    sorted_scratch.assign(pool.begin(), pool.end());
+    std::stable_sort(sorted_scratch.begin(), sorted_scratch.end(), [&](size_t a, size_t b) {
         return reads[a].size() > reads[b].size();
     });
-    vector<size_t> chosen;
-    chosen.reserve(limit);
     for (size_t i = 0; i < limit; ++i) {
-        chosen.push_back(sorted[(i * sorted.size()) / limit]);
+        out.push_back(sorted_scratch[(i * sorted_scratch.size()) / limit]);
     }
-    return chosen;
 }
 
-vector<size_t> pick_evenly(const vector<size_t>& pool, size_t limit) {
-    if (pool.size() <= limit) {
-        return pool;
+void pack_read_pointers(const vector<string>& reads, const vector<size_t>& chosen,
+                        const string& flank_left, const string& flank_right, bool padded,
+                        string& packed, vector<const uint8_t*>& ptrs, vector<size_t>& lens) {
+    ptrs.clear();
+    lens.clear();
+    ptrs.reserve(chosen.size());
+    lens.reserve(chosen.size());
+    if (padded) {
+        const size_t flank_total = flank_left.size() + flank_right.size();
+        size_t total_bytes = 0;
+        for (size_t idx : chosen) {
+            total_bytes += flank_total + reads[idx].size();
+        }
+        packed.clear();
+        packed.reserve(total_bytes);
+        for (size_t idx : chosen) {
+            packed.append(flank_left);
+            packed.append(reads[idx]);
+            packed.append(flank_right);
+            lens.push_back(flank_total + reads[idx].size());
+        }
+        const uint8_t* base = reinterpret_cast<const uint8_t*>(packed.data());
+        size_t off = 0;
+        for (size_t len : lens) {
+            ptrs.push_back(base + off);
+            off += len;
+        }
+    } else {
+        for (size_t idx : chosen) {
+            ptrs.push_back(reinterpret_cast<const uint8_t*>(reads[idx].data()));
+            lens.push_back(reads[idx].size());
+        }
     }
-    vector<size_t> chosen;
-    chosen.reserve(limit);
-    for (size_t i = 0; i < limit; ++i) {
-        chosen.push_back(pool[(i * pool.size()) / limit]);
-    }
-    return chosen;
 }
 
 }  // namespace
@@ -276,13 +316,14 @@ optional<string> plegma_consensus(const vector<const string*>& reads,
                                   const PlegmaModel* model) {
     plegma_options options = make_vg_plegma_options();
 
-    vector<const uint8_t*> sequences;
-    vector<size_t> lengths;
-    sequences.reserve(reads.size());
-    lengths.reserve(reads.size());
+    PlegmaCallBuffers& bufs = thread_call_buffers();
+    bufs.ptrs.clear();
+    bufs.lens.clear();
+    bufs.ptrs.reserve(reads.size());
+    bufs.lens.reserve(reads.size());
     for (const string* read : reads) {
-        sequences.push_back(reinterpret_cast<const uint8_t*>(read->data()));
-        lengths.push_back(read->size());
+        bufs.ptrs.push_back(reinterpret_cast<const uint8_t*>(read->data()));
+        bufs.lens.push_back(read->size());
     }
     const int32_t* strand_data = (model != nullptr && strands != nullptr
                                   && strands->size() == reads.size())
@@ -290,7 +331,7 @@ optional<string> plegma_consensus(const vector<const string*>& reads,
                                      : nullptr;
     const plegma_model* model_handle = model != nullptr ? model->handle : nullptr;
     plegma_result* result = plegma_consensus_with_scratch(
-        thread_scratch(), reads.size(), sequences.data(), lengths.data(), nullptr, strand_data,
+        thread_scratch(), reads.size(), bufs.ptrs.data(), bufs.lens.data(), nullptr, strand_data,
         model_handle, &options);
     optional<string> consensus;
     if (plegma_result_parts(result) == 1) {
@@ -323,94 +364,72 @@ PlegmaDiploidResult plegma_phased_consensus_vg(const vector<string>& reads,
 
     auto run_once = [&](bool padded, bool& ok) -> PlegmaDiploidResult {
         ok = false;
-        vector<size_t> h0, h1, hu;
+        PlegmaCallBuffers& bufs = thread_call_buffers();
+        bufs.h0.clear();
+        bufs.h1.clear();
+        bufs.hu.clear();
         for (size_t i = 0; i < reads.size(); ++i) {
             if (!padded && reads[i].empty()) {
                 continue;
             }
             if (haplotypes[i] == 0) {
-                h0.push_back(i);
+                bufs.h0.push_back(i);
             } else if (haplotypes[i] == 1) {
-                h1.push_back(i);
+                bufs.h1.push_back(i);
             } else {
-                hu.push_back(i);
+                bufs.hu.push_back(i);
             }
         }
         const size_t cap_total = max_per_hap * 2;
-        vector<size_t> chosen;
-        const vector<size_t> chosen0 = pick_longest_evenly(h0, reads, max_per_hap);
-        const vector<size_t> chosen1 = pick_longest_evenly(h1, reads, max_per_hap);
-        chosen.reserve(cap_total);
-        for (size_t idx : chosen0) {
-            chosen.push_back(idx);
-        }
-        for (size_t idx : chosen1) {
-            chosen.push_back(idx);
-        }
+        bufs.chosen.clear();
+        bufs.chosen.reserve(cap_total);
+        append_longest_evenly(bufs.h0, reads, max_per_hap, bufs.sort_scratch, bufs.chosen);
+        const size_t n_chosen0 = bufs.chosen.size();
+        append_longest_evenly(bufs.h1, reads, max_per_hap, bufs.sort_scratch, bufs.chosen);
+        const size_t n_chosen1 = bufs.chosen.size() - n_chosen0;
         // Match plegma/region.mojo phased_region: only top up with unlabelled reads when a
         // haplotype has fewer than MIN_LABELLED_PER_HAP (8) labelled reads.
         static constexpr size_t kMinLabelledPerHap = 8;
-        if (chosen.size() < cap_total && !hu.empty()
-            && std::min(chosen0.size(), chosen1.size()) < kMinLabelledPerHap) {
-            for (size_t idx : pick_longest_evenly(hu, reads, cap_total - chosen.size())) {
-                chosen.push_back(idx);
-            }
+        if (bufs.chosen.size() < cap_total && !bufs.hu.empty()
+            && std::min(n_chosen0, n_chosen1) < kMinLabelledPerHap) {
+            append_longest_evenly(bufs.hu, reads, cap_total - bufs.chosen.size(),
+                                  bufs.sort_scratch, bufs.chosen);
         }
-        if (chosen.empty()) {
+        if (bufs.chosen.empty()) {
             return empty;
         }
-        vector<int32_t> haps;
-        vector<int32_t> strands;
-        haps.reserve(chosen.size());
-        strands.reserve(chosen.size());
+        bufs.haps.clear();
+        bufs.strands.clear();
+        bufs.haps.reserve(bufs.chosen.size());
         const bool use_strands = (model != nullptr && is_reverse.size() == reads.size());
-        for (size_t idx : chosen) {
-            haps.push_back((haplotypes[idx] == 0 || haplotypes[idx] == 1) ? haplotypes[idx] : -1);
+        if (use_strands) {
+            bufs.strands.reserve(bufs.chosen.size());
+        }
+        for (size_t idx : bufs.chosen) {
+            bufs.haps.push_back((haplotypes[idx] == 0 || haplotypes[idx] == 1) ? haplotypes[idx]
+                                                                               : -1);
             if (use_strands) {
-                strands.push_back(is_reverse[idx] ? PLEGMA_READ_STRAND_REVERSE
-                                                  : PLEGMA_READ_STRAND_FORWARD);
+                bufs.strands.push_back(is_reverse[idx] ? PLEGMA_READ_STRAND_REVERSE
+                                                       : PLEGMA_READ_STRAND_FORWARD);
             }
         }
-        const int32_t* strand_data = use_strands ? strands.data() : nullptr;
-        vector<string> buf;
-        vector<const uint8_t*> ptrs;
-        vector<size_t> lens;
-        ptrs.reserve(chosen.size());
-        lens.reserve(chosen.size());
-        if (padded) {
-            buf.reserve(chosen.size());
-            for (size_t idx : chosen) {
-                string s;
-                s.reserve(flank_left.size() + reads[idx].size() + flank_right.size());
-                s += flank_left;
-                s += reads[idx];
-                s += flank_right;
-                buf.push_back(std::move(s));
-            }
-            for (const string& s : buf) {
-                ptrs.push_back(reinterpret_cast<const uint8_t*>(s.data()));
-                lens.push_back(s.size());
-            }
-        } else {
-            for (size_t idx : chosen) {
-                ptrs.push_back(reinterpret_cast<const uint8_t*>(reads[idx].data()));
-                lens.push_back(reads[idx].size());
-            }
-        }
-        vector<int32_t> chosen_anchors;
+        const int32_t* strand_data = use_strands ? bufs.strands.data() : nullptr;
+        pack_read_pointers(reads, bufs.chosen, flank_left, flank_right, padded, bufs.packed,
+                           bufs.ptrs, bufs.lens);
         const int32_t* anchor_data = nullptr;
         if (anchors != nullptr && anchors->size() == reads.size()) {
-            chosen_anchors.reserve(chosen.size());
-            for (size_t idx : chosen) {
-                chosen_anchors.push_back((*anchors)[idx]);
+            bufs.chosen_anchors.clear();
+            bufs.chosen_anchors.reserve(bufs.chosen.size());
+            for (size_t idx : bufs.chosen) {
+                bufs.chosen_anchors.push_back((*anchors)[idx]);
             }
-            anchor_data = chosen_anchors.data();
+            anchor_data = bufs.chosen_anchors.data();
         }
         plegma_result* result = plegma_phased_consensus_with_scratch(
-            thread_scratch(), chosen.size(), ptrs.data(), lens.data(), anchor_data, strand_data,
-            haps.data(), model_handle, &options);
+            thread_scratch(), bufs.chosen.size(), bufs.ptrs.data(), bufs.lens.data(), anchor_data,
+            strand_data, bufs.haps.data(), model_handle, &options);
         PlegmaDiploidResult out = extract_diploid_result(
-            result, chosen, reads.size(), flank_left, flank_right, padded, ok);
+            result, bufs.chosen, reads.size(), flank_left, flank_right, padded, ok);
         plegma_result_free(result);
         return out;
     };
@@ -447,67 +466,47 @@ PlegmaDiploidResult plegma_clustered_consensus_vg(const vector<string>& reads,
 
     auto run_once = [&](bool padded, bool& ok) -> PlegmaDiploidResult {
         ok = false;
-        vector<size_t> all;
-        all.reserve(reads.size());
+        PlegmaCallBuffers& bufs = thread_call_buffers();
+        bufs.h0.clear();
+        bufs.h0.reserve(reads.size());
         for (size_t i = 0; i < reads.size(); ++i) {
             if (padded || !reads[i].empty()) {
-                all.push_back(i);
+                bufs.h0.push_back(i);
             }
         }
         const size_t cap = max_per_hap * (size_t)std::max(1, max_clusters);
-        vector<size_t> chosen = pick_longest_evenly(all, reads, cap);
-        if (chosen.empty()) {
+        bufs.chosen.clear();
+        bufs.chosen.reserve(std::min(bufs.h0.size(), cap));
+        append_longest_evenly(bufs.h0, reads, cap, bufs.sort_scratch, bufs.chosen);
+        if (bufs.chosen.empty()) {
             return empty;
         }
-        vector<int32_t> strands;
         const bool use_strands = (model != nullptr && is_reverse.size() == reads.size());
         if (use_strands) {
-            strands.reserve(chosen.size());
-            for (size_t idx : chosen) {
-                strands.push_back(is_reverse[idx] ? PLEGMA_READ_STRAND_REVERSE
-                                                  : PLEGMA_READ_STRAND_FORWARD);
+            bufs.strands.clear();
+            bufs.strands.reserve(bufs.chosen.size());
+            for (size_t idx : bufs.chosen) {
+                bufs.strands.push_back(is_reverse[idx] ? PLEGMA_READ_STRAND_REVERSE
+                                                       : PLEGMA_READ_STRAND_FORWARD);
             }
         }
-        const int32_t* strand_data = use_strands ? strands.data() : nullptr;
-        vector<string> buf;
-        vector<const uint8_t*> ptrs;
-        vector<size_t> lens;
-        ptrs.reserve(chosen.size());
-        lens.reserve(chosen.size());
-        if (padded) {
-            buf.reserve(chosen.size());
-            for (size_t idx : chosen) {
-                string s;
-                s.reserve(flank_left.size() + reads[idx].size() + flank_right.size());
-                s += flank_left;
-                s += reads[idx];
-                s += flank_right;
-                buf.push_back(std::move(s));
-            }
-            for (const string& s : buf) {
-                ptrs.push_back(reinterpret_cast<const uint8_t*>(s.data()));
-                lens.push_back(s.size());
-            }
-        } else {
-            for (size_t idx : chosen) {
-                ptrs.push_back(reinterpret_cast<const uint8_t*>(reads[idx].data()));
-                lens.push_back(reads[idx].size());
-            }
-        }
-        vector<int32_t> chosen_anchors;
+        const int32_t* strand_data = use_strands ? bufs.strands.data() : nullptr;
+        pack_read_pointers(reads, bufs.chosen, flank_left, flank_right, padded, bufs.packed,
+                           bufs.ptrs, bufs.lens);
         const int32_t* anchor_data = nullptr;
         if (anchors != nullptr && anchors->size() == reads.size()) {
-            chosen_anchors.reserve(chosen.size());
-            for (size_t idx : chosen) {
-                chosen_anchors.push_back((*anchors)[idx]);
+            bufs.chosen_anchors.clear();
+            bufs.chosen_anchors.reserve(bufs.chosen.size());
+            for (size_t idx : bufs.chosen) {
+                bufs.chosen_anchors.push_back((*anchors)[idx]);
             }
-            anchor_data = chosen_anchors.data();
+            anchor_data = bufs.chosen_anchors.data();
         }
         plegma_result* result = plegma_clustered_consensus_with_scratch(
-            thread_scratch(), chosen.size(), ptrs.data(), lens.data(), anchor_data, strand_data,
-            model_handle, &options, max_clusters, min_freq);
+            thread_scratch(), bufs.chosen.size(), bufs.ptrs.data(), bufs.lens.data(), anchor_data,
+            strand_data, model_handle, &options, max_clusters, min_freq);
         PlegmaDiploidResult out = extract_diploid_result(
-            result, chosen, reads.size(), flank_left, flank_right, padded, ok);
+            result, bufs.chosen, reads.size(), flank_left, flank_right, padded, ok);
         plegma_result_free(result);
         return out;
     };

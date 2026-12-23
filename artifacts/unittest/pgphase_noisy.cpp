@@ -119,3 +119,30 @@ TEST_CASE("widest_gap_middle and is_split_flank_clean match noisy.mojo semantics
 
 }  // namespace unittest
 }  // namespace vg
+
+TEST_CASE("parallel extension_intervals matches sequential output exactly", "[pgphase_noisy]") {
+    std::string seq;
+    seq.reserve(320000);
+    const char bases[] = "ACGT";
+    uint64_t state = 0x123456789abcdefULL;
+    for (size_t i = 0; i < 320000; ++i) {
+        if (i % 50000 >= 24990 && i % 50000 < 25040) {
+            seq.push_back("AT"[(i % 2)]);
+        } else if (i % 40000 >= 39980) {
+            seq.push_back('A');
+        } else {
+            state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+            seq.push_back(bases[(state >> 62) & 3]);
+        }
+    }
+    const auto par = vg::pgphase_noisy::extension_intervals(seq);
+    auto seq_res = vg::pgphase_noisy::sdust_intervals(seq);
+    const auto tracts = vg::pgphase_noisy::tandem_tracts(seq, vg::pgphase_noisy::kDefaultTractMaxPeriod, vg::pgphase_noisy::kDefaultTractMinLen, vg::pgphase_noisy::kDefaultTractMaxLen, 1);
+    seq_res.insert(seq_res.end(), tracts.begin(), tracts.end());
+    seq_res = vg::pgphase_noisy::merge_intervals(std::move(seq_res));
+    REQUIRE(par.size() == seq_res.size());
+    for (size_t i = 0; i < par.size(); ++i) {
+        REQUIRE(par[i].beg == seq_res[i].beg);
+        REQUIRE(par[i].end == seq_res[i].end);
+    }
+}

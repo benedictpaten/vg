@@ -151,11 +151,30 @@ double ReadStrandTable::read_strand_log_odds(size_t record_key, std::string_view
 ReadStrandTable::ExcludedSites ReadStrandTable::prepare_excluded_sites(
     const vector<size_t>& record_keys) const {
     ExcludedSites ex;
+    const bool use_hash = record_keys.size() > 8;
     unordered_set<size_t> seen;
-    seen.reserve(record_keys.size() * 2 + 1);
+    if (use_hash) {
+        seen.reserve(record_keys.size() * 2 + 1);
+    }
+    ex.record_keys.reserve(record_keys.size());
+    ex.site_own.reserve(record_keys.size());
+    ex.site_run.reserve(record_keys.size());
     for (const size_t rk : record_keys) {
-        if (!seen.insert(rk).second) {
-            continue;
+        if (use_hash) {
+            if (!seen.insert(rk).second) {
+                continue;
+            }
+        } else {
+            bool dup = false;
+            for (const size_t prev : ex.record_keys) {
+                if (prev == rk) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                continue;
+            }
         }
         const auto ps = lambda_phase_set.find(rk);
         if (ps != lambda_phase_set.end() && ps->second != NO_PHASE_SET) {
