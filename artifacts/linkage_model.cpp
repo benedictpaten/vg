@@ -2658,8 +2658,12 @@ void LinkageCollector::choose_genotypes(const vector<size_t>& indices, size_t le
         const size_t called = e.called_genotype();
         const bool post_rescore_ok =
             (rescore_rounds >= 2 || params.min_override_gqn_initial <= -1.0);
-        const double effective_min_gqn =
+        double effective_min_gqn =
             post_rescore_ok ? params.min_override_gqn : params.min_override_gqn_initial;
+        if (post_rescore_ok && e.max_allele_diff == 0
+            && params.snv_min_override_gqn > effective_min_gqn) {
+            effective_min_gqn = params.snv_min_override_gqn;
+        }
         if (best != called && effective_min_gqn > -1.0
             && e.read_depth >= 5 && e.max_allele_diff < 40
             && e.achievable_gap > 0.0f) {

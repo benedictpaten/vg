@@ -3071,8 +3071,12 @@ static void set_up_linkage(CallOptions& opts, const CallGraph& loaded,
                 if (opts.linkage_min_override_gqn > -0.15) {
                     linkage_params.min_override_gqn_initial = -0.15;
                 }
-                // 0.05 log10 (~0.115 nats) guard against multiallelic hom->het GL inversions.
+                // 0.05 log10 (~0.115 nats) guard against multiallelic hom->het GL inversions
+                // and low-depth (0 < DP < 5) zero-alt hom-ref overrides.
                 linkage_params.het_alt_gl_guard_nats = 0.05 * log(10.0);
+            }
+            if (opts.preset == "ont" && opts.linkage_min_override_gqn <= -1.0) {
+                linkage_params.snv_min_override_gqn = -0.5;
             }
             linkage_params.hp_prior = opts.hp_prior;
             linkage_params.hp_prior_run = (size_t)opts.hp_prior_run;
@@ -3446,9 +3450,16 @@ int main_call(int argc, char** argv) {
     }
     multipass_settings.max_snarl_edges = opts.max_snarl_edges_opt;
     if (opts.read_consensus.enabled) {
+        if (opts.preset == "hifi" || opts.preset == "ont") {
+            opts.read_consensus.consensus.repeat_consensus_ext = true;
+        }
         if (opts.preset == "hifi" && !opts.is_explicit("consensus-hp-min-run")) {
             opts.read_consensus.consensus.homopolymer_min_run = 0;
             opts.read_consensus.consensus.keep_homopolymer_lengths = false;
+        } else if (opts.preset == "ont" && !opts.hp_model_path.empty()
+                   && !opts.is_explicit("consensus-hp-min-run")) {
+            opts.read_consensus.consensus.homopolymer_min_run = 10;
+            opts.read_consensus.consensus.keep_homopolymer_lengths = true;
         }
         if (!opts.is_explicit("consensus-method") && have_plegma()) {
             opts.read_consensus.consensus.method = ConsensusMethod::plegma;
@@ -3469,7 +3480,7 @@ int main_call(int argc, char** argv) {
             }
         }
     }
-    if (!opts.hp_model_path.empty() && opts.preset == "hifi") {
+    if (!opts.hp_model_path.empty() && (opts.preset == "hifi" || opts.preset == "ont")) {
         if (!opts.is_explicit("insertion-nats")) {
             opts.insertion_gap_nats = 0.0;
         }
@@ -3477,6 +3488,14 @@ int main_call(int argc, char** argv) {
             opts.off_panel_bar.indel_min_alt_fragments = 4;
             opts.off_panel_bar.indel_min_fraction = 0.2;
             opts.off_panel_bar.indel_max_homopolymer = 0;
+        }
+        if (opts.preset == "ont") {
+            if (!opts.is_explicit("hp-prior")) {
+                opts.hp_prior = 8.0;
+            }
+            if (!opts.is_explicit("hp-prior-run")) {
+                opts.hp_prior_run = 15;
+            }
         }
     }
     // Only a run with --read-likelihood has a MultiPassCaller.
@@ -3661,16 +3680,20 @@ int main_call(int argc, char** argv) {
             if (opts.off_panel) {
                 // The reads are counted as they are fetched, from the first site on.
                 EditCountParams count_params;
-                if (opts.preset == "hifi") {
+                if (opts.preset == "hifi"
+                    || (opts.preset == "ont"
+                        && genotyper.likelihood_calculator->hp_model() != nullptr)) {
                     count_params.max_indel_length = 1000;
                     count_params.cluster_large_indels = true;
                 }
                 if (coverage.value_or(0.0) > 0) {
                     opts.off_panel_bar.scale_to_coverage(*coverage, count_params.min_fragments);
                 }
-                if (opts.preset == "hifi" && genotyper.likelihood_calculator->hp_model() != nullptr) {
+                if ((opts.preset == "hifi" || opts.preset == "ont")
+                    && genotyper.likelihood_calculator->hp_model() != nullptr) {
                     opts.off_panel_bar.hp_model = genotyper.likelihood_calculator->hp_model();
                     opts.off_panel_bar.indel_min_qual = 15.0;
+                    opts.off_panel_bar.hifi_low_depth_snv_rescue = (opts.preset == "hifi");
                 }
                 count_params.bar = &opts.off_panel_bar;
                 genotyper.read_source->count_edits(loaded.graph, count_params);

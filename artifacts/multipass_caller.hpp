@@ -364,7 +364,7 @@ private:
     /// `options.enabled`.
     void set_read_consensus(const ReadConsensusOptions& options) {
         read_consensus.set_options(options);
-        block_records.set_drop_degenerate_sv(!options.consensus.keep_homopolymer_lengths);
+        block_records.set_drop_degenerate_sv(options.consensus.use_repeat_consensus_ext());
     }
 
     /// Set the assembly proposer (see `AssemblyProposer`), which runs where `options.enabled`.

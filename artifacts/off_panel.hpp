@@ -177,6 +177,8 @@ struct EditCallBar {
     /// Minimum natural-log likelihood ratio (vs homozygous REF) for `hp_model` to rescue a
     /// diluted pure homopolymer indel candidate.
     double hp_min_llr = 3.0;
+    /// When true, use the wider HiFi low-depth SNV rescue bar (<=20 reads, >=4 alt, >=0.28 AF).
+    bool hifi_low_depth_snv_rescue = false;
 
     /// Lower each fewest-fragments floor to what a sample read at `coverage`, both copies of a
     /// diploid region together, can show: a floor K with fraction F becomes
@@ -225,7 +227,7 @@ struct EditCallBar {
         if (hp_model != nullptr) {
             const uint32_t covering = candidate.alt_fragments + candidate.ref_fragments
                                       + candidate.other_fragments;
-            if (indel_min_qual > 0.0) {
+            if (hifi_low_depth_snv_rescue) {
                 if (covering <= 20 && candidate.alt_fragments >= 4
                     && candidate.fraction() >= 0.28) {
                     return true;

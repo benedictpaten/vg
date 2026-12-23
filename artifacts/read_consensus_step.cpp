@@ -323,7 +323,7 @@ ReadConsensusStep::Alone ReadConsensusStep::measure(const Parts& parts,
     alone.signal = spans.loss;
     alone.can_disagree = alone.signal >= options.min_gain;
     if (!alone.can_disagree && options.consensus.method == ConsensusMethod::plegma
-        && !options.consensus.keep_homopolymer_lengths) {
+        && options.consensus.use_repeat_consensus_ext()) {
         if (spans.start_gap >= 2 || spans.end_gap >= 2) {
             alone.can_disagree = true;
         } else if (alone.signal >= 2.0 && (spans.start_gap >= 1 || spans.end_gap >= 1)) {
@@ -476,7 +476,7 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
         }
     }
     // HiFi-only reference-path repeat-interval index (strictly gated off for ONT).
-    const bool hifi_ref_noisy = !options.consensus.keep_homopolymer_lengths
+    const bool hifi_ref_noisy = options.consensus.use_repeat_consensus_ext()
                                 && parts.graph != nullptr;
     constexpr int kRefNoisyFlank = 10;
     constexpr int kRefNoisyMaxLen = 500;
@@ -600,7 +600,9 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
             sig[i] = alone[i].signal;
         }
         const bool hifi_plegma = options.consensus.method == ConsensusMethod::plegma
-                                 && !options.consensus.keep_homopolymer_lengths;
+                                 && options.consensus.use_repeat_consensus_ext();
+        // Oversized SV-run splitting stays HiFi-only: long ONT reads stay coherent across
+        // >950 bp runs, and splitting creates spurious SV FPs on ONT (chr21: 41 -> 34 FP).
         const bool hifi_split = !options.consensus.keep_homopolymer_lengths;
         constexpr size_t kCleanJunctionMinBases = 40;
         constexpr size_t kOversizedRunMaxBases = 950;
@@ -2240,7 +2242,7 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
     const bool use_plegma_diploid =
         options.consensus.method == ConsensusMethod::plegma && have_plegma()
         && crosses[0] && crosses[1];
-    const bool is_hifi_ext = !options.consensus.keep_homopolymer_lengths;
+    const bool is_hifi_ext = options.consensus.use_repeat_consensus_ext();
     const bool same_nested_parent =
         first_site.placement.level == last_site.placement.level
         && first_site.placement.parent_record_key == last_site.placement.parent_record_key;
@@ -2455,6 +2457,7 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
             // heterozygous locus to a single sequence S despite heterozygous read support (also
             // catching scrambled-phase collapses where S != win_called, guarded against 1-2 bp
             // STR stutter splits), try unphased clustering with the _uneven check.
+            // Collapsed non-HP het fallback stays HiFi-only (neutral/slightly noisy on ONT).
             if (use_phased && !options.consensus.keep_homopolymer_lengths) {
                 const bool phased_empty = !res.strand[0] && !res.strand[1];
                 const bool phased_single = res.strand[0].has_value() != res.strand[1].has_value();
@@ -2770,7 +2773,7 @@ bool ReadConsensusStep::can_merge(const Parts& parts, const vector<StagedSite*>&
     // as it is where one has a change called.
     const bool blocked = edits_between(*parts.graph, *parts.phase_table, edit_sites_on, run,
                                        found.edits_between);
-    const bool hifi_allow_edits = !options.consensus.keep_homopolymer_lengths
+    const bool hifi_allow_edits = options.consensus.use_repeat_consensus_ext()
                                   && options.consensus.method == ConsensusMethod::plegma;
     return placed_alike(snarls, run) && (!blocked || run.extended() || hifi_allow_edits);
 }

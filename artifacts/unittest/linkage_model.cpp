@@ -2644,5 +2644,45 @@ TEST_CASE("low-depth hom-ref guard blocks DP<5 0/0 to 0/1 overrides favoring 0/0
     REQUIRE(run_case(guard, 0, 0, true, 0.644, 0) == pair<int, int>{0, 1});
 }
 
+TEST_CASE("snv_min_override_gqn blocks extreme SNV overrides without affecting indels",
+          "[linkage_model]") {
+    auto run_case = [](double snv_min_gqn, uint16_t max_allele_diff, uint16_t read_depth) {
+        LinkageModel::Params p;
+        p.freq_prior = 0.0;
+        p.weight = 10.0;
+        p.min_override_gqn = -1.0;
+        p.snv_min_override_gqn = snv_min_gqn;
+        LinkageCollector c(p, 2);
+        const vector<int> haps{0, 1};
+        const map<vector<int>, double> strong_het{{{0, 0}, -40.0}, {{0, 1}, 0.0}, {{1, 1}, -40.0}};
+        // ll(0/0)=0, ll(0/1)=-3, ll(1/1)=-20 -> achievable_gap=5 -> gqn_new for 0/1 = -3/5 = -0.6
+        const map<vector<int>, double> mid_ll{{{0, 0}, 0.0}, {{0, 1}, -3.0}, {{1, 1}, -20.0}};
+        const vector<int> amap{0, 1};
+        LinkageCollector::DirectCall strong_dc{0, 1, 2, {1.0, 1.0, 10.0}};
+        LinkageCollector::DirectCall mid_dc{0, 0, 2, {1.0, 1.0, 5.0}};
+        c.record({"chr1", 1000}, strong_het, haps, strong_dc, amap, 1, {});
+        c.record({"chr1", 1050}, mid_ll, haps, mid_dc, amap, 2,
+                 {.read_depth = read_depth, .max_allele_diff = max_allele_diff});
+        c.record({"chr1", 1100}, strong_het, haps, strong_dc, amap, 3, {});
+        c.resolve(nullptr);
+        int a = -1, b = -1;
+        size_t ploidy = 0;
+        REQUIRE(c.chosen_traversals(2, &a, &b, &ploidy));
+        return pair<int, int>{min(a, b), max(a, b)};
+    };
+
+    // Disabled: linkage overrides 0/0 -> 0/1 for both SNV and indel.
+    REQUIRE(run_case(-1.0, 0, 20) == pair<int, int>{0, 1});
+    REQUIRE(run_case(-1.0, 1, 20) == pair<int, int>{0, 1});
+    // Enabled at -0.5: blocks equal-length SNV override with GQN=-0.6.
+    REQUIRE(run_case(-0.5, 0, 20) == pair<int, int>{0, 0});
+    // Indel (max_allele_diff=1) is unaffected -> override still allowed.
+    REQUIRE(run_case(-0.5, 1, 20) == pair<int, int>{0, 1});
+    // Low-depth SNV (DP<5) is exempt -> override still allowed.
+    REQUIRE(run_case(-0.5, 0, 4) == pair<int, int>{0, 1});
+    // Looser threshold (-0.7) allows GQN=-0.6 SNV override.
+    REQUIRE(run_case(-0.7, 0, 20) == pair<int, int>{0, 1});
+}
+
 }
 }

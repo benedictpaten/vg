@@ -60,6 +60,14 @@ struct ReadConsensusParams {
     size_t plegma_flank = 24;
     /// Whether plegma includes the called backbone as an extra sequence beside the reads.
     bool plegma_include_backbone = true;
+    /// Whether extended non-HP repeat-consensus, nested widening, multi-snarl merging,
+    /// oversized run splitting, and degenerate SV filtering are enabled.
+    bool repeat_consensus_ext = false;
+    /// Effective repeat-consensus extension mode (always on when `keep_homopolymer_lengths`
+    /// is false, preserving HiFi and existing unit-test behavior).
+    bool use_repeat_consensus_ext() const {
+        return repeat_consensus_ext || !keep_homopolymer_lengths;
+    }
     /// The costs and limits of each alignment of a read to a backbone.
     StringAlignerParams aligner{.wavefront = true};
 };

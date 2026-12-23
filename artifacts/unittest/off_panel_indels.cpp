@@ -744,8 +744,14 @@ TEST_CASE("EditCallBar HiFi low-depth SNV rescue preserves ONT and normal-depth 
     too_few.ref_fragments = 2;  // 3/5 = 0.60
     REQUIRE_FALSE(bar.admits(too_few));
 
-    // With explicit HiFi flag (indel_min_qual > 0), covering <= 20 and frac >= 0.28 are admitted.
+    // With indel_min_qual > 0 but without HiFi SNV rescue flag (ONT with --hp-model),
+    // the stricter ONT bar (<= 16, >= 0.40) still applies.
     bar.indel_min_qual = 15.0;
+    REQUIRE_FALSE(bar.admits(low_af));
+    REQUIRE_FALSE(bar.admits(norm_depth));
+
+    // With explicit HiFi SNV rescue flag, covering <= 20 and frac >= 0.28 are admitted.
+    bar.hifi_low_depth_snv_rescue = true;
     REQUIRE(bar.admits(low_af));
     REQUIRE(bar.admits(norm_depth));
 

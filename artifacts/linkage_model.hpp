@@ -162,6 +162,12 @@ public:
         /// heterozygous linkage override at multiallelic diploid sites (num_alleles >= 3,
         /// read_depth >= 5) to block the override even when max_allele_diff >= 40. 0 disables.
         double het_alt_gl_guard_nats = 0.0;
+
+        /// Minimum recomputed GQN required for the linkage model to override the direct call at
+        /// equal-length sites (max_allele_diff == 0, i.e., SNV/MNV) when read_depth >= 5.
+        /// Values <= -1.0 disable this guard. Allows blocking extreme read-defying SNV overrides
+        /// (e.g., GQN < -0.5) on ONT without restricting indel overrides.
+        double snv_min_override_gqn = -1.0;
     };
 
     /// One site's input to the model.
