@@ -3,6 +3,7 @@
 #include "limit_counts.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <string_view>
@@ -264,21 +265,33 @@ bool base_quality_ok(const string& qual, size_t r, int min_q) {
     return qual.empty() || (r < qual.size() && (int)(uint8_t)qual[r] >= min_q);
 }
 
+constexpr std::array<char, 256> make_norm_base_lut(bool revcomp) {
+    std::array<char, 256> lut{};
+    lut[static_cast<unsigned char>('A')] = revcomp ? 'T' : 'A';
+    lut[static_cast<unsigned char>('a')] = revcomp ? 'T' : 'A';
+    lut[static_cast<unsigned char>('C')] = revcomp ? 'G' : 'C';
+    lut[static_cast<unsigned char>('c')] = revcomp ? 'G' : 'C';
+    lut[static_cast<unsigned char>('G')] = revcomp ? 'C' : 'G';
+    lut[static_cast<unsigned char>('g')] = revcomp ? 'C' : 'G';
+    lut[static_cast<unsigned char>('T')] = revcomp ? 'A' : 'T';
+    lut[static_cast<unsigned char>('t')] = revcomp ? 'A' : 'T';
+    return lut;
+}
+
+inline constexpr std::array<char, 256> kNormBaseFwd = make_norm_base_lut(false);
+inline constexpr std::array<char, 256> kNormBaseRev = make_norm_base_lut(true);
+
 /// Read base `i` of the aligned edit `e` along the node's forward strand into `base`: 0 for a
 /// match, or the substituted base. False for a substituted base other than A, C, G or T.
-bool forward_read_base(const Edit& e, size_t i, bool reverse, char& base) {
-    base = 0;
-    if (e.sequence().empty()) {
+inline bool forward_read_base(const Edit& e, size_t i, bool reverse, char& base) {
+    const string& seq = e.sequence();
+    if (seq.empty()) {
+        base = 0;
         return true;
     }
-    base = (char)toupper(e.sequence()[i]);
-    if (base != 'A' && base != 'C' && base != 'G' && base != 'T') {
-        return false;
-    }
-    if (reverse) {
-        base = reverse_complement(base);
-    }
-    return true;
+    const auto c = static_cast<unsigned char>(seq[i]);
+    base = reverse ? kNormBaseRev[c] : kNormBaseFwd[c];
+    return base != 0;
 }
 
 /// Give `visit` the node, forward offset and forward base (0 for a match) of each aligned base of
@@ -354,29 +367,6 @@ namespace {
 /// The source of the reads to count, which calls its argument on each read.
 using ReadSource = function<void(const function<void(const Alignment&)>&)>;
 
-/// Return how many of the read's aligned bases on the nodes `owns` accepts have a quality below
-/// `min_q`, which the counts leave out.
-size_t low_quality_bases(const HandleGraph& graph, const Alignment& aln, int min_q,
-                         const function<bool(nid_t)>& owns) {
-    const string& qual = aln.quality();
-    size_t low = 0;
-    size_t read_pos = 0;
-    for (const Mapping& m : aln.path().mapping()) {
-        const nid_t node = m.position().node_id();
-        const bool take = !qual.empty() && owns(node) && graph.has_node(node);
-        for (const Edit& e : m.edit()) {
-            const auto to = (size_t)e.to_length();
-            if (take && (size_t)e.from_length() == to) {
-                for (size_t r = read_pos; r < read_pos + to && r < qual.size(); ++r) {
-                    low += (int)(uint8_t)qual[r] < min_q ? 1 : 0;
-                }
-            }
-            read_pos += to;
-        }
-    }
-    return low;
-}
-
 /// Collect the substitutions the reads make on the nodes `owns` accepts, sorted.
 vector<Observation> collect_substitutions(const HandleGraph& graph, const ReadSource& for_each_read,
                                           const function<bool(nid_t)>& owns,
@@ -398,20 +388,72 @@ vector<Observation> collect_substitutions(const HandleGraph& graph, const ReadSo
             }
             return;
         }
-        if (const size_t low = low_quality_bases(graph, aln, params.min_base_quality, owns)) {
-            below_quality.note(low, low, (size_t)params.min_base_quality);
-        } else if (owns_start && aln.quality().empty() && params.min_base_quality > 0) {
-            // Every base of such a read passes the floor untested.
-            no_quality.note(0, 0, (size_t)params.min_base_quality);
+        const string& qual = aln.quality();
+        const int min_q = params.min_base_quality;
+        const bool check_q = !qual.empty() && min_q > 0;
+        const int32_t mapq = aln.mapping_quality();
+        size_t low = 0;
+        size_t read_pos = 0;
+        bool has_fragment = false;
+        uint64_t fragment = 0;
+        for (const Mapping& m : aln.path().mapping()) {
+            const nid_t node = m.position().node_id();
+            const bool take = owns(node) && graph.has_node(node);
+            if (!take) {
+                for (const Edit& e : m.edit()) {
+                    read_pos += (size_t)e.to_length();
+                }
+                continue;
+            }
+            const bool reverse = m.position().is_reverse();
+            auto node_pos = (size_t)m.position().offset();
+            size_t node_len = 0;
+            bool have_node_len = false;
+            for (const Edit& e : m.edit()) {
+                const auto from = (size_t)e.from_length();
+                const auto to = (size_t)e.to_length();
+                if (from == to && from > 0) {
+                    if (check_q) {
+                        const size_t q_end = std::min(read_pos + to, qual.size());
+                        for (size_t r = read_pos; r < q_end; ++r) {
+                            low += (int)(uint8_t)qual[r] < min_q ? 1 : 0;
+                        }
+                    }
+                    const string& seq = e.sequence();
+                    if (!seq.empty()) {
+                        if (!have_node_len) {
+                            node_len = graph.get_length(graph.get_handle(node));
+                            have_node_len = true;
+                        }
+                        const auto& lut = reverse ? kNormBaseRev : kNormBaseFwd;
+                        for (size_t i = 0; i < from; ++i) {
+                            const size_t visited = node_pos + i;
+                            if (visited >= node_len || !base_quality_ok(qual, read_pos + i, min_q)) {
+                                continue;
+                            }
+                            const char base = lut[static_cast<unsigned char>(seq[i])];
+                            if (base != 0) {
+                                if (!has_fragment) {
+                                    fragment = name_hash(aln.name());
+                                    has_fragment = true;
+                                }
+                                alts.emplace_back(
+                                    node, (uint32_t)(reverse ? node_len - 1 - visited : visited),
+                                    base, fragment, mapq);
+                            }
+                        }
+                    }
+                }
+                node_pos += from;
+                read_pos += to;
+            }
         }
-        const uint64_t fragment = name_hash(aln.name());
-        for_each_aligned_base(graph, aln, params.min_base_quality, owns,
-                              [&](nid_t node, uint32_t offset, char base) {
-                                  if (base != 0) {
-                                      alts.emplace_back(node, offset, base, fragment,
-                                                        aln.mapping_quality());
-                                  }
-                              });
+        if (low > 0) {
+            below_quality.note(low, low, (size_t)min_q);
+        } else if (owns_start && qual.empty() && min_q > 0) {
+            // Every base of such a read passes the floor untested.
+            no_quality.note(0, 0, (size_t)min_q);
+        }
     });
     add_limit_count(Limit::offpanel_mapq, below_mapq);
     add_limit_count(Limit::offpanel_base_quality, below_quality);
@@ -1150,6 +1192,35 @@ private:
         seen.resize(first);
     }
 
+    /// Classify `walk` against key `k` at `wanted`/`after`, setting `exact_match` when matched.
+    IndelObservation classify_indel_key(const ReadWalk& walk, const IndelObservationRow& k,
+                                        const WalkIndel& wanted, int64_t after,
+                                        bool& exact_match) {
+        IndelObservation observed = observe_indel(walk.alignment(), wanted, after, &touching);
+        exact_match = (observed == IndelObservation::ALT);
+        // `wanted` has no inserted bases, so an insertion of the key's length and bases at its
+        // place reads as another indel. It is this one.
+        if (observed == IndelObservation::OTHER && touching.size() == 1 && k.kind == 'I'
+            && touching[0]->at == wanted.at && touching[0]->deleted == 0
+            && touching[0]->inserted.size() == k.length
+            && sequence_hasher(touching[0]->inserted) == k.sequence_hash) {
+            exact_match = true;
+            return IndelObservation::ALT;
+        }
+        if (observed == IndelObservation::OTHER && k.clustered && touching.size() == 1
+            && touching[0]->at == wanted.at) {
+            const bool same_kind = (k.kind == 'D') ? (touching[0]->deleted > 0)
+                                                       : (touching[0]->deleted == 0);
+            const uint32_t obs_len = (k.kind == 'D') ? touching[0]->deleted
+                                                         : (uint32_t)touching[0]->inserted.size();
+            if (same_kind && indel_lengths_compatible(obs_len, k.length)) {
+                exact_match = false;
+                return IndelObservation::ALT;
+            }
+        }
+        return observed;
+    }
+
     /// Record what `walk` says about key number `key`, anchored on the node of mapping `i`.
     void observe_key(const HandleGraph& graph, const ReadWalk& walk, size_t i, size_t key,
                      uint64_t fragment, int32_t mapq, int min_q) {
@@ -1166,27 +1237,8 @@ private:
         if (k.kind == 'D') {
             wanted.deleted = k.length;
         }
-        IndelObservation observed = observe_indel(walk.alignment(), wanted, after, &touching);
-        bool exact_match = (observed == IndelObservation::ALT);
-        // `wanted` has no inserted bases, so an insertion of the key's length and bases at its
-        // place reads as another indel. It is this one.
-        if (observed == IndelObservation::OTHER && touching.size() == 1 && k.kind == 'I'
-            && touching[0]->at == wanted.at && touching[0]->deleted == 0
-            && touching[0]->inserted.size() == k.length
-            && sequence_hasher(touching[0]->inserted) == k.sequence_hash) {
-            observed = IndelObservation::ALT;
-            exact_match = true;
-        } else if (observed == IndelObservation::OTHER && k.clustered && touching.size() == 1
-                   && touching[0]->at == wanted.at) {
-            const bool same_kind = (k.kind == 'D') ? (touching[0]->deleted > 0)
-                                                       : (touching[0]->deleted == 0);
-            const uint32_t obs_len = (k.kind == 'D') ? touching[0]->deleted
-                                                         : (uint32_t)touching[0]->inserted.size();
-            if (same_kind && indel_lengths_compatible(obs_len, k.length)) {
-                observed = IndelObservation::ALT;
-                exact_match = false;
-            }
-        }
+        bool exact_match = false;
+        const IndelObservation observed = classify_indel_key(walk, k, wanted, after, exact_match);
         seen.emplace_back(key, fragment, (uint8_t)observed);
         if (observed != IndelObservation::ALT) {
             return;

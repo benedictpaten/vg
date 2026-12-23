@@ -440,6 +440,33 @@ string TreeGenotyper::reference_through(handle_t node, const string& preferred,
 
 void TreeGenotyper::genotype_top_level_edits(vector<EditCandidate> candidates) {
     vector<vector<EditCandidate>> by_node = placer.group_unclaimed(std::move(candidates));
+    if (by_node.empty()) {
+        return;
+    }
+    if (parts.read_source != nullptr) {
+        // Group consecutive node batches that fall in the same read window so each thread
+        // processes an entire window while it is hot in the window cache.
+        std::ranges::sort(by_node, {}, [](const vector<EditCandidate>& group) {
+            return group.front().node;
+        });
+        vector<size_t> starts;
+        starts.push_back(0);
+        for (size_t i = 1; i < by_node.size(); ++i) {
+            if (!parts.read_source->fetched_together(by_node[starts.back()].front().node,
+                                                     by_node[i].front().node)) {
+                starts.push_back(i);
+            }
+        }
+        const size_t windows = starts.size();
+        starts.push_back(by_node.size());
+#pragma omp parallel for schedule(dynamic, 1)
+        for (size_t w = 0; w < windows; ++w) {
+            for (size_t i = starts[w]; i < starts[w + 1]; ++i) {
+                genotype_free_edits(by_node[i]);
+            }
+        }
+        return;
+    }
 #pragma omp parallel for schedule(dynamic, 1)
     for (size_t i = 0; i < by_node.size(); ++i) {
         genotype_free_edits(by_node[i]);
