@@ -42,7 +42,8 @@ EditCandidate make_indel(nid_t node, uint32_t offset, char kind, const string& s
 }
 
 vector<HeldEdit> run_free_edits(bdsg::HashGraph& graph, const vector<EditCandidate>& cands,
-                                bool suppress_branch_hp, vector<EditOutcome>* outcomes_out) {
+                                bool suppress_branch_hp, vector<EditOutcome>* outcomes_out,
+                                double indel_min_qual = 0.0) {
     bdsg::PositionOverlay overlay_graph(&graph);
     IntegratedSnarlFinder finder(graph);
     DecompositionPair pair(graph, finder);
@@ -56,6 +57,7 @@ vector<HeldEdit> run_free_edits(bdsg::HashGraph& graph, const vector<EditCandida
     bar.indel_min_alt_fragments = 4;
     bar.indel_min_fraction = 0.2;
     bar.indel_max_homopolymer = 0;
+    bar.indel_min_qual = indel_min_qual;
 
     EditSitePlacer placer;
     placer.configure(EditSitePlacer::Parts{.graph = &overlay_graph,
@@ -361,6 +363,49 @@ TEST_CASE("Compound-het +1bp/-1bp HP and -2bp/-4bp STR indels merge into multi-a
         REQUIRE(placed[0].candidate.sequence == "CCACA");
         REQUIRE(placed[0].candidate.alts == vector<string>{"C", "CCA"});
     }
+}
+
+TEST_CASE("HiFi pure-HP anchor indels keep up to 6 admitted alleles while non-HiFi caps at 2",
+          "[edit_site_placer]") {
+    bdsg::HashGraph g;
+    g.create_handle("GAGACTCCATCTC", 1);
+    g.create_handle("AAAAAAAAAAAAAAAAAAGGG", 2);
+    g.create_edge(g.get_handle(1), g.get_handle(2));
+
+    auto make_hp = [](char kind, const string& seq, uint32_t alt_frags) {
+        EditCandidate c = make_indel(1, 12, kind, seq, {1, 2});
+        c.alt_fragments = alt_frags;
+        c.ref_fragments = 4;
+        c.other_fragments = 20;
+        c.homopolymer = 18;
+        return c;
+    };
+
+    const vector<EditCandidate> cands{
+        make_hp('D', "A", 16),
+        make_hp('I', "AAAAAA", 15),
+        make_hp('I', "AAAAAAA", 10),
+        make_hp('I', "AAAAA", 8),
+        make_hp('I', "AAAAAAAA", 7),
+        make_hp('I', "AAAA", 6),
+        make_hp('I', "AAA", 5),
+    };
+
+    vector<EditOutcome> outcomes;
+    // Non-HiFi (indel_min_qual == 0): capped at top 2 admitted indels.
+    const auto non_hifi = run_free_edits(g, cands, true, &outcomes, 0.0);
+    REQUIRE(non_hifi.size() == 1);
+    REQUIRE(non_hifi[0].candidate.kind == 'M');
+    REQUIRE(non_hifi[0].candidate.alts.size() == 2);
+
+    // HiFi (indel_min_qual > 0): keeps up to 6 admitted pure-HP indels (including +7bp).
+    const auto hifi = run_free_edits(g, cands, true, &outcomes, 15.0);
+    REQUIRE(hifi.size() == 1);
+    REQUIRE(hifi[0].candidate.kind == 'M');
+    REQUIRE(hifi[0].candidate.alts.size() == 6);
+    const auto& alts = hifi[0].candidate.alts;
+    REQUIRE(std::find(alts.begin(), alts.end(), "CAAAAAAA") != alts.end());
+    REQUIRE(std::find(alts.begin(), alts.end(), "CAAA") == alts.end());
 }
 
 }  // namespace unittest

@@ -161,8 +161,46 @@ vector<EditCandidate> EditSitePlacer::admitted(const vector<EditCandidate>& cand
                                  }
                                  return a.sequence < b.sequence;
                              });
-            if (group.size() > 2) {
-                group.resize(2);
+            // On HiFi, keep up to 6 admitted indels when all members are pure homopolymer indels
+            // of the same base so long-HP stutter does not evict the true length mode.
+            size_t max_merged = 2;
+            if (bar.indel_min_qual > 0.0 && group.size() > 2) {
+                char hp_base = 0;
+                bool all_pure_hp = true;
+                for (const EditCandidate& c : group) {
+                    if (c.sequence.empty()) {
+                        all_pure_hp = false;
+                        break;
+                    }
+                    const char bc = static_cast<char>(
+                        std::toupper(static_cast<unsigned char>(c.sequence[0])));
+                    if (bc != 'A' && bc != 'C' && bc != 'G' && bc != 'T') {
+                        all_pure_hp = false;
+                        break;
+                    }
+                    if (hp_base == 0) {
+                        hp_base = bc;
+                    } else if (bc != hp_base) {
+                        all_pure_hp = false;
+                        break;
+                    }
+                    for (char ch : c.sequence) {
+                        if (static_cast<char>(std::toupper(static_cast<unsigned char>(ch)))
+                            != bc) {
+                            all_pure_hp = false;
+                            break;
+                        }
+                    }
+                    if (!all_pure_hp) {
+                        break;
+                    }
+                }
+                if (all_pure_hp) {
+                    max_merged = 6;
+                }
+            }
+            if (group.size() > max_merged) {
+                group.resize(max_merged);
             }
             EditCandidate merged;
             if (merge_anchor_indels(*parts.graph, group, merged)) {
