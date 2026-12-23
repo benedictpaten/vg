@@ -201,8 +201,10 @@ struct ScaffoldResult {
  *    inside the site, where at least `SCAFFOLD_MIN_ANCHORS` remain (a site landing). The contig
  *    is taken in the orientation of its flank candidate with the most anchors left once all the
  *    candidates of both orientations are taken as below, each contig base landing once; where
- *    the largest flank candidates of the two orientations share contig bases (a fold-back), or
- *    no flank candidate is left, in that of its placement. Flank candidates of the other orientation are
+ *    the largest flank candidates of the two orientations share contig bases (a fold-back, as an
+ *    inverted repeat makes), in the orientation of the flank candidates or of the placement,
+ *    whichever tells its two orientations apart by more anchors; where no flank candidate is left,
+ *    in that of its placement. Flank candidates of the other orientation are
  *    dropped. Candidates are taken by anchors, most first; where one shares contig bases with a
  *    landing taken, the one with more anchors on the shared bases keeps them (the landing taken on
  *    a tie), and the other loses its anchors there and is split there, keeping pieces with at

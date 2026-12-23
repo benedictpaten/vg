@@ -609,6 +609,30 @@ TEST_CASE("A flank candidate whose bases land in the site the other way does not
     REQUIRE(junction_names(*result.alleles[0]) == vector<string>{"bound", "bound"});
 }
 
+TEST_CASE("A contig across an inversion between inverted repeats takes the orientation its flanks give",
+          "[contig_scaffold]") {
+    // The reference is unique bases, an arm, a spacer, the arm's inverted copy and unique bases;
+    // the site lies inside the arms. The haplotype has the spacer inverted. Both orientations of
+    // the contig hold both arms, so the end flank candidate of one and the start flank candidate
+    // of the other share the second arm; reversed, the contig also spells the spacer, so the near
+    // guide places it that way by the spacer's anchors. The unique bases beyond the arms, in its
+    // forward flank candidates, tell its orientations apart by more.
+    const string first_unique = scaffold_bases(50000, 121);
+    const string arm = scaffold_bases(130000, 122);
+    const string spacer = scaffold_bases(20000, 123);
+    const string second_arm = reverse_complement(arm);
+    const string second_unique = scaffold_bases(70000, 124);
+    const string before = first_unique + arm.substr(0, 100000);
+    const string called = arm.substr(100000) + spacer + second_arm.substr(0, 35000);
+    const string after = second_arm.substr(35000) + second_unique;
+    const array<optional<ScaffoldGuide>, 2> one{ScaffoldGuide{before, called, after}, nullopt};
+    const string contig = first_unique + arm + reverse_complement(spacer) + reverse_complement(arm) + second_unique;
+    const ScaffoldResult result = scaffold_alleles(one, {{"c", contig, nullopt}}, {});
+    REQUIRE(result.alleles[0]);
+    REQUIRE(result.alleles[0]->contigs == vector<string>{"c+"});
+    REQUIRE(result.alleles[0]->bases.find(reverse_complement(spacer)) != string::npos);
+}
+
 TEST_CASE("A first contig that does not reach the start of the site is not cut there",
           "[contig_scaffold]") {
     const string before = scaffold_bases(3000, 91);

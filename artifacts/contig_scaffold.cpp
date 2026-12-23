@@ -356,6 +356,8 @@ bool jumps(const Anchor& a, const Anchor& b) {
 struct Placed {
     bool reverse = false;
     vector<Anchor> anchors;
+    /// How many anchors the placement of the other orientation has.
+    size_t other = 0;
 };
 
 /// Where a stretch of a contig lands on a strand's guide.
@@ -718,8 +720,9 @@ optional<pair<bool, vector<Landing>>> Scaffolder::landings(size_t contig, int st
         }
         return taken;
     };
-    // The orientation: that of the largest flank candidate, but that of the placement where the
-    // largest of the two orientations share contig bases. A flank candidate counts by what is
+    // The orientation: that of the largest flank candidate; where the largest of the two
+    // orientations share contig bases, that of the flank candidates or of the placement, as below.
+    // A flank candidate counts by what is
     // left of it once every candidate of both orientations lands each contig base once: one
     // whose bases land in the site with more anchors, as a repeat that reads the same both ways
     // can make, does not choose the orientation. With no flank candidate left, the orientation
@@ -747,11 +750,22 @@ optional<pair<bool, vector<Landing>>> Scaffolder::landings(size_t contig, int st
     };
     const optional<Placed>& where = placed[contig][strand];
     bool reverse = false;
+    // Where the largest flank candidates of the two orientations share contig bases (a fold-back,
+    // as an inverted repeat makes), the flank candidates and the placement can disagree; the one
+    // whose orientations differ by more anchors chooses. Both count k-mer anchors, the flank
+    // candidates by what is left of them once each contig base lands once.
     if (largest[0] && largest[1] && where
         && std::max(bases_of(candidates_found[*largest[0]]).first, bases_of(candidates_found[*largest[1]]).first)
                < std::min(bases_of(candidates_found[*largest[0]]).second, bases_of(candidates_found[*largest[1]]).second)) {
-        reverse = where->reverse;
-        ++counted.fold_backs;
+        const size_t flank_margin = left_of_largest[0] > left_of_largest[1] ? left_of_largest[0] - left_of_largest[1]
+                                                                            : left_of_largest[1] - left_of_largest[0];
+        const size_t placement_margin = where->anchors.size() - std::min(where->anchors.size(), where->other);
+        if (flank_margin > placement_margin) {
+            reverse = left_of_largest[1] > left_of_largest[0];
+        } else {
+            reverse = where->reverse;
+            ++counted.fold_backs;
+        }
     } else if (left_of_largest[0] > 0 || left_of_largest[1] > 0) {
         reverse = left_of_largest[1] > left_of_largest[0];
     } else if (where) {
@@ -1624,6 +1638,7 @@ ScaffoldResult Scaffolder::run() {
                 if (!guides[strand] || (contigs[c].strand && *contigs[c].strand != strand)) {
                     continue;
                 }
+                array<size_t, 2> run_size{0, 0};
                 for (const bool reverse : {false, true}) {
                     const vector<Anchor> chained = chain(near_kmers[strand], oriented_kmers(c, reverse));
                     anchored = anchored || !chained.empty();
@@ -1640,9 +1655,13 @@ ScaffoldResult Scaffolder::run() {
                     for (Anchor& anchor : anchors) {
                         anchor.first += near_offset[strand];
                     }
+                    run_size[reverse] = anchors.size();
                     if (!anchors.empty() && (!placed[c][strand] || anchors.size() > placed[c][strand]->anchors.size())) {
                         placed[c][strand] = Placed{reverse, std::move(anchors)};
                     }
+                }
+                if (placed[c][strand]) {
+                    placed[c][strand]->other = run_size[!placed[c][strand]->reverse];
                 }
             }
             if (!anchored) {
