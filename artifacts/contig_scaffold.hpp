@@ -106,7 +106,9 @@ struct ScaffoldCounters {
     size_t misplaced_flank_landings = 0;
     /// Flank landings in the orientation the contig is not taken in.
     size_t other_orientation_flank_landings = 0;
-    /// Contigs whose bases land in a flank in both orientations.
+    /// Contigs, on each strand, whose largest flank candidates of the two orientations share
+    /// contig bases (a fold-back), whichever of the flank candidates and the placement orients
+    /// them.
     size_t fold_backs = 0;
     /// Bridges the walk took no bases from, left out with the walk made again, and the site bases
     /// they covered.
@@ -203,9 +205,9 @@ struct ScaffoldResult {
  *    candidates of both orientations are taken as below, each contig base landing once; where
  *    the largest flank candidates of the two orientations share contig bases (a fold-back, as an
  *    inverted repeat makes), in the orientation of the flank candidates or of the placement,
- *    whichever tells its two orientations apart by more anchors; where no flank candidate is left,
- *    in that of its placement. Flank candidates of the other orientation are
- *    dropped. Candidates are taken by anchors, most first; where one shares contig bases with a
+ *    whichever tells its two orientations apart by more anchors (the placement on a tie); where
+ *    no flank candidate is left, in that of its placement. Flank candidates of the other
+ *    orientation are dropped. Candidates are taken by anchors, most first; where one shares contig bases with a
  *    landing taken, the one with more anchors on the shared bases keeps them (the landing taken on
  *    a tie), and the other loses its anchors there and is split there, keeping pieces with at
  *    least `SCAFFOLD_MIN_ANCHORS` anchors. Landings are ordered along the contig; one in the other

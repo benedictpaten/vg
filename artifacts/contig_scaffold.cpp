@@ -722,11 +722,10 @@ optional<pair<bool, vector<Landing>>> Scaffolder::landings(size_t contig, int st
     };
     // The orientation: that of the largest flank candidate; where the largest of the two
     // orientations share contig bases, that of the flank candidates or of the placement, as below.
-    // A flank candidate counts by what is
-    // left of it once every candidate of both orientations lands each contig base once: one
-    // whose bases land in the site with more anchors, as a repeat that reads the same both ways
-    // can make, does not choose the orientation. With no flank candidate left, the orientation
-    // is the placement's.
+    // A flank candidate counts by what is left of it once every candidate of both orientations
+    // lands each contig base once: one whose bases land in the site with more anchors, as a
+    // repeat that reads the same both ways can make, does not choose the orientation. With no
+    // flank candidate left, the orientation is the placement's.
     array<optional<size_t>, 2> largest;
     for (size_t i = 0; i < candidates_found.size(); ++i) {
         const Landing& found = candidates_found[i];
@@ -760,11 +759,11 @@ optional<pair<bool, vector<Landing>>> Scaffolder::landings(size_t contig, int st
         const size_t flank_margin = left_of_largest[0] > left_of_largest[1] ? left_of_largest[0] - left_of_largest[1]
                                                                             : left_of_largest[1] - left_of_largest[0];
         const size_t placement_margin = where->anchors.size() - std::min(where->anchors.size(), where->other);
+        ++counted.fold_backs;
         if (flank_margin > placement_margin) {
             reverse = left_of_largest[1] > left_of_largest[0];
         } else {
             reverse = where->reverse;
-            ++counted.fold_backs;
         }
     } else if (left_of_largest[0] > 0 || left_of_largest[1] > 0) {
         reverse = left_of_largest[1] > left_of_largest[0];
