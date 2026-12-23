@@ -297,7 +297,25 @@ int MultiPassCaller::StagedSiteEmitter::write_blocks(const PathPositionHandleGra
                 // The records at one POS are ordered by the run's ID and their index among the
                 // run's records, whichever sites own them.
                 const string order = staged.flat->run->id + "_" + std::to_string(cut);
+                const bool is_single_indel = line.alt.size() == 1 && line.ref.size() != line.alt[0].size();
+                if (caller.off_panel_indel_min_qual > 0.0 && is_single_indel) {
+                    if (line.infoFlags.count("OP") != 0) {
+                        std::lock_guard<std::mutex> lock(caller.op_dedup_mutex);
+                        caller.buffered_op_indels.push_back(BufferedOpRecord{line, cut, order});
+                        return true;
+                    }
+                }
                 const bool added = output.add_variant(line, cut, false, &order);
+                if (added && caller.off_panel_indel_min_qual > 0.0
+                    && line.infoFlags.count("OP") == 0) {
+                    std::lock_guard<std::mutex> lock(caller.op_dedup_mutex);
+                    for (const string& alt : line.alt) {
+                        if (line.ref.size() != alt.size()) {
+                            caller.emitted_non_op_keys.insert(
+                                VariantKey{line.sequenceName, line.position, line.ref, alt});
+                        }
+                    }
+                }
                 if (!added) {
                     // The writer refuses a line longer than it holds.
                     stringstream text;
@@ -331,6 +349,17 @@ bool MultiPassCaller::StagedSiteEmitter::withholds_record(const CalledSite& site
 void MultiPassCaller::StagedSiteEmitter::finish_record(const CalledSite& site, SiteRecord& record) {
     caller.finish_moved_record(record.variant);
     caller.add_fill_field(caller.rendered_site(site), record);
+    if (caller.off_panel_indel_min_qual > 0.0 && !caller.withholds_lines(caller.rendered_site(site))
+        && record.variant.infoFlags.count("OP") == 0) {
+        std::lock_guard<std::mutex> lock(caller.op_dedup_mutex);
+        for (const string& alt : record.variant.alt) {
+            if (record.variant.ref.size() != alt.size()) {
+                caller.emitted_non_op_keys.insert(
+                    VariantKey{record.variant.sequenceName, record.variant.position,
+                               record.variant.ref, alt});
+            }
+        }
+    }
 }
 
 void MultiPassCaller::StagedSiteEmitter::on_site_done(const CalledSite& site,
@@ -1490,6 +1519,34 @@ void MultiPassCaller::render_retained_records() {
                 });
             }
         });
+    if (off_panel_indel_min_qual > 0.0 && !buffered_op_indels.empty()) {
+        for (BufferedOpRecord& rec : buffered_op_indels) {
+            const VariantKey key{rec.line.sequenceName, rec.line.position,
+                                 rec.line.ref, rec.line.alt[0]};
+            if (emitted_non_op_keys.count(key) != 0) {
+                ++op_dup_suppressed;
+                continue;
+            }
+            const bool added = output.add_variant(rec.line, rec.cut, false, &rec.order);
+            if (!added) {
+                stringstream text;
+                text << rec.line;
+                count_limit(Limit::vcf_line, 0, text.str().size(),
+                            (size_t)SortedVCFWriter::max_vcf_line_length);
+                cerr << "Warning [vg call]: Skipping variant at " << rec.line.sequenceName << ":"
+                     << rec.line.position << " with ID=" << rec.line.id
+                     << " because its line length of " << text.str().length()
+                     << " exceeds vg's limit of " << SortedVCFWriter::max_vcf_line_length
+                     << endl;
+            }
+        }
+        if (op_dup_suppressed > 0) {
+            cerr << "[vg call] off-panel dup-suppression: suppressed " << op_dup_suppressed
+                 << " OP indel record(s) matching emitted panel/CR records" << endl;
+        }
+        buffered_op_indels.clear();
+        emitted_non_op_keys.clear();
+    }
     if (nested_check) {
         check_nested_records(*nested_check);
     }

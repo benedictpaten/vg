@@ -804,7 +804,11 @@ vector<HeldEdit> EditSitePlacer::held_by(const net_handle_t& site,
             }
             continue;
         }
-        if (parts.suppress_branch_hp_edits && str_indel_touches_branch(graph, c)) {
+        const bool allow_strong_str =
+            parts.suppress_branch_hp_edits && !c.sequence.empty()
+            && primitive_str_period(c.sequence) > 0
+            && c.alt_fragments >= 10 && c.fraction() >= 0.30;
+        if (parts.suppress_branch_hp_edits && !allow_strong_str && str_indel_touches_branch(graph, c)) {
             if (parts.edit_outcomes != nullptr) {
                 parts.edit_outcomes->add(unplaced_outcome(c, "str_touches_branch"));
             }
@@ -904,7 +908,11 @@ void EditSitePlacer::place_free_edits(vector<EditCandidate> candidates,
             }
             continue;
         }
-        if (parts.suppress_branch_hp_edits && str_indel_touches_branch(graph, c)) {
+        const bool allow_strong_str =
+            parts.suppress_branch_hp_edits && !c.sequence.empty()
+            && primitive_str_period(c.sequence) > 0
+            && c.alt_fragments >= 10 && c.fraction() >= 0.30;
+        if (parts.suppress_branch_hp_edits && !allow_strong_str && str_indel_touches_branch(graph, c)) {
             if (parts.edit_outcomes != nullptr) {
                 parts.edit_outcomes->add(unplaced_outcome(c, "str_touches_branch"));
             }

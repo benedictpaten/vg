@@ -202,12 +202,18 @@ TEST_CASE("STR indel touching a branching STR snarl is suppressed when gated",
     g.create_edge(g.get_handle(2), g.get_handle(4));
     g.create_edge(g.get_handle(4), g.get_handle(5));
 
-    const EditCandidate str_del = make_indel(1, 4, 'D', "CTTT", {1, 4, 5});
+    EditCandidate str_del = make_indel(1, 4, 'D', "CTTT", {1, 4, 5});
+    str_del.alt_fragments = 8;
+    str_del.ref_fragments = 16;
     vector<EditOutcome> outcomes;
     REQUIRE(run_free_edits(g, {str_del}, false, &outcomes).size() == 1);
     REQUIRE(run_free_edits(g, {str_del}, true, &outcomes).empty());
     REQUIRE(outcomes.size() == 1);
     REQUIRE(outcomes[0].placed == "str_touches_branch");
+
+    // Strong STR (>= 10 alt fragments and >= 30% AF) is rescued when HiFi-gated.
+    EditCandidate strong_del = make_indel(1, 4, 'D', "CTTT", {1, 4, 5});
+    REQUIRE(run_free_edits(g, {strong_del}, true, &outcomes).size() == 1);
 }
 
 TEST_CASE("STR insertion with repeated motif reaching branching motif snarl is suppressed",
@@ -224,12 +230,18 @@ TEST_CASE("STR insertion with repeated motif reaching branching motif snarl is s
     g.create_edge(g.get_handle(2), g.get_handle(4));
     g.create_edge(g.get_handle(3), g.get_handle(4));
 
-    const EditCandidate str_ins = make_indel(1, 2, 'I', "ACACAC", {1});
+    EditCandidate str_ins = make_indel(1, 2, 'I', "ACACAC", {1});
+    str_ins.alt_fragments = 8;
+    str_ins.ref_fragments = 16;
     vector<EditOutcome> outcomes;
     REQUIRE(run_free_edits(g, {str_ins}, false, &outcomes).size() == 1);
     REQUIRE(run_free_edits(g, {str_ins}, true, &outcomes).empty());
     REQUIRE(outcomes.size() == 1);
     REQUIRE(outcomes[0].placed == "str_touches_branch");
+
+    // Strong STR (>= 10 alt fragments and >= 30% AF) is rescued when HiFi-gated.
+    EditCandidate strong_ins = make_indel(1, 2, 'I', "ACACAC", {1});
+    REQUIRE(run_free_edits(g, {strong_ins}, true, &outcomes).size() == 1);
 }
 
 TEST_CASE("STR insertion touching an unrelated SNP bubble is preserved",

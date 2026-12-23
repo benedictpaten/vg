@@ -1103,9 +1103,16 @@ public:
             const bool allow_large_panel_cigar =
                 params.cluster_large_indels && c.sequence.size() >= LARGE_INDEL_MIN_LENGTH
                 && c.alt_fragments >= 10 && c.fraction() >= 0.30;
+            // On HiFi (cluster_large_indels), a well-supported non-HP STR/short indel carried
+            // linearly across the reference walk by >= 10 fragments at >= 30% AF can be dropped
+            // by spelled_by_panel even when the panel bubble walk failed to attract those reads
+            // (e.g. chr20:4994785 AC INS, chr20:1268614 TTC INS).
+            const bool allow_str_panel_cigar =
+                params.cluster_large_indels && !is_pure_hp_indel(c)
+                && c.alt_fragments >= 10 && c.fraction() >= 0.30;
             if (c.walk.empty() || c.alt_fragments < params.min_fragments
                 || (c.fraction() < params.min_fraction && !hp_rescued)
-                || (!allow_large_panel_cigar && spelled_by_panel(graph, c))) {
+                || (!allow_large_panel_cigar && !allow_str_panel_cigar && spelled_by_panel(graph, c))) {
                 continue;
             }
             c.mean_alt_mapq = tally.mapq_count == 0

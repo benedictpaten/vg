@@ -807,6 +807,34 @@ private:
     OffPanelLedger off_panel;
     double off_panel_indel_min_qual = 0.0;
 
+    /// Exact (chrom, pos, ref, alt) key for suppressing emitted OP indels that duplicate a
+    /// panel/CR/AS record emitted during the same render pass.
+    struct VariantKey {
+        string chrom;
+        long position = 0;
+        string ref;
+        string alt;
+        bool operator==(const VariantKey& o) const = default;
+    };
+    struct VariantKeyHash {
+        size_t operator()(const VariantKey& k) const noexcept {
+            size_t h = std::hash<string>{}(k.chrom);
+            h ^= std::hash<long>{}(k.position) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<string>{}(k.ref) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<string>{}(k.alt) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    struct BufferedOpRecord {
+        vcflib::Variant line;
+        size_t cut = 0;
+        string order;
+    };
+    mutable std::mutex op_dedup_mutex;
+    std::unordered_set<VariantKey, VariantKeyHash> emitted_non_op_keys;
+    vector<BufferedOpRecord> buffered_op_indels;
+    size_t op_dup_suppressed = 0;
+
     /// Finds each site's reference path and candidate traversals. Declared after the members it
     /// reads.
     CandidateFinder candidates;
