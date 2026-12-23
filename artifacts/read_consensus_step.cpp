@@ -2472,7 +2472,10 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                         }
                     }
                 }
-                if (allele_idx[0] >= 0 && allele_idx[1] >= 0) {
+                const bool changes_length =
+                    (chosen[0].size() != win_called[0].size())
+                    || (chosen[1].size() != win_called[1].size());
+                if (allele_idx[0] >= 0 && allele_idx[1] >= 0 && changes_length) {
                     vector<int> gt = {allele_idx[0], allele_idx[1]};
                     if (!use_phased && gt[0] > gt[1]) {
                         std::swap(gt[0], gt[1]);
