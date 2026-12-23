@@ -2209,5 +2209,159 @@ TEST_CASE("Oversized HiFi runs split at clean non-repeat boundaries while compou
     }
 }
 
+TEST_CASE("Phased DIRECT_HP collapses weak long-HP hets using 5.0 dB margin while "
+          "preserving short HPs and ONT",
+          "[read_consensus_step][hp_likelihood]") {
+    const string tmp_path = "/tmp/vg_test_phased_hp_het_margin.csv";
+    {
+        std::ofstream out(tmp_path);
+        out << "base,strand,left,right,n,m,count,probability,logProbabilityDb\n";
+        for (int strand = 0; strand <= 1; ++strand) {
+            for (int n = 8; n <= 32; ++n) {
+                for (int m = 8; m <= 32; ++m) {
+                    const int d = std::abs(n - m);
+                    const double db = (d <= 2) ? (-1.0 - 0.5 * d) : (-6.0 * d);
+                    const double prob = std::pow(10.0, db / 10.0);
+                    out << "A," << strand << ",*,*," << n << "," << m << ",100," << prob << ","
+                        << db << "\n";
+                }
+            }
+        }
+    }
+    string err;
+    auto model = HomopolymerModel::load(tmp_path, err);
+    std::remove(tmp_path.c_str());
+    REQUIRE(model != nullptr);
+
+    auto run_case = [&](int short_len, bool keep_hp) {
+        // Adjacent SNV (2 vs 3) phases reads into strand 0 and strand 1 ahead of HP (5 vs 6).
+        auto make = [short_len](bdsg::HashGraph& g) {
+            const string flank = "CGTACGTTAGCGATCGATGCTAGCATCGATCGATCGATCG";
+            g.create_handle(flank + "G", 1);
+            g.create_handle("C", 2);
+            g.create_handle("T", 3);
+            g.create_handle("GCTAGCATCGATCGATCGATCGATCGATCGATCGATC", 4);
+            g.create_handle(string((size_t)short_len, 'A'), 5);
+            g.create_handle(string((size_t)(short_len + 1), 'A'), 6);
+            g.create_handle("GCTAGCATCGATCGATCGATCGATCGATCGATCGATC", 7);
+            g.create_edge(g.get_handle(1), g.get_handle(2));
+            g.create_edge(g.get_handle(1), g.get_handle(3));
+            g.create_edge(g.get_handle(2), g.get_handle(4));
+            g.create_edge(g.get_handle(3), g.get_handle(4));
+            g.create_edge(g.get_handle(4), g.get_handle(5));
+            g.create_edge(g.get_handle(4), g.get_handle(6));
+            g.create_edge(g.get_handle(5), g.get_handle(7));
+            g.create_edge(g.get_handle(6), g.get_handle(7));
+        };
+        bdsg::HashGraph g;
+        make(g);
+        const vector<vector<nid_t>> panel{{1, 2, 4, 5, 7}, {1, 3, 4, 6, 7}};
+        vector<Alignment> reads;
+        int rid = 0;
+        auto add_reads = [&](nid_t snv, nid_t hp, int count) {
+            for (int i = 0; i < count; ++i) {
+                reads.push_back(read_of(g, "r" + std::to_string(rid++), {1, snv, 4, hp, 7}));
+            }
+        };
+        // S0: 10 L, 6 L+1, 2 L-1 (favors L by 3.0 dB).
+        // S1: 7 L, 9 L+1, 2 L+2 (favors L+1 by 2.0 dB = 0.461 nats).
+        // Shared hom best is L; dip_ll - best_hom_ll = 2.0 dB = 0.461 nats < 5.0 dB (1.1513).
+        add_reads(2, 5, 10);
+        add_reads(2, 6, 6);
+        add_reads(3, 5, 7);
+        add_reads(3, 6, 9);
+        for (int i = 0; i < 2; ++i) {
+            // L-1 read on strand 0 (1-bp deletion inside node 5).
+            Alignment del_aln;
+            del_aln.set_name("del_" + std::to_string(rid++));
+            string seq;
+            for (nid_t n : {nid_t(1), nid_t(2), nid_t(4), nid_t(5), nid_t(7)}) {
+                const string ns = g.get_sequence(g.get_handle(n));
+                Mapping* m = del_aln.mutable_path()->add_mapping();
+                m->mutable_position()->set_node_id(n);
+                if (n == 5) {
+                    Edit* e1 = m->add_edit();
+                    e1->set_from_length(1);
+                    e1->set_to_length(0);
+                    Edit* e2 = m->add_edit();
+                    e2->set_from_length((int32_t)ns.size() - 1);
+                    e2->set_to_length((int32_t)ns.size() - 1);
+                    seq += ns.substr(1);
+                } else {
+                    Edit* e = m->add_edit();
+                    e->set_from_length((int32_t)ns.size());
+                    e->set_to_length((int32_t)ns.size());
+                    seq += ns;
+                }
+            }
+            del_aln.set_sequence(seq);
+            del_aln.set_mapping_quality(60);
+            reads.push_back(del_aln);
+
+            // L+2 read on strand 1 (1-bp insertion inside node 6).
+            Alignment ins_aln;
+            ins_aln.set_name("ins_" + std::to_string(rid++));
+            string iseq;
+            for (nid_t n : {nid_t(1), nid_t(3), nid_t(4), nid_t(6), nid_t(7)}) {
+                const string ns = g.get_sequence(g.get_handle(n));
+                Mapping* m = ins_aln.mutable_path()->add_mapping();
+                m->mutable_position()->set_node_id(n);
+                if (n == 6) {
+                    Edit* e1 = m->add_edit();
+                    e1->set_from_length(0);
+                    e1->set_to_length(1);
+                    e1->set_sequence("A");
+                    Edit* e2 = m->add_edit();
+                    e2->set_from_length((int32_t)ns.size());
+                    e2->set_to_length((int32_t)ns.size());
+                    iseq += "A" + ns;
+                } else {
+                    Edit* e = m->add_edit();
+                    e->set_from_length((int32_t)ns.size());
+                    e->set_to_length((int32_t)ns.size());
+                    iseq += ns;
+                }
+            }
+            ins_aln.set_sequence(iseq);
+            ins_aln.set_mapping_quality(60);
+            reads.push_back(ins_aln);
+        }
+
+        ReadConsensusOptions opts;
+        opts.enabled = true;
+        opts.consensus.method = ConsensusMethod::plegma;
+        opts.consensus.keep_homopolymer_lengths = keep_hp;
+        opts.consensus.homopolymer_min_run = 0;
+        opts.min_gain = 0.1;
+        return call_graph(make, panel, reads, opts, false, false, false, nullptr, nullptr, model);
+    };
+
+    SECTION("HiFi long HP with weak phased dph (< 5.0 dB) collapses to homozygote") {
+        const Called called = run_case(26, false);
+        CAPTURE(called.report, called.records);
+        const string rec = record_of(called.records, ">4>7");
+        REQUIRE((rec.empty() || field(rec, 9).starts_with("0|0")
+                 || field(rec, 9).starts_with("0/0")));
+    }
+
+    SECTION("HiFi short HP (< 15 bp) with identical weak phased dph stays heterozygous") {
+        const Called called = run_case(11, false);
+        CAPTURE(called.report, called.records);
+        const string rec = record_of(called.records, ">4>7");
+        REQUIRE(!rec.empty());
+        const string gt = field(rec, 9);
+        REQUIRE((gt.starts_with("0|1") || gt.starts_with("1|0")));
+    }
+
+    SECTION("ONT (keep_homopolymer_lengths=true) leaves long HP untouched") {
+        const Called called = run_case(26, true);
+        CAPTURE(called.report, called.records);
+        const string rec = record_of(called.records, ">4>7");
+        REQUIRE(!rec.empty());
+        const string gt = field(rec, 9);
+        REQUIRE((gt.starts_with("0|1") || gt.starts_with("1|0")));
+    }
+}
+
 }
 }
