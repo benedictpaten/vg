@@ -427,7 +427,9 @@ private:
      * Return an alignment of all of `sequence` to all of `reference` that matches the bases of
      * each of `anchors`, which follow one another in both, and between two anchors is an
      * alignment of least cost of the bases between them within `flat_aligner`'s cells. Bases
-     * between two anchors that do not fit those cells are one deletion and one insertion.
+     * between two anchors that do not fit those cells are aligned through the k-mers they share
+     * (`align_through_anchors`), and are one deletion and one insertion only where that cannot
+     * align them.
      */
     vector<AlignmentRun> align_anchored(const string& reference, const string& sequence,
                                         const vector<FlatAnchor>& anchors) const;

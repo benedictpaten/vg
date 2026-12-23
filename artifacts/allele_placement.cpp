@@ -267,8 +267,7 @@ static bool add_at_one_end(const string& first, const string& second,
  * next pass of repeated k-mers, and are otherwise one deletion and one insertion.
  */
 static void add_anchored(const string& first, const string& second, size_t pass, bool tried,
-                         vector<AlignmentRun>& runs) {
-    const StringAlignerParams& aligner = placement_aligner;
+                         const StringAlignerParams& aligner, vector<AlignmentRun>& runs) {
     const vector<Anchor> anchors = find_anchors(first, second, placement_passes[pass]);
     if (anchors.empty()) {
         if (!tried && add_aligned(first, second, aligner, runs)) {
@@ -277,14 +276,14 @@ static void add_anchored(const string& first, const string& second, size_t pass,
         const size_t next = pass + 1;
         const bool more = next < placement_passes.size();
         if (more && placement_passes[next].most == 1) {
-            add_anchored(first, second, next, true, runs);
+            add_anchored(first, second, next, true, aligner, runs);
             return;
         }
         if (add_at_one_end(first, second, aligner, runs)) {
             return;
         }
         if (more) {
-            add_anchored(first, second, next, true, runs);
+            add_anchored(first, second, next, true, aligner, runs);
             return;
         }
         append_run(runs, AlignmentOp::Deletion, first.size());
@@ -316,7 +315,7 @@ static void add_anchored(const string& first, const string& second, size_t pass,
         const string part_second =
             second.substr(stretch.second, stretch.second_end - stretch.second);
         if (!add_aligned(part_first, part_second, aligner, aligned[s])) {
-            add_anchored(part_first, part_second, 0, true, aligned[s]);
+            add_anchored(part_first, part_second, 0, true, aligner, aligned[s]);
         }
     };
     const int threads = omp_in_parallel() ? 1 : std::min(omp_get_max_threads(), placement_threads);
@@ -348,9 +347,15 @@ static void add_anchored(const string& first, const string& second, size_t pass,
  * once, and otherwise they are a deletion of the bases of `first` and an insertion of those of
  * `second`. Gaps are then moved left (see `left_align_gaps`).
  */
-static vector<AlignmentRun> align_anchored(const string& first, const string& second) {
+vector<AlignmentRun> align_through_anchors(const string& first, const string& second,
+                                           const StringAlignerParams& aligner) {
     vector<AlignmentRun> runs;
-    add_anchored(first, second, 0, false, runs);
+    add_anchored(first, second, 0, false, aligner, runs);
+    return runs;
+}
+
+static vector<AlignmentRun> align_anchored(const string& first, const string& second) {
+    vector<AlignmentRun> runs = align_through_anchors(first, second, placement_aligner);
     left_align_gaps(first, second, runs);
     return runs;
 }

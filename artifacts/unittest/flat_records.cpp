@@ -453,5 +453,38 @@ TEST_CASE("A strand the flat aligner gives up on is aligned between its anchors"
     REQUIRE(differences[1].alt == "TT");
 }
 
+TEST_CASE("A long stretch between anchors is written as its small differences", "[flat_records]") {
+    // A reference of random bases, and a strand with three substitutions and a 60-base deletion,
+    // too long for the aligner, with no anchor from the walks. The k-mers the two share align
+    // it, so each difference is a record of its own, not one replacement of the whole.
+    std::mt19937 generator(7);
+    string reference;
+    for (size_t i = 0; i < 4000; ++i) {
+        reference += "ACGT"[generator() % 4];
+    }
+    string strand = reference;
+    for (const size_t at : {500, 1500, 3500}) {
+        strand[at] = strand[at] == 'A' ? 'C' : 'A';
+    }
+    strand.erase(2500, 60);
+    BlockRecordWriter writer;
+    StringAlignerParams tiny;
+    tiny.max_cells = 1 << 14;
+    writer.set_flat_aligner(tiny);
+    FlatRefusal refused{};
+    REQUIRE(!writer.align_flat(reference, {strand}, refused));
+    auto anchors = [](size_t, const string&, const string&) { return vector<FlatAnchor>{}; };
+    const shared_ptr<FlatRun> run = writer.align_flat(reference, {strand}, refused, {}, anchors);
+    REQUIRE(run);
+    const vector<FlatDifference>& differences = run->strands[0].differences;
+    REQUIRE(differences.size() == 4);
+    REQUIRE(differences[0].ref_begin == 500);
+    REQUIRE(differences[0].ref_end == 501);
+    REQUIRE(differences[1].ref_begin == 1500);
+    REQUIRE(differences[2].ref_end - differences[2].ref_begin == 60);
+    REQUIRE(differences[2].alt.empty());
+    REQUIRE(differences[3].ref_begin == 3500);
+}
+
 }
 }

@@ -10,6 +10,7 @@
 #include <stdexcept>
 
 #include "block_records.hpp"
+#include "allele_placement.hpp"
 #include "../src/gref.hpp"
 #include "../src/path.hpp"
 #include "../src/utility.hpp"
@@ -624,8 +625,14 @@ vector<AlignmentRun> BlockRecordWriter::align_anchored(const string& reference,
         const string second = sequence.substr(strand_from, strand_to - strand_from);
         const optional<StringAlignment> aligned =
             first.empty() || second.empty() ? std::nullopt : align_global(first, second, flat_aligner);
-        for (const AlignmentRun& run : aligned ? aligned->runs : vector<AlignmentRun>{
-                 {AlignmentOp::Deletion, first.size()}, {AlignmentOp::Insertion, second.size()}}) {
+        // Bases too many for one alignment are aligned through the k-mers they share, so that a
+        // long stretch without anchors is still written as its small differences.
+        for (const AlignmentRun& run :
+             aligned ? aligned->runs
+             : first.empty() || second.empty()
+                 ? vector<AlignmentRun>{{AlignmentOp::Deletion, first.size()},
+                                        {AlignmentOp::Insertion, second.size()}}
+                 : align_through_anchors(first, second, flat_aligner)) {
             add(run.op, run.length);
         }
         from = to;

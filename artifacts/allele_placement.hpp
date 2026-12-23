@@ -41,6 +41,16 @@ vector<pair<uint32_t, uint32_t>> chained_matches(const string& first, const stri
                                                  const AnchorPass& pass);
 
 /**
+ * Align all of `first` to all of `second` with `aligner`, for strings that may be too long for
+ * one alignment within its limits: through the chained k-mers they share, each stretch between
+ * two of them aligned with `aligner` or anchored again by the k-mers within it (see
+ * `align_anchored` in the source). Bases that cannot be aligned at all are one deletion and one
+ * insertion. Gaps are not moved.
+ */
+vector<AlignmentRun> align_through_anchors(const string& first, const string& second,
+                                           const StringAlignerParams& aligner);
+
+/**
  * Place `allele`, the bases a new allele has between a site's two bounds, on `walk`, the walk
  * a strand is called with across the site.
  *
