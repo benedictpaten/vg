@@ -2444,10 +2444,16 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                                                          win_called[strand], *cand[strand],
                                                          win_before, win_after, &is_hp);
                 const double hp_need = (use_phased && hp_model != nullptr) ? 0.2 : 2.0;
+                const bool compound_hp =
+                    !options.consensus.keep_homopolymer_lengths && !is_hp
+                    && use_phased && hp_model != nullptr && s_bases.size() >= 6
+                    && (has_homopolymer_run(win_called[strand], 6)
+                        || has_homopolymer_run(*cand[strand], 6));
                 const double need_gain = (!options.consensus.keep_homopolymer_lengths && is_hp
                                           && s_bases.size() >= 6)
                                              ? std::min(options.min_gain, hp_need)
-                                             : options.min_gain;
+                                             : (compound_hp ? std::min(options.min_gain, 1.0)
+                                                            : options.min_gain);
                 if (gain < need_gain) {
                     continue;
                 }

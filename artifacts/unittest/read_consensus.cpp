@@ -480,5 +480,15 @@ TEST_CASE("collapsed_phased_override_allowed blocks 1-2 bp stutter when S != win
     REQUIRE(collapsed_phased_override_allowed(false, "AAAAAAAA", "AAAAAAAAAAAAAAAA"));
 }
 
+TEST_CASE("has_homopolymer_run detects >= min_len ACGT homopolymers",
+          "[read_consensus][plegma]") {
+    REQUIRE(!has_homopolymer_run("", 6));
+    REQUIRE(!has_homopolymer_run("ATTTTTG", 6));
+    REQUIRE(has_homopolymer_run("ATTTTTTG", 6));
+    REQUIRE(has_homopolymer_run("acgattttttttagta", 6));
+    REQUIRE(!has_homopolymer_run("ANNNNNNG", 6));
+    REQUIRE(!has_homopolymer_run("ATATATATATAT", 6));
+}
+
 }
 }

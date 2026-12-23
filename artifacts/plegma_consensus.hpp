@@ -64,6 +64,9 @@ bool collapsed_non_hp_het_reads(const vector<string>& reads, const string& calle
 bool collapsed_phased_override_allowed(bool matched_called, const string& cand0,
                                        const string& cand1);
 
+/// Whether `seq` contains a homopolymer run of at least `min_len` identical ACGT bases.
+bool has_homopolymer_run(const string& seq, size_t min_len = 6);
+
 /// Default plegma POA scoring constants matching pgphaseMojo's `msa.mojo:_options` /
 /// `pairwise.mojo` (MATCH=2, MISMATCH=6, GAP_OPEN1=6, GAP_EXT1=2, GAP_OPEN2=24, GAP_EXT2=1).
 inline constexpr int32_t PLEGMA_VG_MATCH = 2;

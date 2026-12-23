@@ -102,6 +102,32 @@ bool collapsed_phased_override_allowed(bool matched_called, const string& cand0,
     return len_diff == 0 || len_diff >= 3;
 }
 
+bool has_homopolymer_run(const string& seq, size_t min_len) {
+    if (min_len == 0 || seq.size() < min_len) {
+        return false;
+    }
+    auto is_acgt = [](char c) {
+        const char u = (char)(c & 0xDF);
+        return u == 'A' || u == 'C' || u == 'G' || u == 'T';
+    };
+    size_t run = 0;
+    char prev = 0;
+    for (char ch : seq) {
+        if (is_acgt(ch)) {
+            const char u = (char)(ch & 0xDF);
+            run = (u == prev) ? (run + 1) : 1;
+            prev = u;
+            if (run >= min_len) {
+                return true;
+            }
+        } else {
+            run = 0;
+            prev = 0;
+        }
+    }
+    return false;
+}
+
 using namespace std;
 
 #ifdef VG_PLEGMA
