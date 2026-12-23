@@ -2401,6 +2401,59 @@ TEST_CASE("Phased DIRECT_HP collapses weak long-HP hets using 5.0 dB margin whil
         const string gt = field(rec, 9);
         REQUIRE((gt.starts_with("0|1") || gt.starts_with("1|0")));
     }
+
+    SECTION("HiFi long HP where need_gain rejects weak hom argmax (negative dph) stays het") {
+        const int short_len = 26;
+        auto make = [short_len](bdsg::HashGraph& g) {
+            const string flank = "CGTACGTTAGCGATCGATGCTAGCATCGATCGATCGATCG";
+            g.create_handle(flank + "G", 1);
+            g.create_handle("C", 2);
+            g.create_handle("T", 3);
+            g.create_handle("GCTAGCATCGATCGATCGATCGATCGATCGATCGATC", 4);
+            g.create_handle(string((size_t)short_len, 'A'), 5);
+            g.create_handle(string((size_t)(short_len + 1), 'A'), 6);
+            g.create_handle("GCTAGCATCGATCGATCGATCGATCGATCGATCGATC", 7);
+            g.create_edge(g.get_handle(1), g.get_handle(2));
+            g.create_edge(g.get_handle(1), g.get_handle(3));
+            g.create_edge(g.get_handle(2), g.get_handle(4));
+            g.create_edge(g.get_handle(3), g.get_handle(4));
+            g.create_edge(g.get_handle(4), g.get_handle(5));
+            g.create_edge(g.get_handle(4), g.get_handle(6));
+            g.create_edge(g.get_handle(5), g.get_handle(7));
+            g.create_edge(g.get_handle(6), g.get_handle(7));
+        };
+        bdsg::HashGraph g;
+        make(g);
+        const vector<vector<nid_t>> panel{{1, 2, 4, 5, 7}, {1, 3, 4, 6, 7}};
+        vector<Alignment> reads;
+        int rid = 0;
+        auto add_reads = [&](nid_t snv, nid_t hp, int count) {
+            for (int i = 0; i < count; ++i) {
+                reads.push_back(read_of(g, "r" + std::to_string(rid++), {1, snv, 4, hp, 7}));
+            }
+        };
+        // S0: 10 L, 6 L+1 (favors L by 2.0 dB = 0.461 nats).
+        // S1: 9 L, 7 L+1 (favors L by 1.0 dB = 0.230 nats, below need_gain = 1.0).
+        // Raw argmax is (L, L), but need_gain keeps called (L, L+1), giving dph_chosen = -0.230.
+        add_reads(2, 5, 10);
+        add_reads(2, 6, 6);
+        add_reads(3, 5, 9);
+        add_reads(3, 6, 7);
+
+        ReadConsensusOptions opts;
+        opts.enabled = true;
+        opts.consensus.method = ConsensusMethod::plegma;
+        opts.consensus.keep_homopolymer_lengths = false;
+        opts.consensus.homopolymer_min_run = 0;
+        opts.min_gain = 1.0;
+        const Called called =
+            call_graph(make, panel, reads, opts, false, false, false, nullptr, nullptr, model);
+        CAPTURE(called.report, called.records);
+        const string rec = record_of(called.records, ">4>7");
+        REQUIRE(!rec.empty());
+        const string gt = field(rec, 9);
+        REQUIRE((gt.starts_with("0|1") || gt.starts_with("1|0")));
+    }
 }
 
 TEST_CASE("Nested level=1 intra-parent repeat extension runs on HiFi without crossing parent bounds and stays off on ONT",

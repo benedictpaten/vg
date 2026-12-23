@@ -2045,6 +2045,8 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
 
                         bool needs_ext_fallback = false;
                         if (phased_ok) {
+                            int raw_best_n[2] = {called_n[0], called_n[1]};
+                            bool strand_checked[2] = {false, false};
                             for (int strand = 0; strand < 2; ++strand) {
                                 vector<size_t> s_idx;
                                 for (size_t r = 0; r < obs.size(); ++r) {
@@ -2070,38 +2072,51 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                                 }
                                 if (best_n < min_interior_n) {
                                     needs_ext_fallback = true;
-                                } else if (best_n != called_n[strand]) {
-                                    double gain = 0.0;
-                                    for (size_t r : s_idx) {
-                                        gain += std::clamp(
-                                            ll_of(best_n, r) - ll_of(called_n[strand], r),
-                                            -clamp, clamp);
-                                    }
-                                    const bool is_het_refine =
-                                        (called_n[0] != called_n[1])
-                                        && (best_n != called_n[1 - strand]);
-                                    const double cap_gain = is_het_refine ? 0.5 : 2.5;
-                                    const double need_gain =
-                                        (s_idx.size() >= 6) ? std::min(options.min_gain, cap_gain)
-                                                            : options.min_gain;
-                                    if (gain >= need_gain) {
-                                        chosen_n[strand] = best_n;
-                                        found.strands[strand].candidate = true;
-                                        found.strands[strand].consensus =
-                                            hp_site.hp.common_prefix
-                                            + string((size_t)(best_n - min_interior_n), bc)
-                                            + hp_site.hp.common_suffix;
+                                } else {
+                                    raw_best_n[strand] = best_n;
+                                    strand_checked[strand] = true;
+                                    if (best_n != called_n[strand]) {
+                                        double gain = 0.0;
+                                        for (size_t r : s_idx) {
+                                            gain += std::clamp(
+                                                ll_of(best_n, r) - ll_of(called_n[strand], r),
+                                                -clamp, clamp);
+                                        }
+                                        const bool is_het_refine =
+                                            (called_n[0] != called_n[1])
+                                            && (best_n != called_n[1 - strand]);
+                                        const double cap_gain = is_het_refine ? 0.5 : 2.5;
+                                        const double need_gain =
+                                            (s_idx.size() >= 6)
+                                                ? std::min(options.min_gain, cap_gain)
+                                                : options.min_gain;
+                                        if (gain >= need_gain) {
+                                            chosen_n[strand] = best_n;
+                                            found.strands[strand].candidate = true;
+                                            found.strands[strand].consensus =
+                                                hp_site.hp.common_prefix
+                                                + string((size_t)(best_n - min_interior_n), bc)
+                                                + hp_site.hp.common_suffix;
+                                        }
                                     }
                                 }
                             }
                             // Match plegma PHASED_TWO_LENGTHS_DB (5.0 dB = 1.1513 nats) on long
                             // homopolymers: collapse a weakly supported phased het back to the
                             // best shared homopolymer length so a 1-bp split on noisy long runs
-                            // is not pinned (e.g. chr20:5137401, 8877973, 21263442, 37310216).
+                            // is not pinned (e.g. chr20:5137401, 8877973, 37310216).
+                            // Only apply when both strands chose their own argmax (so
+                            // dip_ll - best_hom_ll >= 0): if the per-strand need_gain guard kept
+                            // the called het over a weak hom argmax (which gave dph < 0), do not
+                            // bypass that guard (e.g. chr20:9017145, 35697445, 38541569).
                             static constexpr double kPhasedTwoLengthsNats =
                                 5.0 * 0.23025850929940457;
                             static constexpr int kLongHpHetMarginMinLen = 15;
-                            if (!needs_ext_fallback && chosen_n[0] != chosen_n[1]
+                            if (!options.consensus.keep_homopolymer_lengths
+                                && !needs_ext_fallback && chosen_n[0] != chosen_n[1]
+                                && strand_checked[0] && strand_checked[1]
+                                && chosen_n[0] == raw_best_n[0]
+                                && chosen_n[1] == raw_best_n[1]
                                 && std::max(chosen_n[0], chosen_n[1]) >= kLongHpHetMarginMinLen
                                 && found.strands[0].reads >= 6
                                 && found.strands[1].reads >= 6) {
@@ -2125,8 +2140,10 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                                         dip_ll += ll_of(chosen_n[strand_of[r]], r);
                                     }
                                 }
+                                const double dph = dip_ll - best_hom_ll;
                                 if (best_hom_n >= min_interior_n
-                                    && dip_ll - best_hom_ll < kPhasedTwoLengthsNats) {
+                                    && dph >= 0.0
+                                    && dph < kPhasedTwoLengthsNats) {
                                     for (int strand = 0; strand < 2; ++strand) {
                                         chosen_n[strand] = best_hom_n;
                                         if (best_hom_n != called_n[strand]) {
