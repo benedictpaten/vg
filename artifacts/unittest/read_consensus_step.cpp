@@ -2363,5 +2363,96 @@ TEST_CASE("Phased DIRECT_HP collapses weak long-HP hets using 5.0 dB margin whil
     }
 }
 
+TEST_CASE("Nested level=1 intra-parent repeat extension runs on HiFi without crossing parent bounds and stays off on ONT",
+          "[read_consensus][read_consensus_step]") {
+    // Parent snarl 1->9 contains a bypass allele (node 8) and a nested chain 10 -> 2 -> (3 -> {4,5} -> 6) -> 7.
+    // Child snarl 3->6 is level=1. Linear node 2 sits strictly inside parent 1->9 and ends in a
+    // (TCTTC)* tandem repeat continuing into child bound node 3. Reads on the child carry an extra
+    // TCTTC copy in node 2 (outside 3->6, strictly inside parent 1->9).
+    const string unique_l = "CGTACGTTAGCGATCGATGCTAGCATCGATCGATCGATCG";
+    const string unique_r = "ACGTTAGCGATCGATGCTAGCATCGATCGATCGATCGTTT";
+    auto make_graph = [&](bdsg::HashGraph& g) {
+        g.create_handle(unique_l, 1);                          // parent start
+        g.create_handle("GCTAGCATCGATCGATGCTAGCATGCTAGC", 10); // inner non-repeat anchor inside parent
+        g.create_handle("TCTTCTCTTCTCTTCT", 2);                // repeat tract strictly inside parent
+        g.create_handle("TCTTC", 3);                           // child start
+        g.create_handle("A", 4);                               // child allele 0
+        g.create_handle("G", 5);                               // child allele 1
+        g.create_handle("GGATCCTAGCTAGCTAGCTAGCTAGCT", 6);     // child end (unique anchor)
+        g.create_handle("ACGTACGTACGTTTAGCTAGCTAGCT", 7);      // linear node inside parent
+        g.create_handle("TTTTGGGGCCCCAAAA", 8);                // bypass allele of parent 1->9
+        g.create_handle(unique_r, 9);                          // parent end
+        g.create_edge(g.get_handle(1), g.get_handle(10));
+        g.create_edge(g.get_handle(10), g.get_handle(2));
+        g.create_edge(g.get_handle(2), g.get_handle(3));
+        g.create_edge(g.get_handle(3), g.get_handle(4));
+        g.create_edge(g.get_handle(3), g.get_handle(5));
+        g.create_edge(g.get_handle(4), g.get_handle(6));
+        g.create_edge(g.get_handle(5), g.get_handle(6));
+        g.create_edge(g.get_handle(6), g.get_handle(7));
+        g.create_edge(g.get_handle(7), g.get_handle(9));
+        g.create_edge(g.get_handle(1), g.get_handle(8));
+        g.create_edge(g.get_handle(8), g.get_handle(9));
+    };
+    bdsg::HashGraph g;
+    make_graph(g);
+    const vector<vector<nid_t>> panel = {
+        {1, 10, 2, 3, 4, 6, 7, 9},
+        {1, 10, 2, 3, 5, 6, 7, 9},
+        {1, 10, 2, 3, 4, 6, 7, 9},
+        {1, 10, 2, 3, 5, 6, 7, 9},
+    };
+    vector<Alignment> reads;
+    for (int r = 0; r < 12; ++r) {
+        const vector<nid_t> w = {1, 10, 2, 3, (r % 2 == 0) ? nid_t(4) : nid_t(5), 6, 7, 9};
+        if (r % 2 == 0) {
+            reads.push_back(read_with(g, "r" + std::to_string(r), w, {}, {},
+                                      {{nid_t(2), {0, "TCTTC"}}}));
+        } else {
+            reads.push_back(read_of(g, "r" + std::to_string(r), w));
+        }
+    }
+    // HiFi (keep_homopolymer_lengths = false): nested child widens strictly inside parent 1->9
+    // (to 10->6, never touching parent bounds 1 or 9) and emits a CR call.
+    {
+        ReadConsensusOptions opts;
+        opts.enabled = true;
+        opts.consensus.method = ConsensusMethod::plegma;
+        opts.consensus.keep_homopolymer_lengths = false;
+        opts.consensus.homopolymer_min_run = 0;
+        const Called called = call_graph(make_graph, panel, reads, opts);
+        CAPTURE(called.report, called.records);
+        bool found_nested_cr = false;
+        for (const string& rec : called.records) {
+            const string id = field(rec, 2);
+            const string info = field(rec, 7);
+            if (info.find("CR") != string::npos) {
+                REQUIRE(id.find(">1>") == string::npos);
+                REQUIRE(id.find(">9") == string::npos);
+                found_nested_cr = true;
+            }
+        }
+        REQUIRE(found_nested_cr);
+    }
+    // ONT (keep_homopolymer_lengths = true): intra-parent nested widening stays strictly off.
+    {
+        ReadConsensusOptions opts;
+        opts.enabled = true;
+        opts.consensus.method = ConsensusMethod::plegma;
+        opts.consensus.keep_homopolymer_lengths = true;
+        opts.consensus.homopolymer_min_run = 0;
+        const Called called = call_graph(make_graph, panel, reads, opts);
+        CAPTURE(called.report, called.records);
+        bool widened_to_10 = false;
+        for (const string& rec : called.records) {
+            if (field(rec, 2).find(">10>") != string::npos
+                && field(rec, 7).find("CR") != string::npos) {
+                widened_to_10 = true;
+            }
+        }
+        REQUIRE_FALSE(widened_to_10);
+    }
+}
+
 }
 }
