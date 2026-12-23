@@ -828,8 +828,32 @@ int ContigRowWriter::strand_count() const {
 
 void ContigRowWriter::collect_strand_sites() {
     strand_sites.clear();
+    // Where a top-level site's walk on this strand passes a site nested in it against that site's
+    // own orientation, as an inversion does, the strand crosses the nested sites in the order of
+    // its own walk, not theirs. Such nested sites get no rows of their own: the rows take the
+    // strand across the top-level site whole, so that its `A` row can put the strand's walk there,
+    // nested alleles turned as the walk takes them. The top-level site need not have a row itself,
+    // as where its records are flat, so the walks are those of every genotyped site.
+    std::unordered_set<int64_t> walked_backwards;
+    if (exact != nullptr && exact->alleles != nullptr) {
+        for (const PhaseCall& call : exact->genotyped) {
+            StrandAlleles::Allele allele;
+            if (call.level == 0 && exact->alleles->find(call.record_key, strand, allele)) {
+                for (const gbwt::node_type visited : allele.walk) {
+                    if (gbwt::Node::is_reverse(visited)) {
+                        walked_backwards.insert((int64_t)gbwt::Node::id(visited));
+                    }
+                }
+            }
+        }
+    }
     for (size_t t = 0; t < sites.size(); ++t) {
         const PhaseCall& call = sites[t];
+        if (call.level > 0 && !walked_backwards.empty()
+            && (walked_backwards.contains(call.start_node) || walked_backwards.contains(call.end_node))) {
+            ++counters.turned_sites;
+            continue;
+        }
         // A nested ploidy-1 chain is on one of its parent's strands. The other strand takes the
         // parent's other allele, which bypasses the chain, so the site is not on its walk.
         if (strand_kind(call, strand) == StrandKind::Empty) {
@@ -1342,6 +1366,9 @@ void report_counters(const MosaicCounters& counters) {
          << " where it leaves one -- both stated at the CHILD's boundary node" << endl;
     cerr << "[vg call] mosaic: " << counters.direction_broken.load()
          << " rows walked against the carried direction, each standing alone (inversions)" << endl;
+    cerr << "[vg call] mosaic: " << counters.turned_sites.load()
+         << " nested sites a strand crosses against their orientation, written inside one row "
+            "across their top-level site (inversions)" << endl;
     cerr << "[vg call] mosaic: " << counters.unwalkable.load()
          << " segments name a haplotype the graph does not carry across them, of which "
          << counters.head_clipped.load() << " are a clipped head whose remainder is walkable; "

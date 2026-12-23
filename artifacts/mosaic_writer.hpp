@@ -218,6 +218,9 @@ struct MosaicCounters {
     std::atomic<size_t> nested_leave{0};
     /// Rows the carried direction could not walk but the other direction could, as at an inversion.
     std::atomic<size_t> direction_broken{0};
+    /// Nested sites, per strand, whose top-level site's walk passes them against their own
+    /// orientation, as at an inversion, and that get no rows of their own.
+    std::atomic<size_t> turned_sites{0};
     /// Run boundaries closed by following the second run's haplotype back to the first run.
     std::atomic<size_t> extended_left{0};
 

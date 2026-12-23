@@ -16,6 +16,7 @@
 #include "../../src/unittest/catch.hpp"
 #include "../graph_out.hpp"
 #include "../mosaic_writer.hpp"
+#include "../panel_lookup.hpp"
 #include "../../src/utility.hpp"
 
 namespace vg {
@@ -414,6 +415,123 @@ TEST_CASE("The compressed output graph decompresses to the bytes of the uncompre
     REQUIRE(unpacked == plain);
     temp_file::remove(plain_path);
     temp_file::remove(packed_path);
+}
+TEST_CASE("A strand that crosses a site's nested site backwards is one called path through it",
+          "[graph_out][mosaic]") {
+    // 1 -> 2 -> [3 -> 4|5 -> 6] -> 7 -> 8, with inversion edges 2+ -> 6- and 3- -> 7+: the top-level
+    // site 2..7 holds the spacer 3..6, a site nested in it with a SNP 4|5.
+    bdsg::HashGraph graph;
+    const vector<string> bases{"ACGTA", "CCGAT", "GATTC", "A", "G", "TTGCA", "GTCAG", "CATGA"};
+    vector<handle_t> h;
+    for (size_t i = 0; i < bases.size(); ++i) {
+        h.push_back(graph.create_handle(bases[i], nid_t(i + 1)));
+    }
+    auto at = [&](nid_t id, bool reverse = false) { return reverse ? graph.flip(h[id - 1]) : h[id - 1]; };
+    for (auto [a, b] : vector<pair<nid_t, nid_t>>{{1, 2}, {2, 3}, {3, 4}, {3, 5}, {4, 6}, {5, 6}, {6, 7}, {7, 8}}) {
+        graph.create_edge(at(a), at(b));
+    }
+    graph.create_edge(at(2), at(6, true));
+    graph.create_edge(at(3, true), at(7));
+    // Panel haplotype 0 is the reference; haplotypes 1 and 2 carry the inversion, with the
+    // spacer's G and A.
+    const vector<vector<pair<nid_t, bool>>> haplotypes{
+        {{1, false}, {2, false}, {3, false}, {4, false}, {6, false}, {7, false}, {8, false}},
+        {{1, false}, {2, false}, {6, true}, {5, true}, {3, true}, {7, false}, {8, false}},
+        {{1, false}, {2, false}, {6, true}, {4, true}, {3, true}, {7, false}, {8, false}}};
+    gbwt::vector_type text;
+    for (const auto& walk : haplotypes) {
+        for (const auto& [id, reverse] : walk) {
+            text.push_back(gbwt::Node::encode(id, reverse));
+        }
+        text.push_back(gbwt::ENDMARKER);
+        for (auto it = walk.rbegin(); it != walk.rend(); ++it) {
+            text.push_back(gbwt::Node::encode(it->first, !it->second));
+        }
+        text.push_back(gbwt::ENDMARKER);
+    }
+    gbwt::DynamicGBWT dynamic_gbwt;
+    dynamic_gbwt.insert(text, true);
+    const gbwt::GBWT index(dynamic_gbwt);
+    const vector<size_t> haplotype_of_sequence{0, 0, 1, 1, 2, 2};
+    const PanelLookup panel(&graph, &index, &haplotype_of_sequence, 3);
+
+    // Strand 0 copies inverted haplotype 1, and haplotype 2 in the nested site, so that its rows
+    // change haplotype there; strand 1 copies the reference. Top-level sites 1..2 and 7..8 come
+    // before and after, as sites follow on a contig.
+    auto walk_of = [&](const vector<pair<nid_t, bool>>& steps, Traversal& walk, StepSequences& spelled) {
+        for (const auto& [id, reverse] : steps) {
+            walk.push_back(at(id, reverse));
+            spelled.push_back(graph.get_sequence(walk.back()));
+        }
+    };
+    const vector<vector<pair<nid_t, bool>>> strand_walks{
+        {{2, false}, {6, true}, {4, true}, {3, true}, {7, false}},
+        {{2, false}, {3, false}, {4, false}, {6, false}, {7, false}}};
+    // (record, start, end, position, level), in reference order.
+    const vector<tuple<size_t, nid_t, nid_t, size_t, uint8_t>> layout{
+        {9, 1, 2, 1, 0}, {10, 2, 7, 6, 0}, {11, 3, 6, 11, 1}, {12, 7, 8, 21, 0}};
+    vector<LinkageCollector::PhaseCall> genotyped;
+    for (const auto& [key, start, end, position, level] : layout) {
+        LinkageCollector::PhaseCall call;
+        call.record_key = key;
+        call.start_node = start;
+        call.end_node = end;
+        call.position = position;
+        call.level = level;
+        call.contig = "c";
+        call.trav_first = 1;
+        call.trav_second = 0;
+        call.allele_first = 1;
+        call.allele_second = 0;
+        call.hap_first = key == 11 ? 2 : 1;
+        call.hap_second = 0;
+        call.phase_set = 1;
+        genotyped.push_back(call);
+    }
+    auto encoded = [](const vector<pair<nid_t, bool>>& steps) {
+        vector<gbwt::node_type> out;
+        for (const auto& [id, reverse] : steps) {
+            out.push_back(gbwt::Node::encode(id, reverse));
+        }
+        return out;
+    };
+    // The top-level site has a row of its own, or, as where its records are flat, it is genotyped
+    // but has none.
+    for (const bool own_row : {true, false}) {
+        DYNAMIC_SECTION("top-level site with a row of its own: " << own_row) {
+            MosaicWriter writer;
+            MosaicParams params;
+            params.haplotype_names = {"ref", "inv", "inv2"};
+            params.called_paths = true;
+            writer.set_params(params);
+            for (int strand = 0; strand < 2; ++strand) {
+                Traversal walk;
+                StepSequences spelled;
+                walk_of(strand_walks[strand], walk, spelled);
+                REQUIRE(writer.strand_alleles().add_site(graph, 10, strand, walk, spelled));
+            }
+            vector<LinkageCollector::PhaseCall> phasing = genotyped;
+            if (!own_row) {
+                phasing.erase(phasing.begin() + 1);
+            }
+            writer.write(phasing, panel, "s", &genotyped, &graph);
+
+            // Each strand is one called path, the inverted one through the spacer backwards.
+            array<vector<gbwt::node_type>, 2> spelled_walks;
+            array<size_t, 2> paths{0, 0};
+            for (const CalledPath& path : writer.called_paths()) {
+                ++paths[path.strand];
+                for (const CalledPath::Step& visit : path.steps) {
+                    spelled_walks[path.strand].push_back(visit.node);
+                }
+            }
+            REQUIRE(paths == array<size_t, 2>{1, 1});
+            REQUIRE(spelled_walks[0]
+                    == encoded({{1, false}, {2, false}, {6, true}, {4, true}, {3, true}, {7, false}, {8, false}}));
+            REQUIRE(spelled_walks[1]
+                    == encoded({{1, false}, {2, false}, {3, false}, {4, false}, {6, false}, {7, false}, {8, false}}));
+        }
+    }
 }
 }
 }
