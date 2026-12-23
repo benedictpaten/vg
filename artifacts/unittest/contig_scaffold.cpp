@@ -660,6 +660,20 @@ TEST_CASE("A contig across inverted repeats with nothing inverted keeps the orie
     }
 }
 
+TEST_CASE("Orientation evidence counted over stretches of different length compares by its certainty",
+          "[contig_scaffold]") {
+    REQUIRE(orientation_certainty(0, 0) == 0.0);
+    REQUIRE(orientation_certainty(900, 0) == Approx(30.0));
+    REQUIRE(orientation_certainty(0, 900) == Approx(30.0));
+    // Flank candidates over long flanks that both orientations land in, 3,000 anchors against
+    // 2,000, differ by more anchors than a placement of 900 against none, but tell the
+    // orientations apart less surely: the placement chooses.
+    REQUIRE(3000 - 2000 > 900 - 0);
+    REQUIRE(orientation_certainty(3000, 2000) < orientation_certainty(900, 0));
+    // Many anchors all on one side are surer than a few, however lopsided.
+    REQUIRE(orientation_certainty(10, 0) < orientation_certainty(300000, 100000));
+}
+
 TEST_CASE("A first contig that does not reach the start of the site is not cut there",
           "[contig_scaffold]") {
     const string before = scaffold_bases(3000, 91);

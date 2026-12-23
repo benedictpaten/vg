@@ -205,7 +205,9 @@ struct ScaffoldResult {
  *    candidates of both orientations are taken as below, each contig base landing once; where
  *    the largest flank candidates of the two orientations share contig bases (a fold-back, as an
  *    inverted repeat makes), in the orientation of the flank candidates or of the placement,
- *    whichever tells its two orientations apart by more anchors (the placement on a tie); where
+ *    whichever tells its two orientations apart more surely by `orientation_certainty` (the
+ *    flank candidates by the anchors left of the largest of each orientation, the placement by
+ *    the anchors of its best run in each), the placement on a tie; where
  *    no flank candidate is left, in that of its placement. Flank candidates of the other
  *    orientation are dropped. Candidates are taken by anchors, most first; where one shares contig bases with a
  *    landing taken, the one with more anchors on the shared bases keeps them (the landing taken on
@@ -291,6 +293,15 @@ ScaffoldResult scaffold_alleles(const array<optional<ScaffoldGuide>, 2>& guides,
                                 const vector<ScaffoldContig>& contigs,
                                 const vector<ScaffoldBoundPair>& candidates,
                                 const ScaffoldOptions& options = {});
+
+/**
+ * Return how surely `forward` and `backward` k-mer anchors, counted by one source of evidence
+ * for a contig's two orientations, tell the orientations apart: the difference of the two counts
+ * over the square root of their sum, as for votes, and 0 where there are none. Sources counted
+ * over stretches of different length compare by it where their raw differences would favour the
+ * longer stretch.
+ */
+double orientation_certainty(size_t forward, size_t backward);
 
 /**
  * Return how many bases of `bases` lie in a 31-mer of it that is in none of `alleles`, in either

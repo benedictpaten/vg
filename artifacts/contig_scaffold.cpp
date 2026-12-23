@@ -285,6 +285,11 @@ vector<Anchor> best_run(const vector<Anchor>& anchors, ScaffoldCounters* count =
 
 }  // namespace
 
+double orientation_certainty(size_t forward, size_t backward) {
+    const double total = double(forward) + double(backward);
+    return total == 0 ? 0.0 : std::fabs(double(forward) - double(backward)) / std::sqrt(total);
+}
+
 optional<pair<int64_t, int64_t>> prefix_edits(const string& x, const string& y, int64_t most) {
     const int64_t n = x.size();
     // A prefix longer than this has more than `most` edits.
@@ -778,16 +783,17 @@ optional<pair<bool, vector<Landing>>> Scaffolder::landings(size_t contig, int st
     bool reverse = false;
     // Where the largest flank candidates of the two orientations share contig bases (a fold-back,
     // as an inverted repeat makes), the flank candidates and the placement can disagree; the one
-    // whose orientations differ by more anchors chooses. Both count k-mer anchors, the flank
-    // candidates by what is left of them once each contig base lands once.
+    // that tells the orientations apart more surely chooses. The flank candidates count what is
+    // left of them once each contig base lands once, over up to both flanks; the placement counts
+    // its runs on the near guide. Their certainties, not their raw margins, compare across those
+    // stretches.
     if (largest[0] && largest[1] && where
         && std::max(bases_of(candidates_found[*largest[0]]).first, bases_of(candidates_found[*largest[1]]).first)
                < std::min(bases_of(candidates_found[*largest[0]]).second, bases_of(candidates_found[*largest[1]]).second)) {
-        const size_t flank_margin = left_of_largest[0] > left_of_largest[1] ? left_of_largest[0] - left_of_largest[1]
-                                                                            : left_of_largest[1] - left_of_largest[0];
-        const size_t placement_margin = where->anchors.size() - std::min(where->anchors.size(), where->other);
+        const double by_flanks = orientation_certainty(left_of_largest[0], left_of_largest[1]);
+        const double by_placement = orientation_certainty(where->anchors.size(), where->other);
         ++counted.fold_backs;
-        if (flank_margin > placement_margin) {
+        if (by_flanks > by_placement) {
             reverse = left_of_largest[1] > left_of_largest[0];
         } else {
             reverse = where->reverse;
