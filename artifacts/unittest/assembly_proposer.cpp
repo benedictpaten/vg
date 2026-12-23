@@ -140,6 +140,16 @@ TEST_CASE("A read departs from both called walks along an inverted stretch or an
             REQUIRE(departure_mappings(leaves, walks, min).empty());
         }
     }
+    SECTION("A read with no mapping on the walks, or none at all, does not depart") {
+        REQUIRE(departure_mappings(read({{20, false, 400}, {21, true, 400}}), walks, min).empty());
+        REQUIRE(departure_mappings(read({}), walks, min).empty());
+        REQUIRE(departure_mappings(read({{1, false, 100}}), {}, min).empty());
+    }
+    SECTION("Where as many of a read's bases take the walks' way as the other, the walks' way is "
+            "the read's") {
+        const Alignment aln = read({{1, false, 100}, {3, true, 100}});
+        REQUIRE(departure_mappings(aln, walks, min) == vector<size_t>{0, 1});
+    }
 }
 
 TEST_CASE("The local share counts departures from the walks as events", "[assembly_proposer]") {

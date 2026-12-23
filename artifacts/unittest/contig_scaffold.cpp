@@ -631,6 +631,33 @@ TEST_CASE("A contig across an inversion between inverted repeats takes the orien
     REQUIRE(result.alleles[0]);
     REQUIRE(result.alleles[0]->contigs == vector<string>{"c+"});
     REQUIRE(result.alleles[0]->bases.find(reverse_complement(spacer)) != string::npos);
+    REQUIRE(result.counters.fold_backs == 1);
+}
+
+TEST_CASE("A contig across inverted repeats with nothing inverted keeps the orientation of the reference",
+          "[contig_scaffold]") {
+    // The reference of the test above, and a haplotype that is the reference: the contig's flank
+    // candidates of the two orientations again share its second arm, but both its flanks and its
+    // placement take it as it reads on the reference, given either way.
+    const string first_unique = scaffold_bases(50000, 121);
+    const string arm = scaffold_bases(130000, 122);
+    const string spacer = scaffold_bases(20000, 123);
+    const string second_arm = reverse_complement(arm);
+    const string second_unique = scaffold_bases(70000, 124);
+    const string before = first_unique + arm.substr(0, 100000);
+    const string called = arm.substr(100000) + spacer + second_arm.substr(0, 35000);
+    const string after = second_arm.substr(35000) + second_unique;
+    const array<optional<ScaffoldGuide>, 2> one{ScaffoldGuide{before, called, after}, nullopt};
+    const string contig = before + called + after;
+    for (const bool reversed : {false, true}) {
+        CAPTURE(reversed);
+        const ScaffoldResult result = scaffold_alleles(
+            one, {{"c", reversed ? reverse_complement(contig) : contig, nullopt}}, {});
+        REQUIRE(result.alleles[0]);
+        REQUIRE(result.alleles[0]->contigs == vector<string>{reversed ? "c-" : "c+"});
+        REQUIRE(result.alleles[0]->bases == called);
+        REQUIRE(result.counters.fold_backs == 1);
+    }
 }
 
 TEST_CASE("A first contig that does not reach the start of the site is not cut there",
