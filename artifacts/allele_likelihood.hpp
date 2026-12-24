@@ -928,8 +928,8 @@ protected:
      * Return whether the read traverses the site against the direction the alleles read in.
      *
      * Such a read must be reverse-complemented before being compared to the alleles. We decide by
-     * a vote over the nodes in `allele_orientations`, the nodes every allele visits in the same
-     * orientation. A tie leaves the read as it is.
+     * a vote over the nodes in `allele_orientations`, the nodes the alleles visit in one
+     * orientation (see `SiteAlleles::orientations`). A tie leaves the read as it is.
      */
     bool read_is_reverse_of_alleles(const vector<ReadStep>& read_steps,
                                     const unordered_map<nid_t, bool>& allele_orientations) const;
@@ -948,6 +948,30 @@ protected:
                                  const SiteAlleles& alleles, vector<ReadStep>& read_steps,
                                  Alignment& flipped,
                                  vector<ReadStep>* own_steps = nullptr) const;
+
+    /**
+     * Turn a read round: give `flipped` the reverse complement of the stretch of its alignment
+     * inside the site, and `steps` that alignment's visits.
+     */
+    void turn_read(const SiteRead& read, const unordered_set<nid_t>& site_nodes,
+                   const unordered_set<nid_t>& boundary_nodes, vector<ReadStep>& steps,
+                   Alignment& flipped) const;
+
+    /**
+     * Return the nats a read loses beyond the site's bounds when it is compared with the alleles
+     * as it is, or, with `turned`, reverse-complemented.
+     *
+     * Every allele reads a bound the same way, so a read that comes into the site, or leaves it,
+     * across a bound the other way has its bases beyond that bound where no allele leads. They
+     * lose their own score and are charged as one gap, as a visit no allele makes is. Bases the
+     * read's alignment clips there lose nothing.
+     *
+     * @param own_steps The read's visits inside the site in its own alignment.
+     */
+    double loss_beyond_bounds(const Alignment& aln, const vector<ReadStep>& own_steps,
+                              const unordered_set<nid_t>& boundary_nodes,
+                              const SiteAlleles& alleles, bool turned,
+                              const EditAlignmentScorer& read_scorer) const;
 
     /**
      * Score the read's own edits on a node the read and the allele share.

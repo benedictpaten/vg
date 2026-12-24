@@ -1950,11 +1950,17 @@ struct GraphAlignedAlleleLikelihoodCalculator::SiteAlleles {
     vector<vector<int64_t>> keys;
     /// Where each step key occurs in each allele, for greedy pairing only.
     vector<AlleleStepPositions> positions;
-    /// The orientation in which every allele visits each node, for the nodes where they agree.
+    /// The orientation in which the alleles visit each node, for the nodes where they agree.
     ///
     /// A read aligned to the opposite strand is flipped into the alleles' reading direction by a
-    /// vote of these nodes.
+    /// vote of these nodes. Where the alleles visit some node both ways, only the nodes that every
+    /// allele visits are kept: a node that only the alleles reading a stretch one way visit says
+    /// which way those alleles read the stretch, not which way the read crosses the site.
     unordered_map<nid_t, bool> orientations;
+
+    /// Whether the alleles visit some node in both orientations, as at an inversion. A read inside
+    /// the inverted stretch fits an allele of either orientation, whichever strand it is from.
+    bool turning = false;
 
     /// Fill the keys, positions and orientations from `steps`.
     void index(bool greedy);
@@ -2008,6 +2014,20 @@ void GraphAlignedAlleleLikelihoodCalculator::SiteAlleles::index(bool greedy) {
     }
     for (nid_t node_id : ambiguous) {
         orientations.erase(node_id);
+    }
+    turning = !ambiguous.empty();
+    if (turning) {
+        for (const auto& allele : steps) {
+            if (allele.empty()) {
+                continue;
+            }
+            unordered_set<nid_t> visited;
+            for (const AlleleStep& step : allele) {
+                visited.insert(step.node_id);
+            }
+            std::erase_if(orientations,
+                          [&](const auto& node) { return !visited.contains(node.first); });
+        }
     }
 }
 
@@ -2445,6 +2465,14 @@ const Alignment* GraphAlignedAlleleLikelihoodCalculator::orient_read(
     if (own_steps != nullptr) {
         std::swap(*own_steps, read_steps);
     }
+    turn_read(read, site_nodes, boundary_nodes, read_steps, flipped);
+    return &flipped;
+}
+
+void GraphAlignedAlleleLikelihoodCalculator::turn_read(
+    const SiteRead& read, const unordered_set<nid_t>& site_nodes,
+    const unordered_set<nid_t>& boundary_nodes, vector<ReadStep>& steps,
+    Alignment& flipped) const {
     // Flip only the stretch of the read inside the site.
     function<int64_t(nid_t)> node_length = [&](nid_t node_id) {
         return (int64_t)graph.get_length(graph.get_handle(node_id));
@@ -2453,11 +2481,8 @@ const Alignment* GraphAlignedAlleleLikelihoodCalculator::orient_read(
     // The stretch holds only the site's mappings, so it needs no index.
     SiteRead flipped_read;
     flipped_read.aln = &flipped;
-    if (!get_read_steps(flipped_read, site_nodes, boundary_nodes, read_steps)) {
-        // Flipping keeps the nodes the read visits, so this cannot happen.
-        return nullptr;
-    }
-    return &flipped;
+    // Flipping keeps the nodes the read visits, so it still tells the alleles apart.
+    get_read_steps(flipped_read, site_nodes, boundary_nodes, steps);
 }
 
 struct GraphAlignedAlleleLikelihoodCalculator::EndPieces {
@@ -2894,6 +2919,29 @@ static double score_read_bases(const Alignment& aln, size_t from, size_t to,
     return scorer.get_log_base() * (double)score + nats;
 }
 
+double GraphAlignedAlleleLikelihoodCalculator::loss_beyond_bounds(
+    const Alignment& aln, const vector<ReadStep>& own_steps,
+    const unordered_set<nid_t>& boundary_nodes, const SiteAlleles& alleles, bool turned,
+    const EditAlignmentScorer& read_scorer) const {
+    // The loss of the bases [`from`, `to`), which lie beyond the bound that `step` visits.
+    auto loss = [&](const ReadStep& step, size_t from, size_t to) {
+        const auto bound = alleles.orientations.find(step.node_id);
+        if (to <= from || !boundary_nodes.contains(step.node_id)
+            || bound == alleles.orientations.end()
+            || (step.backward != turned) == bound->second) {
+            return 0.0;
+        }
+        const double gap = read_scorer.get_log_base() * (double)read_scorer.score_gap(to - from)
+                           + params.insertion_gap_nats;
+        return std::max(0.0, score_read_bases(aln, from, to, read_scorer,
+                                              params.insertion_gap_nats) - gap);
+    };
+    const ReadStep& first = own_steps.front();
+    const ReadStep& last = own_steps.back();
+    return loss(first, 0, first.read_offset)
+           + loss(last, last.read_offset + last.read_length, aln.sequence().size());
+}
+
 /// Return the first and past-last read bases that `aln`, an alignment to a graph of one
 /// sequence cut into nodes of `RealignedReads::node_length` bases from ID 1 and read forward,
 /// puts on the bases [`from`, `to`) of that sequence, or nothing where it puts none there.
@@ -3325,6 +3373,55 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
         if (scored_aln == nullptr) {
             return;
         }
+        // Score a read with no base qualities with the scorer that does not need them.
+        const EditAlignmentScorer& read_scorer =
+            scored_aln->quality().empty() ? plain_scorer : qual_scorer;
+        // Score the visits `steps` of `aln` against each allele.
+        auto score_steps = [&](const Alignment& aln, const vector<ReadStep>& steps,
+                               vector<double>& scores) {
+            score_row(aln, steps, read_scorer, alleles, read_scratch, scores);
+            if (changes.changes_reads()) {
+                changes.adjust_row(steps, aln.sequence(), read_scorer, plain_scorer,
+                                   params.insertion_gap_nats, scores);
+            }
+        };
+        score_steps(*scored_aln, read_steps, row);
+        if (alleles.turning) {
+            // The read may be from either strand of an allele of either orientation: take the way
+            // round that fits each allele better, with what the read has beyond the bounds, and
+            // go on with the way round that fits best of all.
+            const bool turned = scored_aln != read.aln;
+            const vector<ReadStep> own = turned ? own_steps : read_steps;
+            Alignment other_way;
+            vector<ReadStep> other_steps = own;
+            const Alignment* other_aln = read.aln;
+            if (!turned) {
+                turn_read(read, site_nodes, boundary_nodes, other_steps, other_way);
+                other_aln = &other_way;
+            }
+            vector<double> other_row(row.size());
+            score_steps(*other_aln, other_steps, other_row);
+            const double loss = loss_beyond_bounds(*read.aln, own, boundary_nodes, alleles, turned,
+                                                   read_scorer);
+            const double other_loss = loss_beyond_bounds(*read.aln, own, boundary_nodes, alleles,
+                                                         !turned, read_scorer);
+            const bool other_fits_better = *std::ranges::max_element(other_row) - other_loss
+                                           > *std::ranges::max_element(row) - loss;
+            for (size_t a = 0; a < row.size(); ++a) {
+                row[a] = std::max(row[a] - loss, other_row[a] - other_loss);
+            }
+            if (other_fits_better) {
+                // The visits point into the alignment's mappings, which moving it keeps in place.
+                read_steps = std::move(other_steps);
+                own_steps = own;
+                if (turned) {
+                    scored_aln = read.aln;
+                } else {
+                    flipped = std::move(other_way);
+                    scored_aln = &flipped;
+                }
+            }
+        }
         // The classes of alleles the read cannot tell apart. A read that can tell none apart
         // keeps its row, with one score for every allele, so that it still counts in the depth.
         vector<size_t> classes;
@@ -3333,9 +3430,6 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
             classes = shift_equivalent_classes(*read.aln, reversed ? own_steps : read_steps,
                                                reversed, *end_pieces);
         }
-        // Score a read with no base qualities with the scorer that does not need them.
-        const EditAlignmentScorer& read_scorer =
-            scored_aln->quality().empty() ? plain_scorer : qual_scorer;
         spans = false;
         if (summarise_spans && bounds.spanned_by(read_steps)) {
             edge_score = 0;
@@ -3373,11 +3467,6 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
                 start_gaps.push_back((uint32_t)start_gap);
                 end_gaps.push_back((uint32_t)end_gap);
             }
-        }
-        score_row(*scored_aln, read_steps, read_scorer, alleles, read_scratch, row);
-        if (changes.changes_reads()) {
-            changes.adjust_row(read_steps, scored_aln->sequence(), read_scorer, plain_scorer,
-                               params.insertion_gap_nats, row);
         }
         const optional<int32_t> realigned_mapq =
             site.alleles.realigned.empty()

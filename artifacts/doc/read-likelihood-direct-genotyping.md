@@ -506,8 +506,15 @@ A read whose alignment crosses the site against the direction of the alleles is 
 before it is scored. We decide the direction by a vote over the read's visits to the nodes that the
 alleles visit, leaving out any node that two alleles visit in opposite orientations. The read is
 reversed if more of those visits are in the opposite orientation to the alleles' than in the same
-one. A tie, including a read that visits none of those nodes, leaves it as it is. The boundary nodes
-decide the vote at an inversion, whose inverted nodes the alleles visit in both orientations.
+one. A tie, including a read that visits none of those nodes, leaves it as it is.
+
+At an inversion, where some node is visited in both orientations, a vote would not do. A node that
+only some alleles visit says which way those alleles read it, not which way the read crosses the
+site, and a read inside the inverted stretch says nothing of the direction at all. There the read is
+compared with every allele both ways round, and its score with each allele is the better of the two.
+Every allele reads a boundary node the same way, so where a read, taken one way round, crosses its
+first or last boundary node against the alleles, the read's bases beyond that node lie where no allele
+leads: that way round, they lose their own score and are charged as one gap.
 
 ### Relative likelihood
 

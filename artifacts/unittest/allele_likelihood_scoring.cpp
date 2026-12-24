@@ -208,6 +208,123 @@ TEST_CASE("A reverse-strand read scores the same as its forward equivalent",
     }
 }
 
+/// A site whose interior some haplotypes hold inverted, with two SNPs in it:
+///
+///   10 -- 1 --[ 2 -- 3|4 -- 5 -- 6|7 -- 8 ]-- 9 -- 11
+///
+/// The site is 1 to 9. Its alleles take the interior forwards with 3 and 6, forwards with 4 and 7,
+/// and backwards with 3 and 6.
+struct InversionSite {
+    bdsg::HashGraph graph;
+    Snarl snarl;
+    vector<SnarlTraversal> traversals;
+
+    InversionSite() {
+        const vector<string> bases{"AC", "GATTACAGATTC", "T", "G", "CCGATAGCTTAA", "A", "C",
+                                   "TTGACCATGGCA", "GT", "ACGGTTCAGGATCCATTGCA",
+                                   "TGCCATTAGACCGTTAGCAT"};
+        for (size_t i = 0; i < bases.size(); ++i) {
+            graph.create_handle(bases[i], (nid_t)i + 1);
+        }
+        auto join = [&](nid_t from, bool from_back, nid_t to, bool to_back) {
+            graph.create_edge(graph.get_handle(from, from_back), graph.get_handle(to, to_back));
+        };
+        for (const auto& [from, to] : vector<pair<nid_t, nid_t>>{
+                 {10, 1}, {1, 2}, {2, 3}, {2, 4}, {3, 5}, {4, 5}, {5, 6}, {5, 7}, {6, 8}, {7, 8},
+                 {8, 9}, {9, 11}}) {
+            join(from, false, to, false);
+        }
+        join(1, false, 8, true);
+        join(2, true, 9, false);
+        snarl.mutable_start()->set_node_id(1);
+        snarl.mutable_end()->set_node_id(9);
+        const vector<vector<nid_t>> alleles{
+            {1, 2, 3, 5, 6, 8, 9}, {1, 2, 4, 5, 7, 8, 9}, {1, -8, -6, -5, -3, -2, 9}};
+        for (const vector<nid_t>& allele : alleles) {
+            SnarlTraversal& traversal = traversals.emplace_back();
+            for (nid_t node : allele) {
+                Visit* visit = traversal.add_visit();
+                visit->set_node_id(std::abs(node));
+                visit->set_backward(node < 0);
+            }
+        }
+    }
+};
+
+TEST_CASE("A read from an inverted haplotype fits the inverted allele, whichever SNPs it has",
+          "[allele_likelihood][scoring]") {
+    InversionSite site;
+    for (const bool optimal : {false, true}) {
+        SECTION(optimal ? "with optimal pairing" : "with greedy pairing") {
+            // The inverted interior with the SNP alleles only a forward allele has, from flank to
+            // flank and from either flank inside. The SNPs read backwards, as no allele has them.
+            const vector<vector<pair<nid_t, bool>>> walks{
+                {{10, false}, {1, false}, {8, true}, {7, true}, {5, true}, {4, true}, {2, true},
+                 {9, false}, {11, false}},
+                {{10, false}, {1, false}, {8, true}, {7, true}, {5, true}, {4, true}, {2, true}},
+                {{8, true}, {7, true}, {5, true}, {4, true}, {2, true}, {9, false}, {11, false}}};
+            vector<Alignment> reads;
+            for (const auto& walk : walks) {
+                reads.push_back(make_matching_alignment(site.graph, "read", walk));
+                vector<pair<nid_t, bool>> back;
+                for (auto step = walk.rbegin(); step != walk.rend(); ++step) {
+                    back.emplace_back(step->first, !step->second);
+                }
+                reads.push_back(make_matching_alignment(site.graph, "back", back));
+            }
+            AlleleReadLikelihoods matrix = score_site(site, reads, 2, optimal);
+            REQUIRE(matrix.num_reads() == reads.size());
+            for (size_t r = 0; r < reads.size(); ++r) {
+                REQUIRE(matrix.rel(r, 2) == Approx(1.0));
+                REQUIRE(matrix.rel(r, 0) < 0.01);
+                REQUIRE(matrix.rel(r, 1) < 0.01);
+            }
+        }
+    }
+}
+
+TEST_CASE("A read inside an inverted stretch does not say which way round the stretch is",
+          "[allele_likelihood][scoring]") {
+    InversionSite site;
+    for (const bool optimal : {false, true}) {
+        SECTION(optimal ? "with optimal pairing" : "with greedy pairing") {
+            const vector<Alignment> reads{
+                make_matching_alignment(site.graph, "fwd", {{2, false}, {3, false}, {5, false}}),
+                make_matching_alignment(site.graph, "rev", {{5, true}, {3, true}, {2, true}}),
+                make_matching_alignment(site.graph, "fwd", {{2, false}, {4, false}, {5, false}}),
+                make_matching_alignment(site.graph, "rev", {{5, true}, {4, true}, {2, true}})};
+            AlleleReadLikelihoods matrix = score_site(site, reads, 2, optimal);
+            REQUIRE(matrix.num_reads() == 4);
+            for (size_t r : {0, 1}) {
+                REQUIRE(matrix.rel(r, 0) == Approx(1.0));
+                REQUIRE(matrix.rel(r, 2) == Approx(1.0));
+                REQUIRE(matrix.rel(r, 1) < 1.0);
+            }
+            for (size_t r : {2, 3}) {
+                REQUIRE(matrix.rel(r, 1) == Approx(1.0));
+                REQUIRE(matrix.rel(r, 0) < 1.0);
+                REQUIRE(matrix.rel(r, 2) == Approx(matrix.rel(r, 0)));
+            }
+        }
+    }
+}
+
+TEST_CASE("Forward reads fit the forward allele at a site with an inverted one",
+          "[allele_likelihood][scoring]") {
+    InversionSite site;
+    const vector<Alignment> reads{
+        make_matching_alignment(site.graph, "fwd", {{10, false}, {1, false}, {2, false},
+                                                    {4, false}, {5, false}}),
+        make_matching_alignment(site.graph, "rev", {{11, true}, {9, true}, {8, true}, {7, true},
+                                                    {5, true}})};
+    AlleleReadLikelihoods matrix = score_site(site, reads);
+    REQUIRE(matrix.num_reads() == 2);
+    for (size_t r = 0; r < 2; ++r) {
+        REQUIRE(matrix.rel(r, 1) == Approx(1.0));
+        REQUIRE(matrix.rel(r, 2) < 0.01);
+    }
+}
+
 TEST_CASE("A one-base indel costs the same whichever side carries it",
           "[allele_likelihood][scoring]") {
     // When the walk finds no later occurrence of a read node in the allele, the read node may be an
