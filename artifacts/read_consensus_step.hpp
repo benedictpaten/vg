@@ -48,6 +48,8 @@ struct ReadConsensusOptions {
     /// snarls only, treating Pass-1 run members as barriers so flanking snarls do not bloat or
     /// split primary runs.
     double run_min_gain = 9.0;
+    /// Minimum mapping quality for spanning reads used by consensus (0 keeps all reads).
+    int min_mapq = 0;
     /// How a strand's consensus is built, and how it is aligned to the walk the strand is
     /// called as to become an allele.
     ReadConsensusParams consensus;
@@ -78,6 +80,10 @@ struct ReadConsensusOptions {
     /// and any nodes between those, and the most that lie between two seeds of a run that
     /// follow each other, in those nodes and in the sites between that are no seeds.
     static constexpr size_t run_max_junction = 1000;
+    /// The most bases between the outer bounds of a multi-snarl run built by `find_runs`,
+    /// capped at the scorer's `sequence_allele_max_bases`. Single snarls longer than this
+    /// (up to `sequence_allele_max_bases`) are still tested on their own.
+    size_t run_max_bases = 16000;
 };
 
 /// What the read-consensus step did, for its report.

@@ -2471,6 +2471,11 @@ static void build_read_likelihood_genotyper(ReadLikelihoodGenotyper& built, Call
             logger.error() << model_error << endl;
         }
     }
+    if (opts.read_consensus.enabled
+        && (opts.preset == "hifi"
+            || (opts.preset == "ont" && likelihood_params.hp_model != nullptr))) {
+        likelihood_params.sequence_allele_max_bases = 25000;
+    }
     likelihood_params.optimal_pairing = opts.optimal_pairing;
     likelihood_params.collect_anchors = opts.anchor_params.enabled;
     // The likelihood calculator and the anchor writer count into the same counters.
@@ -3452,6 +3457,10 @@ int main_call(int argc, char** argv) {
     if (opts.read_consensus.enabled) {
         if (opts.preset == "hifi" || opts.preset == "ont") {
             opts.read_consensus.consensus.repeat_consensus_ext = true;
+        }
+        if (opts.preset == "hifi"
+            || (opts.preset == "ont" && !opts.hp_model_path.empty())) {
+            opts.read_consensus.min_mapq = 10;
         }
         if (opts.preset == "hifi" && !opts.is_explicit("consensus-hp-min-run")) {
             opts.read_consensus.consensus.homopolymer_min_run = 0;

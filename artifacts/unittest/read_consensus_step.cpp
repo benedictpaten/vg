@@ -2750,5 +2750,334 @@ TEST_CASE("read consensus gap extension measures extra bases beyond a long end n
     REQUIRE(saw_16bp_del);
 }
 
+TEST_CASE("A snarl that drops long reads does not emit a short-biased consensus",
+          "[read_consensus_step][limits]") {
+    bdsg::HashGraph graph;
+    make_chain(graph);
+    const string short_spurious = "GTACGTACGTACGTACGTAC";  // 20 bp (<= 30)
+    vector<Alignment> reads;
+    for (size_t i = 0; i < 12; ++i) {
+        reads.push_back(read_of(graph, "x" + std::to_string(i), PANEL[0]));
+        reads.push_back(read_of(graph, "y_long_" + std::to_string(i), PANEL[1], NOVEL));
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        reads.push_back(read_of(graph, "y_short_" + std::to_string(i), PANEL[1], short_spurious));
+    }
+
+    auto check_method = [&](ConsensusMethod method) {
+        ReadConsensusOptions opts;
+        opts.enabled = true;
+        opts.consensus.method = method;
+        if (method == ConsensusMethod::plegma) {
+            opts.consensus.keep_homopolymer_lengths = false;
+            opts.consensus.homopolymer_min_run = 0;
+        }
+        clear_limit_counts();
+        scoring_max_bases = 30;
+        const Called called = call_graph(make_chain, PANEL, reads, opts);
+        scoring_max_bases = 0;
+        CAPTURE(called.report, called.records);
+        REQUIRE(limit_count(Limit::consensus_read_bases).times == 12);
+        REQUIRE(called.counts.long_reads.times == 12);
+        REQUIRE(called.counts.over_cap >= 1);
+        REQUIRE(called.committed.sites_changed == 0);
+        for (const string& rec : called.records) {
+            REQUIRE(rec.find(short_spurious) == string::npos);
+        }
+    };
+
+    SECTION("vote path aborts when strand reads exceed max_bases") {
+        check_method(ConsensusMethod::vote);
+    }
+    SECTION("plegma path aborts when spanning reads exceed max_bases") {
+        if (!have_plegma()) {
+            return;
+        }
+        check_method(ConsensusMethod::plegma);
+    }
+}
+
+TEST_CASE("min_mapq excludes low-MAPQ reads from read consensus",
+          "[read_consensus_step]") {
+    bdsg::HashGraph graph;
+    make_chain(graph);
+    // On strand 1, only 2 MAPQ=60 reads carry the novel allele while 4 MAPQ=5 reads do too,
+    // so consensus reaches min_reads (and min_gain) only when low-MAPQ reads are kept.
+    vector<Alignment> reads;
+    for (size_t i = 0; i < 12; ++i) {
+        reads.push_back(read_of(graph, "x" + std::to_string(i), PANEL[0]));
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        Alignment a = read_of(graph, "y_hi_" + std::to_string(i), PANEL[1], NOVEL);
+        a.set_mapping_quality(60);
+        reads.push_back(std::move(a));
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        Alignment a = read_of(graph, "y_lo_" + std::to_string(i), PANEL[1], NOVEL);
+        a.set_mapping_quality(5);
+        reads.push_back(std::move(a));
+    }
+
+    SECTION("with min_mapq 0, low-MAPQ reads drive the novel consensus") {
+        ReadConsensusOptions opts;
+        opts.enabled = true;
+        opts.min_mapq = 0;
+        const Called called = call_graph(make_chain, PANEL, reads, opts);
+        CAPTURE(called.report, called.records);
+        REQUIRE(called.committed.sites_changed == 1);
+        REQUIRE(record_of(called.records, ">4>7").find(NOVEL) != string::npos);
+    }
+
+    SECTION("with min_mapq 10, low-MAPQ reads are filtered out and consensus does not fire") {
+        ReadConsensusOptions opts;
+        opts.enabled = true;
+        opts.min_mapq = 10;
+        const Called called = call_graph(make_chain, PANEL, reads, opts);
+        CAPTURE(called.report, called.records);
+        REQUIRE(called.committed.sites_changed == 0);
+        for (const string& rec : called.records) {
+            REQUIRE(rec.find(NOVEL) == string::npos);
+        }
+    }
+}
+
+TEST_CASE("A large snarl with severely depleted spanning reads is left alone",
+          "[read_consensus_step][limits]") {
+    // Outer flanks (1,500 bp) exceed the interior nodes (1,100 bp) so IntegratedSnarlFinder
+    // roots the chain at 1 -> 10, giving top-level snarls >1>4, >4>7, and >7>10.
+    auto make_large = [&](bdsg::HashGraph& graph) {
+        std::mt19937 random(19);
+        auto bases = [&](size_t length) {
+            string seq;
+            for (size_t i = 0; i < length; ++i) {
+                seq += "ACGT"[random() % 4];
+            }
+            return seq;
+        };
+        const string long_ref = bases(1100);
+        const string long_alt = bases(60) + long_ref.substr(60);
+        const vector<string> sequences{bases(1500), "A", "T", bases(30), long_ref, long_alt,
+                                       bases(30), "A", "C", bases(1500)};
+        for (size_t i = 0; i < sequences.size(); ++i) {
+            graph.create_handle(sequences[i], (nid_t)i + 1);
+        }
+        for (const auto& [from, to] : vector<pair<nid_t, nid_t>>{
+                 {1, 2}, {1, 3}, {2, 4}, {3, 4}, {4, 5}, {4, 6}, {5, 7}, {6, 7}, {7, 8}, {7, 9},
+                 {8, 10}, {9, 10}}) {
+            graph.create_edge(graph.get_handle(from), graph.get_handle(to));
+        }
+    };
+    bdsg::HashGraph graph;
+    make_large(graph);
+    const string novel_mid = graph.get_sequence(graph.get_handle(5, false)).substr(0, 500) + NOVEL
+                             + graph.get_sequence(graph.get_handle(5, false)).substr(560);
+
+    auto make_partial = [&](size_t i) {
+        Alignment a;
+        a.set_name("partial_" + std::to_string(i));
+        a.set_mapping_quality(60);
+        string seq;
+        for (nid_t n : {nid_t(1), nid_t(2), nid_t(4), nid_t(5)}) {
+            string ns = graph.get_sequence(graph.get_handle(n, false));
+            size_t off = 0;
+            if (n == 1) {
+                off = ns.size() - 40;
+                ns = ns.substr(off);
+            } else if (n == 5) {
+                ns = ns.substr(0, 60);
+            }
+            Mapping* m = a.mutable_path()->add_mapping();
+            m->mutable_position()->set_node_id(n);
+            m->mutable_position()->set_offset((int64_t)off);
+            Edit* e = m->add_edit();
+            e->set_from_length((int32_t)ns.size());
+            e->set_to_length((int32_t)ns.size());
+            seq += ns;
+        }
+        a.set_sequence(seq);
+        return a;
+    };
+
+    ReadConsensusOptions opts;
+    opts.enabled = true;
+
+    SECTION("depleted spanning reads (4 spanning vs >= 20 total DP) abort consensus") {
+        vector<Alignment> reads;
+        for (size_t i = 0; i < 20; ++i) {
+            reads.push_back(make_partial(i));
+        }
+        reads.push_back(read_of(graph, "x_full_0", PANEL[0]));
+        for (size_t i = 0; i < 3; ++i) {
+            reads.push_back(read_of(graph, "span_" + std::to_string(i), PANEL[1], novel_mid));
+        }
+        const Called called = call_graph(make_large, PANEL, reads, opts);
+        CAPTURE(called.report, called.records);
+        REQUIRE(called.counts.over_cap >= 1);
+        REQUIRE(called.committed.sites_changed == 0);
+        for (const string& rec : called.records) {
+            REQUIRE(rec.find(NOVEL) == string::npos);
+        }
+    }
+
+    SECTION("control: when spanning reads are not depleted, consensus fires") {
+        vector<Alignment> reads;
+        for (size_t i = 0; i < 12; ++i) {
+            reads.push_back(read_of(graph, "x_" + std::to_string(i), PANEL[0]));
+            reads.push_back(read_of(graph, "y_" + std::to_string(i), PANEL[1], novel_mid));
+        }
+        const Called called = call_graph(make_large, PANEL, reads, opts);
+        CAPTURE(called.report, called.records);
+        REQUIRE(called.counts.over_cap == 0);
+        REQUIRE(called.committed.sites_changed == 1);
+    }
+}
+
+TEST_CASE("run_max_bases caps multi-snarl runs without blocking larger single snarls",
+          "[read_consensus_step][limits]") {
+    auto random_bases = [](std::mt19937& rng, size_t len) {
+        string seq;
+        seq.reserve(len);
+        for (size_t i = 0; i < len; ++i) {
+            seq += "ACGT"[rng() % 4];
+        }
+        return seq;
+    };
+
+    SECTION("two discordant snarls exceeding run_max_bases are not merged into one run") {
+        // Outer flanks (300 bp) exceed every interior node (80 bp) so IntegratedSnarlFinder
+        // roots the chain at 1 -> 10, giving top-level snarls >1>4, >4>7, and >7>10.
+        // >1>4 (60 bp) + junction 4 (80 bp) + >4>7 (60 bp) = 200 bp:
+        // > run_max_bases (150) but <= scoring_max_bases (600).
+        auto make_two = [&](bdsg::HashGraph& graph) {
+            std::mt19937 rng(23);
+            const string ref_a = random_bases(rng, 60);
+            const string alt_a = random_bases(rng, 60);
+            const string ref_b = random_bases(rng, 60);
+            const string alt_b = random_bases(rng, 60);
+            const vector<string> seqs{random_bases(rng, 300), ref_a, alt_a,
+                                      random_bases(rng, 80),  ref_b, alt_b,
+                                      random_bases(rng, 30),  "A",   "C",
+                                      random_bases(rng, 300)};
+            for (size_t i = 0; i < seqs.size(); ++i) {
+                graph.create_handle(seqs[i], (nid_t)i + 1);
+            }
+            for (const auto& [from, to] : vector<pair<nid_t, nid_t>>{
+                     {1, 2}, {1, 3}, {2, 4}, {3, 4}, {4, 5}, {4, 6}, {5, 7}, {6, 7}, {7, 8}, {7, 9},
+                     {8, 10}, {9, 10}}) {
+                graph.create_edge(graph.get_handle(from), graph.get_handle(to));
+            }
+        };
+        bdsg::HashGraph graph;
+        make_two(graph);
+        const string novel_a = "ACGTACGTTGCATGCAAAGCTTAGCGTACGTAGGCCTTAATTGGCCGGTTAACCGGTTAA";
+        const string novel_b = NOVEL;
+
+        auto make_pair_read = [&](const string& name, const vector<nid_t>& walk, bool with_novel) {
+            Alignment aln;
+            aln.set_name(name);
+            aln.set_mapping_quality(60);
+            string seq;
+            for (nid_t n : walk) {
+                if (with_novel && (n == 2 || n == 3 || n == 5 || n == 6)) {
+                    continue;
+                }
+                const string ns = graph.get_sequence(graph.get_handle(n, false));
+                Mapping* m = aln.mutable_path()->add_mapping();
+                m->mutable_position()->set_node_id(n);
+                Edit* e = m->add_edit();
+                e->set_from_length((int32_t)ns.size());
+                e->set_to_length((int32_t)ns.size());
+                seq += ns;
+                if (with_novel && n == 1) {
+                    Edit* ins = m->add_edit();
+                    ins->set_to_length((int32_t)novel_a.size());
+                    ins->set_sequence(novel_a);
+                    seq += novel_a;
+                } else if (with_novel && n == 4) {
+                    Edit* ins = m->add_edit();
+                    ins->set_to_length((int32_t)novel_b.size());
+                    ins->set_sequence(novel_b);
+                    seq += novel_b;
+                }
+            }
+            aln.set_sequence(seq);
+            return aln;
+        };
+
+        vector<Alignment> reads;
+        for (size_t i = 0; i < 12; ++i) {
+            reads.push_back(make_pair_read("x_" + std::to_string(i), PANEL[0], false));
+            reads.push_back(make_pair_read("y_" + std::to_string(i), PANEL[1], true));
+        }
+
+        ReadConsensusOptions capped;
+        capped.enabled = true;
+        capped.run_max_bases = 150;
+        scoring_max_bases = 600;
+        const Called split = call_graph(make_two, PANEL, reads, capped);
+        scoring_max_bases = 0;
+        CAPTURE(split.report, split.records);
+        REQUIRE(split.counts.tested == 2);
+        REQUIRE(split.committed.sites_changed == 2);
+        REQUIRE(record_of(split.records, ">1>4").find(novel_a) != string::npos);
+        REQUIRE(record_of(split.records, ">4>7").find(novel_b) != string::npos);
+
+        ReadConsensusOptions uncapped;
+        uncapped.enabled = true;
+        uncapped.run_max_bases = 600;
+        scoring_max_bases = 600;
+        const Called merged = call_graph(make_two, PANEL, reads, uncapped);
+        scoring_max_bases = 0;
+        CAPTURE(merged.report, merged.records);
+        REQUIRE(merged.counts.tested == 0);
+        REQUIRE(merged.committed.runs_treated == 1);
+    }
+
+    SECTION("single snarl between run_max_bases and scoring_max_bases is still called") {
+        // Outer flanks (300 bp) exceed the 200 bp snarl (>4>7) so IntegratedSnarlFinder roots
+        // the chain at 1 -> 10. >4>7 exceeds run_max_bases (150) but fits in
+        // scoring_max_bases (600), so it must still be tested and updated on its own.
+        auto make_single = [&](bdsg::HashGraph& graph) {
+            std::mt19937 rng(29);
+            const string ref_mid = random_bases(rng, 200);
+            const string alt_mid = random_bases(rng, 60) + ref_mid.substr(60);
+            const vector<string> seqs{random_bases(rng, 300), "A",     "T",
+                                      random_bases(rng, 30),  ref_mid, alt_mid,
+                                      random_bases(rng, 30),  "A",     "C",
+                                      random_bases(rng, 300)};
+            for (size_t i = 0; i < seqs.size(); ++i) {
+                graph.create_handle(seqs[i], (nid_t)i + 1);
+            }
+            for (const auto& [from, to] : vector<pair<nid_t, nid_t>>{
+                     {1, 2}, {1, 3}, {2, 4}, {3, 4}, {4, 5}, {4, 6}, {5, 7}, {6, 7}, {7, 8}, {7, 9},
+                     {8, 10}, {9, 10}}) {
+                graph.create_edge(graph.get_handle(from), graph.get_handle(to));
+            }
+        };
+        bdsg::HashGraph graph;
+        make_single(graph);
+        const string novel_mid = graph.get_sequence(graph.get_handle(5, false)).substr(0, 70) + NOVEL
+                                 + graph.get_sequence(graph.get_handle(5, false)).substr(130);
+        vector<Alignment> reads;
+        for (size_t i = 0; i < 12; ++i) {
+            reads.push_back(read_of(graph, "x_" + std::to_string(i), PANEL[0]));
+            reads.push_back(read_of(graph, "y_" + std::to_string(i), PANEL[1], novel_mid));
+        }
+        ReadConsensusOptions opts;
+        opts.enabled = true;
+        opts.run_max_bases = 150;
+        scoring_max_bases = 600;
+        const Called called = call_graph(make_single, PANEL, reads, opts);
+        scoring_max_bases = 0;
+        CAPTURE(called.report, called.records);
+        REQUIRE(called.counts.over_cap == 0);
+        REQUIRE(called.counts.tested == 1);
+        REQUIRE(called.committed.sites_changed == 1);
+        const string rec = record_of(called.records, ">4>7");
+        REQUIRE(rec.find(";CR") != string::npos);
+        // Leading 'T' of NOVEL may be left-trimmed against the preceding ref base.
+        REQUIRE(rec.find(NOVEL.substr(1)) != string::npos);
+    }
+}
 }
 }

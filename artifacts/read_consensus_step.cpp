@@ -411,10 +411,11 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
                                                             const vector<Alone>& alone) const {
     const HandleGraph& graph = *parts.graph;
     const size_t none = std::numeric_limits<size_t>::max();
+    const size_t run_cap = std::min(max_bases, options.run_max_bases);
     // A site can be in a run where enough reads span it and it has a called sequence of no
-    // more bases than the scorer aligns of a read.
+    // more bases than `run_cap` (the lesser of `run_max_bases` and the scorer limit).
     auto can_join = [&](size_t i) {
-        return alone[i].measured && alone[i].longest <= max_bases;
+        return alone[i].measured && alone[i].longest <= run_cap;
     };
     // Two sites can be in one run where one phase orders the strands of both.
     auto phased_alike = [&](size_t a, size_t b) {
@@ -754,7 +755,7 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
         // A run begins and ends at a seed, and holds every site between two of its seeds. Two
         // seeds that follow each other are in one run where at most `run_max_junction` bases lie
         // between them, in the nodes of the junctions and in the sites that are no seeds, and the
-        // run has no more bases between its outer bounds than the scorer aligns of a read. The
+        // run has no more bases between its outer bounds than `run_cap`. The
         // bases of a site are those of its longest called sequence. A run is tested where it has
         // two or more members.
         for (size_t i = 0; i < snarls.size(); ++i) {
@@ -950,7 +951,7 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
                 }
                 if (!run.members.empty()
                     && (between > options.run_max_junction
-                        || bases + between + alone[at].longest > max_bases)) {
+                        || bases + between + alone[at].longest > run_cap)) {
                     close();
                 }
                 if (!run.members.empty()) {
@@ -1537,18 +1538,26 @@ void ReadConsensusStep::test_strand(const Parts& parts,
     // The strand's reads. Each gains one read's say at most.
     vector<string> bases;
     vector<bool> is_reverse;
+    size_t strand_total = 0;
+    size_t dropped_long = 0;
     for (size_t r = 0; r < reads.size(); ++r) {
         if (strand_of[r] != strand) {
             continue;
         }
+        ++strand_total;
         if (reads[r].length > max_bases) {
             found.long_reads.note(0, reads[r].length, max_bases);
+            ++dropped_long;
             continue;
         }
         bases.push_back(reads[r].bases);
         is_reverse.push_back(reads[r].is_reverse);
     }
     on.reads = bases.size();
+    if (dropped_long > 0 && (dropped_long >= 2 || dropped_long * 10 >= strand_total)) {
+        found.over_cap = true;
+        return;
+    }
     if (clamp * (double)on.reads < options.min_gain) {
         return;
     }
@@ -2078,14 +2087,20 @@ void ReadConsensusStep::run_plegma_diploid_consensus(
     read_bases.reserve(reads.size());
     read_rev.reserve(reads.size());
     read_hap.reserve(reads.size());
+    size_t dropped_long = 0;
     for (size_t r = 0; r < reads.size(); ++r) {
         if (reads[r].length > max_bases) {
             found.long_reads.note(0, reads[r].length, max_bases);
+            ++dropped_long;
             continue;
         }
         read_bases.push_back(std::move(reads[r].bases));
         read_rev.push_back(reads[r].is_reverse);
         read_hap.push_back(strand_of[r]);
+    }
+    if (dropped_long > 0 && (dropped_long >= 2 || dropped_long * 10 >= reads.size())) {
+        found.over_cap = true;
+        return;
     }
 
     const AlleleLikelihoodCalculator& calculator = parts.genotyper->calculator();
@@ -2483,10 +2498,34 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
         reads = fetch_spanning(parts, snarls, run);
     }
     found.fetched = true;
+    if (options.min_mapq > 0) {
+        std::erase_if(reads, [&](const AlleleLikelihoodCalculator::SpanningRead& r) {
+            return r.mapping_quality < options.min_mapq;
+        });
+    }
 
     read_count = reads.size();
     win_called[0] = use_ext ? (ext.left_seq + called[0] + ext.right_seq) : called[0];
     win_called[1] = use_ext ? (ext.left_seq + called[1] + ext.right_seq) : called[1];
+
+    // Do not replace a large snarl/run with a consensus built from a severely depleted
+    // spanning subset (e.g. 4 spanning reads in a 43x region across a 13 kb parent snarl):
+    // the few spanning reads are length-biased toward the shortest allele and replacing a
+    // parent snarl suppresses its nested child calls.
+    const size_t max_called_len = std::max(crosses[0] ? win_called[0].size() : size_t(0),
+                                           crosses[1] ? win_called[1].size() : size_t(0));
+    if (max_called_len >= 1000) {
+        size_t max_site_dp = 0;
+        for (const size_t m : effective_run.members) {
+            if (snarls[m]->score != nullptr) {
+                max_site_dp = std::max(max_site_dp, snarls[m]->score->n_reads);
+            }
+        }
+        if (max_site_dp >= 15 && read_count * 4 < max_site_dp) {
+            found.over_cap = true;
+            return found;
+        }
+    }
 
     if (use_plegma_diploid) {
         run_plegma_diploid_consensus(parts, snarls, run, effective_run, orig_start, orig_end,
@@ -2509,6 +2548,10 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
             on.consensus.reset();
         }
     };
+    if (found.over_cap) {
+        leave_alone();
+        return found;
+    }
     if (!found.treats()) {
         return found;
     }

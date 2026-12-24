@@ -3697,6 +3697,7 @@ GraphAlignedAlleleLikelihoodCalculator::spanning_reads(const MaterializedSite& s
         found.name = read.aln->name();
         found.length = to - from;
         found.is_reverse = (aln == &flipped);
+        found.mapping_quality = read.aln->mapping_quality();
         if (found.length <= params.sequence_allele_max_bases) {
             found.bases = aln->sequence().substr(from, found.length);
             for (char& b : found.bases) {
