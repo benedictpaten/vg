@@ -728,33 +728,55 @@ vector<size_t> large_indel_mappings(const Alignment& aln) {
 }
 
 vector<size_t> departure_mappings(const Alignment& aln, const WalkOrientations& walks,
-                                  size_t min_length) {
+                                  size_t min_length, const WalkOrientations& bounds) {
     const Path& path = aln.path();
     const int count = path.mapping_size();
     // Each mapping's orientations on the walks, read the read's way (0 where its node is on
-    // neither walk), and its graph bases.
+    // neither walk), and its graph bases; the first and last mappings inside the site; and the
+    // first and last there or on a bound.
     vector<uint8_t> way(count, 0);
     vector<size_t> bases(count, 0);
     size_t along = 0;
     size_t against = 0;
     int first_on = -1;
     int last_on = -1;
+    int first_at = -1;
+    int last_at = -1;
     for (int m = 0; m < count; ++m) {
         const Mapping& mapping = path.mapping(m);
         bases[m] = (size_t)std::max(0, mapping_from_length(mapping));
-        const auto found = walks.find(mapping.position().node_id());
-        if (found == walks.end() || found->second == 0) {
+        const nid_t node = mapping.position().node_id();
+        const auto inside = walks.find(node);
+        const auto bound = bounds.find(node);
+        uint8_t taken = (uint8_t)((inside != walks.end() ? inside->second : 0)
+                                  | (bound != bounds.end() ? bound->second : 0));
+        if (taken == 0) {
             continue;
         }
-        uint8_t taken = found->second;
         if (mapping.position().is_reverse()) {
             taken = (uint8_t)(((taken & 1) << 1) | ((taken & 2) >> 1));
         }
         way[m] = taken;
-        along += taken == 1 ? bases[m] : 0;
-        against += taken == 2 ? bases[m] : 0;
-        first_on = first_on < 0 ? m : first_on;
-        last_on = m;
+        first_at = first_at < 0 ? m : first_at;
+        last_at = m;
+        if (inside != walks.end()) {
+            first_on = first_on < 0 ? m : first_on;
+            last_on = m;
+        }
+    }
+    if (first_on < 0) {
+        return {};
+    }
+    // What the read has beyond a bound it enters or leaves the site by goes the bound's way.
+    if (first_at < first_on) {
+        bases[first_at] = std::accumulate(bases.begin(), bases.begin() + first_at + 1, (size_t)0);
+    }
+    if (last_at > last_on) {
+        bases[last_at] = std::accumulate(bases.begin() + last_at, bases.end(), (size_t)0);
+    }
+    for (int m = first_at; m <= last_at; ++m) {
+        along += way[m] == 1 ? bases[m] : 0;
+        against += way[m] == 2 ? bases[m] : 0;
     }
     // The orientation, of the read's, that no walk takes where the read is read its own way.
     const uint8_t other = along >= against ? 2 : 1;
@@ -855,10 +877,14 @@ AssemblyProposer::SiteShares AssemblyProposer::share_at(const Parts& parts,
     const HandleGraph& graph = *parts.graph;
     SiteShares found;
     // Each strand's steps inside the site, and the step each of their nodes first is; and the
-    // orientations either walk takes each node inside the site in.
+    // orientations either walk takes each node inside the site in, and each bound node.
     vector<size_t> lengths[2];
     unordered_map<nid_t, size_t> step_of[2];
     WalkOrientations orientations;
+    WalkOrientations bounds;
+    auto take = [&](WalkOrientations& nodes, handle_t node) {
+        nodes[graph.get_id(node)] |= graph.get_is_reverse(node) ? 2 : 1;
+    };
     for (int strand = 0; strand < 2; ++strand) {
         Traversal walk;
         StepSequences steps;
@@ -869,8 +895,10 @@ AssemblyProposer::SiteShares AssemblyProposer::share_at(const Parts& parts,
             const nid_t id = graph.get_id(walk[k]);
             step_of[strand].try_emplace(id, k - 1);
             lengths[strand].push_back(steps.empty() ? graph.get_length(walk[k]) : steps[k].size());
-            orientations[id] |= graph.get_is_reverse(walk[k]) ? 2 : 1;
+            take(orientations, walk[k]);
         }
+        take(bounds, walk.front());
+        take(bounds, walk.back());
     }
     if (orientations.empty()) {
         return found;
@@ -892,7 +920,7 @@ AssemblyProposer::SiteShares AssemblyProposer::share_at(const Parts& parts,
             read_sets_of(parts.read_strands->read_strand_of(aln.name()), phase_set, has);
         const vector<size_t> events = large_indel_mappings(aln);
         const vector<size_t> departures =
-            departure_mappings(aln, orientations, LARGE_INDEL_MIN_LENGTH);
+            departure_mappings(aln, orientations, LARGE_INDEL_MIN_LENGTH, bounds);
         for (int strand = 0; strand < 2; ++strand) {
             if (!sets[strand]) {
                 continue;

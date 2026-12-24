@@ -150,6 +150,60 @@ TEST_CASE("A read departs from both called walks along an inverted stretch or an
         const Alignment aln = read({{1, false, 100}, {3, true, 100}});
         REQUIRE(departure_mappings(aln, walks, min) == vector<size_t>{0, 1});
     }
+    SECTION("A read that enters the site across a bound against the walks departs") {
+        // The bounds are 31 and 40; 30 and 41 lie beyond them, on nodes of no walk's inside.
+        const WalkOrientations bounds{{31, 1}, {40, 1}};
+        // From beyond the start bound over the far breakpoint into the site backwards.
+        const Alignment enters = read({{30, false, 40}, {31, false, 20}, {10, true, 100},
+                                       {9, true, 100}});
+        // Inside the site alone it reads one way.
+        REQUIRE(departure_mappings(enters, walks, min).empty());
+        REQUIRE(departure_mappings(enters, walks, min, bounds) == vector<size_t>{1, 2});
+        SECTION("whichever strand it is from") {
+            const Alignment leaves = read({{9, false, 100}, {10, false, 100}, {31, true, 20},
+                                           {30, true, 40}});
+            REQUIRE(departure_mappings(leaves, walks, min, bounds) == vector<size_t>{1, 2});
+        }
+        SECTION("across the end bound too") {
+            const Alignment leaves = read({{2, true, 100}, {1, true, 100}, {40, false, 20},
+                                           {41, false, 400}});
+            REQUIRE(departure_mappings(leaves, walks, min, bounds) == vector<size_t>{0, 1, 2});
+        }
+        SECTION("but not where either side of the turn is shorter than the length") {
+            REQUIRE(departure_mappings(read({{30, false, 29}, {31, false, 20}, {10, true, 100}}),
+                                       walks, min, bounds).empty());
+            REQUIRE(departure_mappings(read({{30, false, 400}, {31, false, 20}, {10, true, 49}}),
+                                       walks, min, bounds).empty());
+        }
+        SECTION("nor where the whole read is reversed") {
+            REQUIRE(departure_mappings(read({{41, true, 90}, {40, true, 20}, {10, true, 100}}),
+                                       walks, min, bounds).empty());
+            REQUIRE(departure_mappings(read({{1, true, 100}, {31, true, 20}, {30, true, 100}}),
+                                       walks, min, bounds).empty());
+        }
+        SECTION("nor where it lies inside the site, whichever way it reads") {
+            REQUIRE(departure_mappings(read({{10, true, 100}, {9, true, 100}, {8, true, 100}}),
+                                       walks, min, bounds).empty());
+        }
+        SECTION("nor where it lies beside the site") {
+            REQUIRE(departure_mappings(read({{30, false, 100}, {31, true, 100}}), walks, min,
+                                       bounds).empty());
+        }
+    }
+    SECTION("Where a walk is called inverted, reads that agree with either walk do not depart") {
+        // One walk takes 1, 2 and 3 forwards. The other takes them backwards, with node 4 where
+        // the first has 2.
+        const WalkOrientations called{{1, 3}, {2, 1}, {3, 3}, {4, 2}};
+        const WalkOrientations bounds{{31, 1}, {40, 1}};
+        REQUIRE(departure_mappings(read({{31, false, 100}, {3, true, 100}, {4, true, 100},
+                                         {1, true, 100}, {40, false, 100}}),
+                                   called, min, bounds).empty());
+        REQUIRE(departure_mappings(read({{40, true, 100}, {1, false, 100}, {4, false, 100}}),
+                                   called, min, bounds).empty());
+        REQUIRE(departure_mappings(read({{31, false, 100}, {1, false, 100}, {2, false, 100},
+                                         {3, false, 100}, {40, false, 100}}),
+                                   called, min, bounds).empty());
+    }
 }
 
 TEST_CASE("The local share counts departures from the walks as events", "[assembly_proposer]") {

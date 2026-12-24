@@ -414,24 +414,30 @@ double local_share(const vector<size_t>& step_lengths, const vector<ReadMarks>& 
 /// deletion of `LARGE_INDEL_MIN_LENGTH` bases or more, an unaligned end among them.
 vector<size_t> large_indel_mappings(const Alignment& aln);
 
-/// The orientations in which a site's two called walks take each node inside the site: bit 1
-/// where a walk reads it forwards, bit 2 where a walk reads it backwards.
+/// The orientations in which a site's two called walks take each node of the site: bit 1 where a
+/// walk reads it forwards, bit 2 where a walk reads it backwards.
 using WalkOrientations = unordered_map<nid_t, uint8_t>;
 
 /**
  * Return the mappings of `aln`'s path that mark where it departs from both of a site's called
  * walks, whose nodes inside the site `walks` gives, along `min_length` graph bases or more.
+ * `bounds` gives the site's bound nodes, likewise.
  *
- * The read's orientation against the walks is the one that more of its bases on the walks'
- * nodes agree with. A mapping departs where it is on a walk's node in the orientation neither
- * walk takes the node in, read the read's way (an inverted stretch), or where it is on a node
- * neither walk takes, between two mappings on the walks' nodes (another path through the site).
+ * The read's orientation against the walks is the one that more of its bases on the walks' nodes
+ * agree with. Every walk takes a bound one way, on its way into the site or out of it, so where
+ * the read comes in or goes out across a bound, all its bases beyond the bound count with it. A
+ * mapping departs where it is on a walk's node in the orientation neither walk takes the node in,
+ * read the read's way (an inverted stretch), or where it is on a node neither walk takes, between
+ * two mappings on the walks' nodes inside the site (another path through the site). So a read that
+ * comes in across a bound and goes on against the walks departs, although all it has inside the
+ * site reads one way, while a read wholly inside the site that reads one way does not: nothing in
+ * it says which way round the site is.
  * For each run of consecutive departing mappings with `min_length` graph bases or more, return
  * those of its mappings on the walks' nodes and the mapping on a walk's node next to the run on
  * either side, in order. The test reads only the graph and the walks, not the reference.
  */
 vector<size_t> departure_mappings(const Alignment& aln, const WalkOrientations& walks,
-                                  size_t min_length);
+                                  size_t min_length, const WalkOrientations& bounds = {});
 
 /// Return which strands of a site a read counts on when the site is selected: the strand the
 /// read strand table puts it on (`ReadStrandTable::read_strand_of`, `strand`), where that is in
@@ -562,7 +568,9 @@ void walk_on(const PathPositionHandleGraph& graph, const AlleleSplicer& splicer,
  * inside the site, or they depart from both strands' called walks for `LARGE_INDEL_MIN_LENGTH`
  * bases or more, along a stretch of the site's nodes taken in the orientation neither walk takes
  * them in (an inversion the panel holds) or along nodes neither walk takes
- * (`departure_mappings`). A read that follows the graph's own copy of an allele the call does not
+ * (`departure_mappings`). The way a read crosses the site's bounds says which way it goes, as its
+ * nodes inside the site do, so a read that turns as it comes into the site counts as well as one
+ * that turns inside it. A read that follows the graph's own copy of an allele the call does not
  * have thus counts as well as one that has to leave the graph for it. The selected sites whose
  * read windows (below) share a node are one unit, assembled once.
  *
