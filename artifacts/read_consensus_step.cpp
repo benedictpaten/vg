@@ -748,6 +748,29 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
             return pgphase_noisy::has_uncovered_stretch(
                 ref_paths[rl.path_idx].raw, j_beg, j_end, kCleanAnchorMinLen);
         };
+        const bool ont_clean_break = hifi_plegma && !hifi_split;
+        auto is_ont_clean_long_junction = [&](size_t left) -> bool {
+            if (!ont_clean_break) {
+                return false;
+            }
+            constexpr size_t kOntCleanJunctionMinBases = 250;
+            constexpr size_t kOntCleanStretchMinBases =
+                2 * static_cast<size_t>(pgphase_noisy::kDefaultSplitFlank);
+            if (bases_after[left] < kOntCleanJunctionMinBases) {
+                return false;
+            }
+            string jseq;
+            if (repeat_junction_kind(graph, nodes_after[left], &jseq) != 0) {
+                return false;
+            }
+            if (jseq.size() < kOntCleanJunctionMinBases) {
+                return false;
+            }
+            const auto ivs = pgphase_noisy::extension_intervals(jseq);
+            return pgphase_noisy::has_uncovered_stretch(
+                ivs, 0, static_cast<int>(jseq.size()),
+                static_cast<int>(kOntCleanStretchMinBases));
+        };
         // A seed is an unclaimed site whose reads have `threshold` nats that nothing called
         // explains.
         auto is_seed = [&](size_t i) { return !blocked[i] && sig[i] >= threshold; };
@@ -936,7 +959,9 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
                     close();
                     continue;
                 }
-                if (!run.members.empty() && is_clean_ref_anchor(before, at)) {
+                if (!run.members.empty()
+                    && (is_clean_ref_anchor(before, at)
+                        || is_ont_clean_long_junction(before))) {
                     close();
                 }
                 if (!run.members.empty()) {

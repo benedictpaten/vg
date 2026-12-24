@@ -2463,7 +2463,6 @@ static void build_read_likelihood_genotyper(ReadLikelihoodGenotyper& built, Call
     likelihood_params.max_mismap_prob = opts.max_mismap_prob;
     likelihood_params.min_mismap_prob = opts.min_mismap_prob;
     likelihood_params.insertion_gap_nats = opts.insertion_gap_nats;
-    likelihood_params.align_panel_indels = (opts.preset == "hifi");
     if (!opts.hp_model_path.empty()) {
         string model_error;
         likelihood_params.hp_model = HomopolymerModel::load(opts.hp_model_path, model_error);
@@ -2471,6 +2470,9 @@ static void build_read_likelihood_genotyper(ReadLikelihoodGenotyper& built, Call
             logger.error() << model_error << endl;
         }
     }
+    likelihood_params.align_panel_indels =
+        (opts.preset == "hifi"
+         || (opts.preset == "ont" && likelihood_params.hp_model != nullptr));
     if (opts.read_consensus.enabled
         && (opts.preset == "hifi"
             || (opts.preset == "ont" && likelihood_params.hp_model != nullptr))) {

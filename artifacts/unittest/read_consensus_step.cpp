@@ -3079,5 +3079,101 @@ TEST_CASE("run_max_bases caps multi-snarl runs without blocking larger single sn
         REQUIRE(rec.find(NOVEL.substr(1)) != string::npos);
     }
 }
+
+TEST_CASE("ONT plegma breaks multi-snarl runs across long clean non-repeat junctions",
+          "[read_consensus_step]") {
+    auto random_bases = [](std::mt19937& rng, size_t len) {
+        string seq;
+        seq.reserve(len);
+        for (size_t i = 0; i < len; ++i) {
+            seq += "ACGT"[rng() % 4];
+        }
+        return seq;
+    };
+    auto make_with_junction = [&](size_t jlen) {
+        return [random_bases, jlen](bdsg::HashGraph& graph) {
+            std::mt19937 rng(41);
+            const vector<string> seqs{random_bases(rng, 500), "A",  "T",
+                                      random_bases(rng, jlen), "C", "G",
+                                      random_bases(rng, 40),  "A",  "C",
+                                      random_bases(rng, 500)};
+            for (size_t i = 0; i < seqs.size(); ++i) {
+                graph.create_handle(seqs[i], (nid_t)i + 1);
+            }
+            for (const auto& [from, to] : vector<pair<nid_t, nid_t>>{
+                     {1, 2}, {1, 3}, {2, 4}, {3, 4}, {4, 5}, {4, 6}, {5, 7}, {6, 7}, {7, 8}, {7, 9},
+                     {8, 10}, {9, 10}}) {
+                graph.create_edge(graph.get_handle(from), graph.get_handle(to));
+            }
+        };
+    };
+    const string novel_a = "ACGTACGTTGCATGCAAAGCTTAGCGTACGTAGGCCTTAATTGGCCGGTTAACCGGTTAA";
+    const string novel_b = NOVEL;
+    auto make_reads = [&](const bdsg::HashGraph& graph) {
+        vector<Alignment> reads;
+        auto mk = [&](const string& name, const vector<nid_t>& walk, bool with_novel) {
+            Alignment aln;
+            aln.set_name(name);
+            aln.set_mapping_quality(60);
+            string seq;
+            for (nid_t n : walk) {
+                if (with_novel && (n == 2 || n == 3 || n == 5 || n == 6)) {
+                    continue;
+                }
+                const string ns = graph.get_sequence(graph.get_handle(n, false));
+                Mapping* m = aln.mutable_path()->add_mapping();
+                m->mutable_position()->set_node_id(n);
+                Edit* e = m->add_edit();
+                e->set_from_length((int32_t)ns.size());
+                e->set_to_length((int32_t)ns.size());
+                seq += ns;
+                if (with_novel && n == 1) {
+                    Edit* ins = m->add_edit();
+                    ins->set_to_length((int32_t)novel_a.size());
+                    ins->set_sequence(novel_a);
+                    seq += novel_a;
+                } else if (with_novel && n == 4) {
+                    Edit* ins = m->add_edit();
+                    ins->set_to_length((int32_t)novel_b.size());
+                    ins->set_sequence(novel_b);
+                    seq += novel_b;
+                }
+            }
+            aln.set_sequence(seq);
+            return aln;
+        };
+        for (size_t i = 0; i < 12; ++i) {
+            reads.push_back(mk("x_" + std::to_string(i), PANEL[0], false));
+            reads.push_back(mk("y_" + std::to_string(i), PANEL[1], true));
+        }
+        return reads;
+    };
+
+    ReadConsensusOptions opts;
+    opts.enabled = true;
+    opts.consensus.method = ConsensusMethod::plegma;
+    opts.consensus.keep_homopolymer_lengths = true;
+    opts.consensus.repeat_consensus_ext = true;
+
+    SECTION("400 bp clean non-repeat junction breaks the ONT run into two sites") {
+        auto make_fn = make_with_junction(400);
+        bdsg::HashGraph g;
+        make_fn(g);
+        const Called called = call_graph(make_fn, PANEL, make_reads(g), opts);
+        CAPTURE(called.report, called.records);
+        REQUIRE(called.counts.tested == 2);
+        REQUIRE(called.committed.sites_changed == 2);
+    }
+
+    SECTION("control: 100 bp junction still merges the ONT run") {
+        auto make_fn = make_with_junction(100);
+        bdsg::HashGraph g;
+        make_fn(g);
+        const Called called = call_graph(make_fn, PANEL, make_reads(g), opts);
+        CAPTURE(called.report, called.records);
+        REQUIRE(called.counts.tested == 0);
+        REQUIRE(called.committed.runs_treated == 1);
+    }
+}
 }
 }
