@@ -1465,9 +1465,25 @@ Walk Scaffolder::walk(int strand, int64_t start, int64_t end, const vector<const
             const string& bases = oriented(item.contig, item.reverse);
             const string name = contigs[item.contig].name + (item.reverse ? "-" : "+");
             vector<Anchor> inside;
-            std::copy_if(item.anchors.begin(), item.anchors.end(), std::back_inserter(inside), [&](const Anchor& a) {
-                return int64_t(a.first) >= start && int64_t(a.first) + kmer <= end;
-            });
+            auto take_inside = [&](const Anchor& a) {
+                if (int64_t(a.first) >= start && int64_t(a.first) + kmer <= end) {
+                    inside.push_back(a);
+                }
+            };
+            // A placement ends at the near flanks; where a bound moves past them, an in-line
+            // contig is inside from its flank landings' anchors beyond the placement.
+            const bool extends = item.in_line && !item.anchors.empty();
+            for (const Anchor& a : item.start_flank) {
+                if (extends && a.first < item.anchors.front().first && a.second < item.anchors.front().second) {
+                    take_inside(a);
+                }
+            }
+            std::ranges::for_each(item.anchors, take_inside);
+            for (const Anchor& a : item.end_flank) {
+                if (extends && a.first > item.anchors.back().first && a.second > item.anchors.back().second) {
+                    take_inside(a);
+                }
+            }
             const bool first = allele.contigs.empty();
             int64_t fill_to = reached;
             int64_t from = 0;

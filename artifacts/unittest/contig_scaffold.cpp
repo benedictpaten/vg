@@ -807,6 +807,23 @@ TEST_CASE("A contig in line across the site serves it where repeats leave it no 
     REQUIRE(other.flankless == vector<string>{"c"});
 }
 
+TEST_CASE("Where a bound moves past the near flank, a contig is used from its flank landing", "[contig_scaffold]") {
+    const string before = scaffold_bases(150000, 141);
+    const string after = scaffold_bases(3000, 142);
+    const array<string, 2> called{scaffold_bases(4000, 143), scaffold_bases(4000, 144)};
+    const array<optional<ScaffoldGuide>, 2> two{ScaffoldGuide{before, called[0], after},
+                                                ScaffoldGuide{before, called[1], after}};
+    // The first contig differs from the flank every 40 bases after its first 10 kb, so the start
+    // bound moves there; the second starts 20 kb into the flank.
+    const string a = before.substr(0, 10000) + substituted(before.substr(10000), 40) + called[0] + after;
+    const string b = before.substr(20000) + called[1] + after;
+    const ScaffoldResult result = scaffold_alleles(two, {{"a", a, nullopt}, {"b", b, nullopt}}, {{8000, 8000}});
+    REQUIRE(result.moves[0]);
+    REQUIRE(result.alleles[1]->contigs == vector<string>{"b+"});
+    REQUIRE(result.alleles[1]->bases == before.substr(8000) + called[1]);
+    REQUIRE(result.alleles[1]->fill_bases == 12000);
+}
+
 TEST_CASE("Prefix edits are those of the whole alignment table", "[contig_scaffold]") {
     // The fewest edits of all of `x` against each prefix of `y`, by the whole table, and the
     // prefix taken: nearest `x`'s length, the shorter on a tie.
