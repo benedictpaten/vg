@@ -493,6 +493,23 @@ TEST_CASE("The selected sites of a unit make one run along their chain, with the
         const unordered_set<handle_t> uncalled{handle(4)};
         REQUIRE(!chain_run(graph, ends, starts, uncalled, {0, 2}, window, 1000, why));
         REQUIRE(why == SpanRefusal::uncalled);
+        // Where it can be crossed, it is part of the junction, and is removed with the run.
+        const CrossUncalled cross = [&](const handle_t& start) -> optional<UncalledCrossing> {
+            REQUIRE(start == handle(4));
+            return UncalledCrossing{.nodes = {handle(4), handle(5), handle(7)}, .record_key = 17};
+        };
+        const optional<SiteRun> run =
+            chain_run(graph, ends, starts, uncalled, {0, 2}, window, 1000, why, cross);
+        REQUIRE(run);
+        REQUIRE(run->members == vector<size_t>{0, 2});
+        REQUIRE(run->junctions == vector<vector<handle_t>>{{handle(4), handle(5), handle(7)}});
+        REQUIRE(run->crossed == vector<size_t>{17});
+        // A crossing of more bases than a junction may have does not join them, and neither does
+        // a site with no crossing.
+        REQUIRE(!chain_run(graph, ends, starts, uncalled, {0, 2}, window, 8, why, cross));
+        const CrossUncalled no_crossing = [](const handle_t&) { return std::nullopt; };
+        REQUIRE(!chain_run(graph, ends, starts, uncalled, {0, 2}, window, 1000, why, no_crossing));
+        REQUIRE(why == SpanRefusal::uncalled);
     }
     SECTION("A site whose start bound is outside the unit's window keeps them apart") {
         window.erase(7);

@@ -375,7 +375,14 @@ ProposalStep::Dispatched ProposalStep::dispatch(const Parts& parts, const Allele
             continue;
         }
         dispatched.top_level.push_back(site);
-        if (!consensus.spanned(parts, splicer, *site)) {
+    }
+    dispatched.runs = assembly.copy_deficit_runs(parts, splicer, dispatched.top_level);
+    unordered_set<const StagedSite*> in_run;
+    for (const vector<StagedSite*>& run : dispatched.runs) {
+        in_run.insert(run.begin(), run.end());
+    }
+    for (StagedSite* site : dispatched.top_level) {
+        if (in_run.contains(site) || !consensus.spanned(parts, splicer, *site)) {
             dispatched.candidates.push_back(site);
         }
     }
@@ -422,7 +429,7 @@ ProposalStep::Selection ProposalStep::select(const Parts& parts, const AlleleSpl
     }
     if (dispatched != nullptr) {
         selected.assembly = assembly.select(parts, splicer, dispatched->top_level,
-                                            dispatched->candidates);
+                                            dispatched->candidates, dispatched->runs);
     }
     return selected;
 }

@@ -26,6 +26,7 @@
 #include "allele_splicer.hpp"
 #include "assembly_job_dispatcher.hpp"
 #include "contig_scaffold.hpp"
+#include "copy_deficit.hpp"
 #include "external_program.hpp"
 #include "proposal_parts.hpp"
 #include "region_marks.hpp"
@@ -220,6 +221,9 @@ struct AssemblyOptions {
     bool auto_pool = true;
     double pool_link_fraction = 0.05;
     int64_t pool_distance = 5'000'000;
+    /// Which stretches of a chain are assembled as one site because their reads cover fewer
+    /// copies than are called (`copy_stretches`, `copy_runs`).
+    CopyDeficitOptions copy_deficit;
     /// The assembler of each unit's reads.
     shared_ptr<const ReadAssembler> assembler = make_shared<HifiasmAssembler>();
     /// How many times the sample's reads cover the two copies of a diploid region, together. Each
@@ -334,6 +338,17 @@ enum class SpanRefusal {
     claimed
 };
 
+/// A crossing of a top-level site with no call.
+struct UncalledCrossing {
+    /// The nodes from the site's start bound to its end bound, both included, that the strands are
+    /// written with where the site has no call.
+    vector<handle_t> nodes;
+    size_t record_key = 0;
+};
+
+/// Return the crossing of the site with no call that starts at a node, or nothing.
+using CrossUncalled = function<optional<UncalledCrossing>(const handle_t&)>;
+
 /**
  * Return the run of top-level sites from the first of `selected` to the last, in the order of
  * their chain, with every site between them, or nothing, with `refusal` set, where there is
@@ -342,13 +357,16 @@ enum class SpanRefusal {
  * to the next site's start bound through nodes that every walk of the chain takes
  * (`walk_to_next_site`, at most `max_bases` bases), and on across that site, until it comes to
  * a selected site. It stops at a start bound in `uncalled`, a site with no call, and where the
- * next start bound is not in `window`, the nodes of the unit's window.
+ * next start bound is not in `window`, the nodes of the unit's window. Where `cross` is given and
+ * gives a crossing of a site with no call, the walk goes on along it instead, as part of the
+ * junction, and the site's record key is in the run's `crossed`.
  */
 optional<SiteRun> chain_run(const HandleGraph& graph, const vector<handle_t>& ends,
                             const unordered_map<handle_t, size_t>& starts,
                             const unordered_set<handle_t>& uncalled,
                             const vector<size_t>& selected, const unordered_set<nid_t>& window,
-                            size_t max_bases, SpanRefusal& refusal);
+                            size_t max_bases, SpanRefusal& refusal,
+                            const CrossUncalled& cross = nullptr);
 
 /**
  * Return the run that `chain_run` finds for `selected`, of `top_level`, where it can be one site:
@@ -361,7 +379,8 @@ optional<SiteRun> run_of(const HandleGraph& graph, const PhaseTable& phases,
                          const unordered_map<handle_t, size_t>& starts,
                          const unordered_set<handle_t>& uncalled, const vector<size_t>& selected,
                          const unordered_set<nid_t>& window, size_t max_bases,
-                         const unordered_set<size_t>& claimed, SpanRefusal& refusal);
+                         const unordered_set<size_t>& claimed, SpanRefusal& refusal,
+                         const CrossUncalled& cross = nullptr);
 
 /// A place a bound of a run of top-level sites may move to: the site whose outer bound node it
 /// is, and the position of that node's end (before the run) or start (after it) on each strand's
@@ -574,6 +593,12 @@ void walk_on(const PathPositionHandleGraph& graph, const AlleleSplicer& splicer,
  * have thus counts as well as one that has to leave the graph for it. The selected sites whose
  * read windows (below) share a node are one unit, assembled once.
  *
+ * No read shows a rearrangement whose breakpoints are in repeats longer than it, at any site. What
+ * shows it is that a stretch of the chain has reads for fewer copies than are called there. The
+ * run of sites across such a stretch, with the homologous stretches its missing reads are at, is a
+ * unit whatever its reads' alignments show (`copy_deficit_runs`), and read consensus could take
+ * most of its sites.
+ *
  * ## A unit of several sites
  *
  * A unit of several sites is one site across its run (`chain_run`): the top-level sites from its
@@ -688,9 +713,24 @@ public:
      *
      * @param top_level The top-level sites with a phase and a call, whose strand walks make up
      * the strands' whole walks. `sites` are among them, in their order.
+     * @param together Sites of `sites` that are selected whatever their reads show, and are one unit
+     * for each run (`copy_deficit_runs`). Such a unit is not pooled by its reads' secondary
+     * records.
      */
     Selection select(const Parts& parts, const AlleleSplicer& splicer,
-                     const vector<StagedSite*>& top_level, const vector<StagedSite*>& sites);
+                     const vector<StagedSite*>& top_level, const vector<StagedSite*>& sites,
+                     const vector<vector<StagedSite*>>& together = {});
+
+    /**
+     * Find the runs of the chains of `top_level`, the top-level sites with a phase and a call, to
+     * assemble as one site because their reads cover fewer copies than are called
+     * (`copy_deficit.hpp`).
+     *
+     * @return For each run, some of its sites in the order of the chain: the first, the last, and
+     * enough between them for the windows of neighbours to share nodes.
+     */
+    vector<vector<StagedSite*>> copy_deficit_runs(const Parts& parts, const AlleleSplicer& splicer,
+                                                  const vector<StagedSite*>& top_level) const;
 
     /**
      * Assemble the units of `selection`, made by `select` from `sites`, and propose the alleles
@@ -733,13 +773,14 @@ private:
 
     /// Return the units to pool, each as the indices in `selected` of its sites' first sites,
     /// where `root` gives each selected site's unit: those the reads' secondary records link
-    /// (`pool_units`). A read links unit A to unit B where it is one of B's reads and has a
+    /// (`pool_units`), leaving out the units with a site `in_run` marks. A read links unit A to unit B where it is one of B's reads and has a
     /// secondary record with `min_window_bases` bases or more on A's nodes. Each pair with links
     /// gets a report line.
     vector<vector<size_t>> link_units(const Parts& parts, const vector<StagedSite*>& sites,
                                       const vector<size_t>& selected,
                                       const vector<array<optional<Window>, 2>>& windows,
-                                      const function<size_t(size_t)>& root) const;
+                                      const function<size_t(size_t)>& root,
+                                      const vector<char>& in_run) const;
 
     /// Join the units that are to be pooled, with `join`, where `root` gives each selected
     /// site's unit. These are the units the reads' secondary records link (`link_units`), under
@@ -749,7 +790,8 @@ private:
                                  const vector<size_t>& selected,
                                  const vector<array<optional<Window>, 2>>& windows,
                                  const function<size_t(size_t)>& root,
-                                 const function<void(size_t, size_t)>& join) const;
+                                 const function<void(size_t, size_t)>& join,
+                                 const vector<char>& in_run) const;
     /// The crew of worker threads that runs the jobs of one call of `propose()`.
     class Crew;
 

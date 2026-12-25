@@ -63,6 +63,9 @@ struct SiteRun {
     /// The nodes from each member's end bound to the next member's start bound, both included.
     /// It is the one node where the two share a bound.
     vector<vector<handle_t>> junctions;
+    /// The record keys of the sites with no call that the junctions cross, which the run takes the
+    /// place of as well.
+    vector<size_t> crossed;
 };
 
 /// The alleles proposed for one run, and the site the commit makes of them.
