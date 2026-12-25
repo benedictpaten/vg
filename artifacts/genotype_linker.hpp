@@ -71,7 +71,7 @@ public:
 
     /// Return the frequency exponent a site decodes with, or -1 for the model's own.
     ///
-    /// A run-length site takes `LinkageModel::Params::hp_prior` when that is on.
+    /// The rule is `LinkageModel::site_freq_prior`, over the site's candidate alleles.
     double freq_prior(const CandidateAlleles& candidates) const;
 
     /// Return the genotype the linkage model chose for a staged site, or else its direct-pass

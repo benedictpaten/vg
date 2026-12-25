@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -126,6 +127,10 @@ public:
         double hp_prior = 0.0;
         /// Shortest run, measured in the alleles' own sequence, to which `hp_prior` applies.
         size_t hp_prior_run = 11;
+
+        /// Exponent used instead of `freq_prior`, and instead of `hp_prior`, at a site whose
+        /// candidate alleles make it an SV site (see `sv_site`), or 0 for none.
+        double sv_prior = 0.0;
 
         /// Sites per window of exact inference.
         ///
@@ -247,6 +252,24 @@ public:
     /// graph cut it, so its length is unknown and it counts as long.
     static bool run_length_site(const vector<string>& alleles, size_t min_run,
                                 size_t ref = (size_t)-1);
+
+    /// Smallest difference in length, in bp, between a site's longest and shortest candidate
+    /// alleles that makes it an SV site.
+    static constexpr size_t SV_PRIOR_MIN_SPREAD = 50;
+
+    /// Return whether a site whose candidate alleles have lengths `lengths` is an SV site: its
+    /// longest and shortest candidate alleles differ in length by `SV_PRIOR_MIN_SPREAD` bp or more.
+    static bool sv_site(const vector<size_t>& lengths);
+
+    /// Return the frequency exponent a site decodes with, or -1 for `params.freq_prior`.
+    ///
+    /// `lengths` are the lengths of the site's candidate alleles. An SV site (`sv_site`) takes
+    /// `params.sv_prior` when that is on; otherwise a run-length site (`run_length_site`, over the
+    /// candidates `spell` returns, with reference allele `ref`) takes `params.hp_prior` when that
+    /// is on. `spell` is called only when the run-length test is needed.
+    static double site_freq_prior(const Params& params, const vector<size_t>& lengths,
+                                  const std::function<vector<string>()>& spell,
+                                  size_t ref = (size_t)-1);
 
     /// Return the most probable path of haplotype pairs through the chain, which is its phasing.
     ///
@@ -995,11 +1018,14 @@ public:
     size_t mutated_strands() const { return model.counters().mutated_strands.load(); }
 
     /// Return how many live entries decode with a site-specific frequency exponent
-    /// (`SiteContext::freq_prior`), for reporting.
-    size_t num_site_prior_entries() const {
+    /// (`SiteContext::freq_prior`), or only with the given one if it is not negative, for
+    /// reporting. Entries store only the exponent, so when `hp_prior` equals `sv_prior` a count
+    /// for either is the count for both.
+    size_t num_site_prior_entries(double exponent = -1.0) const {
         size_t n = 0;
         for (const Entry& e : entries) {
-            if (!e.retracted && e.freq_prior >= 0.0f) {
+            if (!e.retracted && e.freq_prior >= 0.0f
+                && (exponent < 0.0 || e.freq_prior == (float)exponent)) {
                 ++n;
             }
         }

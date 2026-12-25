@@ -12,6 +12,7 @@
 #include <cmath>
 #include <list>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 
 #include "subcommand.hpp"
@@ -20,9 +21,11 @@
 #include "../graph_caller.hpp"
 #include "../flow_caller.hpp"
 #include "../legacy_caller.hpp"
+#include "../../artifacts/coverage_estimate.hpp"
 #include "../../artifacts/external_program.hpp"
 #include "../../artifacts/limit_counts.hpp"
 #include "../../artifacts/multipass_caller.hpp"
+#include "../../artifacts/plegma_consensus.hpp"
 #include "../snarl_distance_index.hpp"
 #include "../snarl_manager_decomposition.hpp"
 #include "../nested_flow_caller.hpp"
@@ -108,6 +111,8 @@ struct CallOptions {
     // The output graph (as GFA) and GAF, and whether the graph's nodes are split at changes.
     string graph_out;
     string gaf_out;
+    // The called strands as FASTA.
+    string fasta_out;
     bool graph_out_split = false;
     bool graph_out_uncompressed = false;
     bool check_output = false;
@@ -198,6 +203,7 @@ struct CallOptions {
     int linkage_haplotypes = (int)LinkageModel::Params().haplotypes;
     double hp_prior = 0.0;
     int hp_prior_run = 11;
+    double sv_prior = 0.0;
     bool flat_mixture = false;
     double depth_weight = 0.1;
     bool depth_count_raw = false;
@@ -304,7 +310,8 @@ static const vector<pair<string, vector<PresetSetting>>> PRESETS = {
               {"gap-extend", "1"}, {"mismap-min", "0.05"}, {"read-min-mapq", "5"},
               {"insertion-nats", "-1.8"}, {"hp-prior", "0"}, {"linkage-weight", "1"},
               {"off-panel-indels", "7,0.25,5"}}},
-    {"illumina", {{"linkage-prior", "2"}}},
+    {"illumina", {{"read-phasing", nullptr}, {"regenotype", nullptr}, {"linkage-prior", "2"},
+                  {"sv-prior", "4"}}},
 };
 
 /// Return the settings of each preset for the --preset help, wrapped at the description column of
@@ -402,7 +409,30 @@ void help_call(char** argv) {
          << "                            called, each read counting at most the say" << endl
          << "                            that --mismap-min leaves one read; test a snarl" << endl
          << "                            where its spanning reads lose N nats in all under" << endl
-         << "                            the call, counted the same way [9]" << endl
+         << "                            the call, counted the same way" << endl
+         << "                            [9; 5 with plegma, 4 on hifi]" << endl
+         << "      --consensus-run-min-gain=N" << endl
+         << "                            minimum nats to seed a primary multi-snarl run," << endl
+         << "                            floored at --consensus-min-gain [9]" << endl
+         << "      --consensus-method=NAME" << endl
+         << "                            build a consensus as NAME does: vote, the vote of" << endl
+         << "                            the reads aligned to what is called, or plegma," << endl
+         << "                            plegma's partial order alignment of the reads," << endl
+         << "                            in a vg built with plegma" << endl
+         << "                            [plegma if built with plegma, else vote]" << endl
+         << "      --consensus-hp-model=FILE" << endl
+         << "                            shasta2 CSV homopolymer model for plegma consensus" << endl
+         << "                            (needs --consensus-method plegma)" << endl
+         << "      --consensus-hp-min-run=N" << endl
+         << "                            keep the called length of homopolymer runs of at" << endl
+         << "                            least N bases; 0 disables the rule [9; 0 on hifi]" << endl
+         << "      --consensus-max-reads=N" << endl
+         << "                            at most N reads used per strand consensus" << endl
+         << "                            [12; 64 with plegma]" << endl
+         << "      --consensus-flank=N   minimum flanking bases passed to plegma [24]" << endl
+         << "      --consensus-no-backbone" << endl
+         << "                            do not include the called backbone in plegma" << endl
+         << "                            (default on --preset hifi)" << endl
          << "  allele assembly:" << endl
          << "      --assemble-alleles    at a top-level snarl read consensus cannot take," << endl
          << "                            where a called haplotype's reads show a large" << endl
@@ -429,14 +459,17 @@ void help_call(char** argv) {
          << "                            copy's reads (a haploid region, or one haplotype's" << endl
          << "                            reads under --assemble-per-strand) gets none, as" << endl
          << "                            hifiasm would then drop the k-mers of its repeats;" << endl
-         << "                            0 gives no genome size; give X where a call's" << endl
-         << "                            snarls are few or all in one repeat; X > 0 also" << endl
-         << "                            lowers the K of both off-panel bars to the larger" << endl
-         << "                            of 3 (the candidate floor) and F x X rounded up," << endl
-         << "                            where that is below K [for assembly, the median" << endl
-         << "                            read depth (DP) of the top-level snarls called at" << endl
-         << "                            two copies, off-panel variants left out; none" << endl
-         << "                            where fewer than "
+         << "                            0 gives no genome size; give X where a call is" << endl
+         << "                            short or all in one repeat; X > 0 also lowers the" << endl
+         << "                            K of both off-panel bars to the larger of 3 (the" << endl
+         << "                            candidate floor) and F x X rounded up, where that" << endl
+         << "                            is below K [the median coverage of evenly spaced" << endl
+         << "                            diploid reference positions with reads; where" << endl
+         << "                            fewer than " << multipass::COVERAGE_MIN_SAMPLES
+         << ", or under half, of them have" << endl
+         << "                            reads, K is unchanged, and assembly takes the" << endl
+         << "                            median read depth (DP) of the top-level snarls" << endl
+         << "                            called at two copies, if at least "
          << multipass::AssemblyOptions().min_depth_sites << " are]" << endl
          << "      --assemble-chain-predecessors" << endl
          << "                            N: pass --max-chain-predecessors N to the giraffe" << endl
@@ -486,6 +519,11 @@ void help_call(char** argv) {
          << "                            allele differs from the reference only in the" << endl
          << "                            length of a homopolymer run; 0 disables it [0]" << endl
          << "      --hp-prior-run N      shortest homopolymer run for --hp-prior [11]" << endl
+         << "      --sv-prior F          exponent used instead of --linkage-prior, and of" << endl
+         << "                            --hp-prior, where the longest and shortest" << endl
+         << "                            candidate alleles differ in length by "
+         << LinkageModel::SV_PRIOR_MIN_SPREAD << " bp or" << endl
+         << "                            more; 0 disables it [0]" << endl
          << "      --no-phased           write unphased genotypes, without FORMAT/PS" << endl
          << "      --phased              write phased genotypes, failing if the linkage" << endl
          << "                            model cannot run [on when the linkage model runs]" << endl
@@ -590,7 +628,7 @@ void help_call(char** argv) {
          << "      --no-mosaic-patch-gaps" << endl
          << "                            leave a gap where no haplotype can be followed," << endl
          << "                            instead of filling it with the reference" << endl
-         << "  output graph and GAF:" << endl
+         << "  output graph, GAF and FASTA:" << endl
          << "      --graph-out FILE      write the input graph with the called strands as" << endl
          << "                            paths of sample <sample>.vgcall to FILE, as GFA" << endl
          << "                            compressed with BGZF (gzip -dc FILE > g.gfa first" << endl
@@ -598,6 +636,9 @@ void help_call(char** argv) {
          << "      --gaf-out FILE        write the --gaf-reads records to FILE (BGZF), with" << endl
          << "                            each read's strand, and the reads of a rebuilt" << endl
          << "                            allele aligned to it" << endl
+         << "      --fasta-out FILE      write the called strands to FILE as FASTA: the" << endl
+         << "                            bases of each --graph-out path of <sample>.vgcall," << endl
+         << "                            under the path's name (BGZF if FILE ends in .gz)" << endl
          << "      --graph-out-split     split input nodes where a called change begins or" << endl
          << "                            ends, writing FILE.translation" << endl
          << "      --graph-out-uncompressed" << endl
@@ -736,6 +777,7 @@ constexpr int OPT_FLAT_MIXTURE = 1023;
 constexpr int OPT_MAX_SNARL_EDGES = 1109;
 constexpr int OPT_HP_PRIOR = 1110;
 constexpr int OPT_HP_PRIOR_RUN = 1111;
+constexpr int OPT_SV_PRIOR = 1160;
 constexpr int OPT_LINKAGE_MUTATION = 1113;
 constexpr int OPT_OFF_PANEL = 1114;
 constexpr int OPT_OFF_PANEL_BAR = 1116;
@@ -815,9 +857,17 @@ constexpr int OPT_GRAPH_OUT = 1134;
 constexpr int OPT_GAF_OUT = 1135;
 constexpr int OPT_GRAPH_OUT_SPLIT = 1136;
 constexpr int OPT_GRAPH_OUT_UNCOMPRESSED = 1137;
+constexpr int OPT_FASTA_OUT = 1161;
 constexpr int OPT_CHECK_OUTPUT = 1138;
 constexpr int OPT_DIST_NAME = 1151;
 constexpr int OPT_LINKAGE_HAPLOTYPES = 1152;
+constexpr int OPT_CONSENSUS_METHOD = 1153;
+constexpr int OPT_CONSENSUS_HP_MODEL = 1154;
+constexpr int OPT_CONSENSUS_HP_MIN_RUN = 1155;
+constexpr int OPT_CONSENSUS_MAX_READS = 1156;
+constexpr int OPT_CONSENSUS_FLANK = 1157;
+constexpr int OPT_CONSENSUS_NO_BACKBONE = 1158;
+constexpr int OPT_CONSENSUS_RUN_MIN_GAIN = 1159;
 
 /// Return the long options of vg call, grouped by the subsystem they configure, by its name.
 /// Every subsystem with a switch is part of the read-likelihood genotyper.
@@ -914,6 +964,7 @@ static map<string, OptionGroup> call_option_groups() {
             {"no-off-panel", no_argument, nullptr, OPT_NO_OFF_PANEL},
             {"hp-prior", required_argument, nullptr, OPT_HP_PRIOR},
             {"hp-prior-run", required_argument, nullptr, OPT_HP_PRIOR_RUN},
+            {"sv-prior", required_argument, nullptr, OPT_SV_PRIOR},
             {"enumerate-support", no_argument, nullptr, OPT_ENUMERATE_SUPPORT},
             {"dist-name", required_argument, nullptr, OPT_DIST_NAME},
             {"nested", no_argument, nullptr, OPT_NESTED},
@@ -926,6 +977,7 @@ static map<string, OptionGroup> call_option_groups() {
             {"mosaic-out", required_argument, nullptr, OPT_MOSAIC_OUT},
             {"graph-out", required_argument, nullptr, OPT_GRAPH_OUT},
             {"gaf-out", required_argument, nullptr, OPT_GAF_OUT},
+            {"fasta-out", required_argument, nullptr, OPT_FASTA_OUT},
             {"anchors-out", required_argument, nullptr, OPT_ANCHORS_OUT},
             {"marks-out", required_argument, nullptr, OPT_MARKS_OUT},
             {"read-min-mapq", required_argument, nullptr, OPT_READ_MIN_MAPQ},
@@ -973,6 +1025,13 @@ static map<string, OptionGroup> call_option_groups() {
         {"read consensus", {"--read-consensus", "the read-likelihood genotyper",
          [](const CallOptions& opts) { return opts.read_consensus.enabled; }, {
             {"consensus-min-gain", required_argument, nullptr, OPT_CONSENSUS_MIN_GAIN},
+            {"consensus-run-min-gain", required_argument, nullptr, OPT_CONSENSUS_RUN_MIN_GAIN},
+            {"consensus-method", required_argument, nullptr, OPT_CONSENSUS_METHOD},
+            {"consensus-hp-model", required_argument, nullptr, OPT_CONSENSUS_HP_MODEL},
+            {"consensus-hp-min-run", required_argument, nullptr, OPT_CONSENSUS_HP_MIN_RUN},
+            {"consensus-max-reads", required_argument, nullptr, OPT_CONSENSUS_MAX_READS},
+            {"consensus-flank", required_argument, nullptr, OPT_CONSENSUS_FLANK},
+            {"consensus-no-backbone", no_argument, nullptr, OPT_CONSENSUS_NO_BACKBONE},
         }}},
         {"the ONT preset", {"--preset ont", "the read-likelihood genotyper",
          [](const CallOptions& opts) { return opts.preset == "ont"; }, {
@@ -1079,6 +1138,9 @@ static void apply_call_option(CallOptions& opts, int c, const char* optarg,
         break;
     case OPT_GAF_OUT:
         opts.gaf_out = optarg;
+        break;
+    case OPT_FASTA_OUT:
+        opts.fasta_out = optarg;
         break;
     case OPT_CHECK_OUTPUT:
         opts.check_output = true;
@@ -1199,6 +1261,49 @@ static void apply_call_option(CallOptions& opts, int c, const char* optarg,
         break;
     case OPT_CONSENSUS_MIN_GAIN:
         opts.read_consensus.min_gain = parse<double>(optarg);
+        break;
+    case OPT_CONSENSUS_RUN_MIN_GAIN:
+        opts.read_consensus.run_min_gain = parse<double>(optarg);
+        break;
+    case OPT_CONSENSUS_METHOD:
+        if (string(optarg) == "vote") {
+            opts.read_consensus.consensus.method = ConsensusMethod::vote;
+        } else if (string(optarg) == "plegma") {
+            opts.read_consensus.consensus.method = ConsensusMethod::plegma;
+        } else {
+            logger.error() << "--consensus-method must be vote or plegma" << endl;
+        }
+        break;
+    case OPT_CONSENSUS_HP_MODEL:
+        opts.read_consensus.consensus.hp_model_path = optarg;
+        break;
+    case OPT_CONSENSUS_HP_MIN_RUN: {
+        const int64_t min_run = parse<int64_t>(optarg);
+        if (min_run < 0) {
+            logger.error() << "--consensus-hp-min-run must be 0 or more" << endl;
+        }
+        opts.read_consensus.consensus.homopolymer_min_run = (size_t)min_run;
+        opts.read_consensus.consensus.keep_homopolymer_lengths = min_run > 0;
+        break;
+    }
+    case OPT_CONSENSUS_MAX_READS: {
+        const int64_t max_reads = parse<int64_t>(optarg);
+        if (max_reads < 1) {
+            logger.error() << "--consensus-max-reads must be 1 or more" << endl;
+        }
+        opts.read_consensus.consensus.max_reads = (size_t)max_reads;
+        break;
+    }
+    case OPT_CONSENSUS_FLANK: {
+        const int64_t flank = parse<int64_t>(optarg);
+        if (flank < 0) {
+            logger.error() << "--consensus-flank must be 0 or more" << endl;
+        }
+        opts.read_consensus.consensus.plegma_flank = (size_t)flank;
+        break;
+    }
+    case OPT_CONSENSUS_NO_BACKBONE:
+        opts.read_consensus.consensus.plegma_include_backbone = false;
         break;
     case OPT_ASSEMBLE_ALLELES:
         opts.assembly.enabled = true;
@@ -1442,6 +1547,9 @@ static void apply_call_option(CallOptions& opts, int c, const char* optarg,
         break;
     case OPT_HP_PRIOR_RUN:
         opts.hp_prior_run = parse<int>(optarg);
+        break;
+    case OPT_SV_PRIOR:
+        opts.sv_prior = parse<double>(optarg);
         break;
     case OPT_NO_SHARE_QUALITY:
         opts.no_share_quality = true;
@@ -1703,6 +1811,9 @@ static void check_call_options(CallOptions& opts, const Logger& logger) {
     }
     if (opts.hp_prior < 0.0 || opts.hp_prior_run < 1) {
         refuse("--hp-prior takes a value >= 0, and --hp-prior-run a run of at least 1");
+    }
+    if (opts.sv_prior < 0.0) {
+        refuse("--sv-prior takes a value >= 0");
     }
 
     if (!opts.vcf_filename.empty() && opts.genotype_snarls) {
@@ -2344,10 +2455,11 @@ static void build_read_likelihood_genotyper(ReadLikelihoodGenotyper& built, Call
         // summaries count them. The read-consensus step tests the snarls whose reads lose
         // enough under the call. The direct pass sums what each spanning read loses, up to
         // one read's say, and keeps the gaps around the bounds of as many reads as can gain
-        // the step's least gain.
-        likelihood_params.span_rank =
-            opts.read_consensus.reads_needed(-std::log(opts.min_mismap_prob));
-        likelihood_params.span_loss_cap = -std::log(opts.min_mismap_prob);
+        // the step's run-seeding gain.
+        const double clamp = -std::log(opts.min_mismap_prob);
+        likelihood_params.span_rank = opts.read_consensus.reads_needed(clamp);
+        likelihood_params.run_span_rank = opts.read_consensus.run_reads_needed(clamp);
+        likelihood_params.span_loss_cap = clamp;
         likelihood_params.span_gap_reach = opts.read_consensus.run_max_junction;
     }
 
@@ -2498,11 +2610,17 @@ static void resolve_phasing_settings(CallOptions& opts, const gbwt::GBWT* gbwt_i
         logger.error() << "--mosaic-out needs the linkage model, which needs haplotype "
                        << "enumeration (-z or -g) and reads (--gam, --gaf-reads or --gaf-base)" << endl;
     }
-    if ((!opts.graph_out.empty() || !opts.gaf_out.empty())
+    if ((!opts.graph_out.empty() || !opts.gaf_out.empty() || !opts.fasta_out.empty())
         && (opts.linkage_weight <= 0.0 || !opts.phased_output)) {
         // The called paths are the strands of the phase, as the exact mosaic rebuilds them.
-        logger.error() << "--graph-out and --gaf-out need the phase the linkage model gives each "
-                       << "site (--phased), which needs haplotype enumeration (-z or -g)" << endl;
+        logger.error() << "--graph-out, --gaf-out and --fasta-out need the phase the linkage model "
+                       << "gives each site (--phased), which needs haplotype enumeration (-z or -g)"
+                       << endl;
+    }
+    if (!opts.fasta_out.empty() && !ofstream(opts.fasta_out, std::ios::app)) {
+        // Like the marks, the FASTA is written once the call finishes, so a path that cannot be
+        // written must stop the run before it starts.
+        logger.error() << "cannot write --fasta-out to " << opts.fasta_out << endl;
     }
     if (!opts.gaf_out.empty() && opts.reads.gaf.empty()) {
         logger.error() << "--gaf-out needs --gaf-reads, whose records it writes" << endl;
@@ -2528,6 +2646,29 @@ static void resolve_phasing_settings(CallOptions& opts, const gbwt::GBWT* gbwt_i
     }
     if (opts.read_consensus.enabled && opts.read_consensus.min_gain <= 0.0) {
         logger.error() << "--consensus-min-gain must be more than 0" << endl;
+    }
+    if (opts.read_consensus.enabled
+        && (!std::isfinite(opts.read_consensus.run_min_gain)
+            || opts.read_consensus.run_min_gain <= 0.0)) {
+        logger.error() << "--consensus-run-min-gain must be more than 0" << endl;
+    }
+    if (opts.read_consensus.consensus.method == ConsensusMethod::plegma && !have_plegma()) {
+        logger.error() << "--consensus-method plegma needs a vg built with plegma "
+                       << "(make plegma=on)" << endl;
+    }
+    if (!opts.read_consensus.consensus.hp_model_path.empty()) {
+        if (opts.read_consensus.consensus.method != ConsensusMethod::plegma) {
+            logger.error() << "--consensus-hp-model needs --consensus-method plegma" << endl;
+        }
+        string model_error;
+        opts.read_consensus.consensus.hp_model =
+            load_plegma_model(opts.read_consensus.consensus.hp_model_path, model_error);
+        if (!opts.read_consensus.consensus.hp_model) {
+            logger.error() << model_error << endl;
+        }
+    }
+    if (opts.read_consensus.enabled) {
+        settings.read_consensus = opts.read_consensus;
     }
     if (opts.read_consensus.enabled && !opts.phased_output) {
         // The step compares the reads of a strand with what the phase puts on it.
@@ -2896,6 +3037,7 @@ static void set_up_linkage(CallOptions& opts, const CallGraph& loaded,
             linkage_params.haplotypes = (size_t)opts.linkage_haplotypes;
             linkage_params.hp_prior = opts.hp_prior;
             linkage_params.hp_prior_run = (size_t)opts.hp_prior_run;
+            linkage_params.sv_prior = opts.sv_prior;
             collector.reset(new LinkageCollector(linkage_params, hap_index.size()));
             settings.linkage = collector.get();
             settings.gbwt = loaded.gbwt_index;
@@ -2912,11 +3054,13 @@ static void set_up_linkage(CallOptions& opts, const CallGraph& loaded,
                 .patch_gaps = opts.mosaic_patch_gaps,
                 .keep_nested = opts.mosaic_keep_nested,
                 .connect_unexplained = opts.mosaic_connect_unexplained,
-                .called_paths = !opts.graph_out.empty() || !opts.gaf_out.empty(),
+                .called_paths = !opts.graph_out.empty() || !opts.gaf_out.empty()
+                                || !opts.fasta_out.empty(),
             };
             settings.graph_out = multipass::GraphOutParams{
                 .graph_path = opts.graph_out,
                 .gaf_path = opts.gaf_out,
+                .fasta_path = opts.fasta_out,
                 .split = opts.graph_out_split,
                 .compress = !opts.graph_out_uncompressed,
                 .reads_gaf = opts.reads.gaf,
@@ -2927,6 +3071,41 @@ static void set_up_linkage(CallOptions& opts, const CallGraph& loaded,
                           << loaded.gbwt_index->sequences() << " GBWT sequences" << endl;
         }
     }
+}
+
+/**
+ * Estimate the sample's read coverage of a diploid region from `reads`, for a call not given
+ * --base-coverage. Return nothing where too few reference positions have reads (see
+ * `multipass::estimate_coverage`). With --progress, report the estimate.
+ */
+static optional<double> estimate_base_coverage(const CallOptions& opts, const CallGraph& loaded,
+                                               const ReferenceSelection& refs,
+                                               const SiteReadSource& reads,
+                                               const optional<PloidyRegions>& ploidy_regions) {
+    // The fragments of a gRef are alleles few samples carry, not the reference.
+    vector<string> names;
+    std::ranges::copy_if(opts.ref_paths, std::back_inserter(names), [](const string& name) {
+        return !GrefCover::is_gref_fragment(name);
+    });
+    const multipass::CoverageEstimate estimate = multipass::estimate_coverage(
+        *dynamic_cast<const PathPositionHandleGraph*>(loaded.graph), reads, names,
+        multipass::ReferencePathTable(opts.ref_paths, opts.ref_path_offsets,
+                                      refs.ref_path_ploidies),
+        ploidy_regions.has_value() ? &*ploidy_regions : nullptr);
+    if (opts.show_progress) {
+        // Format the line in its own stream, so that the precision stays off `cerr`.
+        std::ostringstream line;
+        line << "[vg call] base coverage: ";
+        if (estimate.coverage > 0) {
+            line << std::fixed << std::setprecision(1) << estimate.coverage << "x, the median of ";
+        } else {
+            line << "not estimated, from ";
+        }
+        line << estimate.covered << " positions with reads of " << estimate.sampled
+             << " diploid reference positions sampled";
+        cerr << line.str() << endl;
+    }
+    return estimate.coverage > 0 ? optional<double>(estimate.coverage) : std::nullopt;
 }
 
 int main_call(int argc, char** argv) {
@@ -3227,6 +3406,26 @@ int main_call(int argc, char** argv) {
         opts.max_snarl_edges_opt = (opts.read_likelihood && gbwt_enumeration) ? 0 : 10000;
     }
     multipass_settings.max_snarl_edges = opts.max_snarl_edges_opt;
+    if (opts.read_consensus.enabled) {
+        if (opts.preset == "hifi" && !opts.is_explicit("consensus-hp-min-run")) {
+            opts.read_consensus.consensus.homopolymer_min_run = 0;
+            opts.read_consensus.consensus.keep_homopolymer_lengths = false;
+        }
+        if (!opts.is_explicit("consensus-method") && have_plegma()) {
+            opts.read_consensus.consensus.method = ConsensusMethod::plegma;
+        }
+        if (opts.read_consensus.consensus.method == ConsensusMethod::plegma) {
+            if (!opts.is_explicit("consensus-max-reads")) {
+                opts.read_consensus.consensus.max_reads = 64;
+            }
+            if (!opts.is_explicit("consensus-min-gain")) {
+                opts.read_consensus.min_gain = (opts.preset == "hifi") ? 4.0 : 5.0;
+            }
+            if (opts.preset == "hifi" && !opts.is_explicit("consensus-no-backbone")) {
+                opts.read_consensus.consensus.plegma_include_backbone = false;
+            }
+        }
+    }
     // Only a run with --read-likelihood has a MultiPassCaller.
     resolve_call_settings(opts, opts.read_likelihood ? &multipass_settings : nullptr);
     if (!opts.gaf_output) {
@@ -3400,12 +3599,17 @@ int main_call(int argc, char** argv) {
         if (multipass_caller != nullptr) {
             multipass_settings.read_phasing = opts.read_phasing;
             multipass_settings.read_phasing_params = opts.read_phasing_params;
+            optional<double> coverage = opts.assembly.coverage;
+            if (!coverage.has_value() && (opts.off_panel || opts.assembly.enabled)) {
+                coverage = estimate_base_coverage(opts, loaded, refs, *genotyper.read_source,
+                                                  multipass_settings.ploidy_regions);
+                multipass_settings.assembly.coverage = coverage;
+            }
             if (opts.off_panel) {
                 // The reads are counted as they are fetched, from the first site on.
                 EditCountParams count_params;
-                if (opts.assembly.coverage.value_or(0.0) > 0) {
-                    opts.off_panel_bar.scale_to_coverage(*opts.assembly.coverage,
-                                                         count_params.min_fragments);
+                if (coverage.value_or(0.0) > 0) {
+                    opts.off_panel_bar.scale_to_coverage(*coverage, count_params.min_fragments);
                 }
                 count_params.bar = &opts.off_panel_bar;
                 genotyper.read_source->count_edits(loaded.graph, count_params);
