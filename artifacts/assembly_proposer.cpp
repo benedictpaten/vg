@@ -992,6 +992,45 @@ struct AssemblyProposer::Selected {
     unordered_map<nid_t, vector<size_t>> selected_bounds;
 };
 
+ChainStep next_on_chain(const HandleGraph& graph, const handle_t& end, size_t self,
+                        const unordered_map<handle_t, size_t>& starts,
+                        const unordered_set<handle_t>& uncalled, size_t max_bases,
+                        const CrossUncalled& cross) {
+    ChainStep step;
+    auto starts_site = [&](const handle_t& node) {
+        const auto starting = starts.find(node);
+        if (starting == starts.end() || starting->second == self) {
+            return false;
+        }
+        step.next = starting->second;
+        return true;
+    };
+    size_t bases = 0;
+    bool reached = walk_to_next_site(graph, end, max_bases, starts_site, step.junction, bases);
+    while (!reached && cross && uncalled.contains(step.junction.back())) {
+        // Go on along the crossing of the site with no call.
+        const optional<UncalledCrossing> crossing = cross(step.junction.back());
+        if (!crossing || crossing->nodes.size() < 2) {
+            break;
+        }
+        for (size_t i = 1; i < crossing->nodes.size(); ++i) {
+            step.junction.push_back(crossing->nodes[i]);
+            bases += graph.get_length(step.junction.back());
+        }
+        step.crossed.push_back(crossing->record_key);
+        if (bases > max_bases) {
+            break;
+        }
+        vector<handle_t> onwards;
+        size_t more = 0;
+        reached = walk_to_next_site(graph, step.junction.back(), max_bases - bases, starts_site,
+                                    onwards, more);
+        step.junction.insert(step.junction.end(), onwards.begin() + 1, onwards.end());
+        bases += more - graph.get_length(onwards.front());
+    }
+    return step;
+}
+
 optional<SiteRun> chain_run(const HandleGraph& graph, const vector<handle_t>& ends,
                             const unordered_map<handle_t, size_t>& starts,
                             const unordered_set<handle_t>& uncalled,
@@ -1007,50 +1046,19 @@ optional<SiteRun> chain_run(const HandleGraph& graph, const vector<handle_t>& en
         SiteRun hops;
         size_t at = from;
         while (hops.members.size() <= starts.size()) {
-            vector<handle_t> nodes;
-            size_t bases = 0;
-            size_t found = at;
-            auto starts_site = [&](const handle_t& node) {
-                const auto starting = starts.find(node);
-                if (starting == starts.end() || starting->second == at) {
-                    return false;
-                }
-                found = starting->second;
-                return true;
-            };
-            bool reached = walk_to_next_site(graph, ends[at], max_bases, starts_site, nodes, bases);
-            vector<size_t> crossed;
-            while (!reached && cross && bases <= max_bases && uncalled.contains(nodes.back())) {
-                // Go on along the crossing of the site with no call.
-                const optional<UncalledCrossing> crossing = cross(nodes.back());
-                if (!crossing || crossing->nodes.size() < 2) {
-                    break;
-                }
-                for (size_t i = 1; i < crossing->nodes.size(); ++i) {
-                    nodes.push_back(crossing->nodes[i]);
-                    bases += graph.get_length(nodes.back());
-                }
-                crossed.push_back(crossing->record_key);
-                if (bases > max_bases) {
-                    break;
-                }
-                vector<handle_t> onwards;
-                size_t more = 0;
-                reached = walk_to_next_site(graph, nodes.back(), max_bases - bases, starts_site,
-                                            onwards, more);
-                nodes.insert(nodes.end(), onwards.begin() + 1, onwards.end());
-                bases += more - graph.get_length(onwards.front());
-            }
-            if (!reached) {
+            ChainStep step = next_on_chain(graph, ends[at], at, starts, uncalled, max_bases, cross);
+            vector<handle_t>& nodes = step.junction;
+            if (!step.next) {
                 stopped_uncalled = stopped_uncalled || uncalled.contains(nodes.back());
                 break;
             }
+            const size_t found = *step.next;
             if (!window.contains(graph.get_id(nodes.back()))) {
                 break;
             }
             hops.junctions.push_back(std::move(nodes));
             hops.members.push_back(found);
-            hops.crossed.insert(hops.crossed.end(), crossed.begin(), crossed.end());
+            hops.crossed.insert(hops.crossed.end(), step.crossed.begin(), step.crossed.end());
             if (wanted.contains(found)) {
                 followed.insert(found);
                 onward[from] = std::move(hops);
@@ -1290,6 +1298,59 @@ AssemblyProposer::Selection AssemblyProposer::select(const Parts& parts,
     return selection;
 }
 
+/// Return the crossing of `site`, a top-level site with no call, that the strands are written
+/// with: the reference path's, which `walk_on` follows where a strand has no walk. Return nothing
+/// where the path does not cross the site the way its chain reads it, or takes more than
+/// `max_bases` bases to.
+static optional<UncalledCrossing> cross_uncalled(const PathPositionHandleGraph& graph,
+                                                 const EditSnarlDecompositionOverlay& decomposition,
+                                                 const StagedSite& site, size_t max_bases) {
+    if (site.reference.no_reference || !graph.has_path(site.reference.path_name)) {
+        return std::nullopt;
+    }
+    const path_handle_t path = graph.get_path_handle(site.reference.path_name);
+    const handle_t start = decomposition.get_site_start(site.net);
+    const handle_t end = decomposition.get_site_end(site.net);
+    optional<step_handle_t> on_path;
+    graph.for_each_step_on_handle(start, [&](const step_handle_t& step) {
+        if (graph.get_path_handle_of_step(step) == path) {
+            on_path = step;
+            return false;
+        }
+        return true;
+    });
+    if (!on_path) {
+        return std::nullopt;
+    }
+    const bool along = graph.get_handle_of_step(*on_path) == start;
+    UncalledCrossing crossing{.nodes = {start}, .record_key = site.record_key};
+    size_t bases = graph.get_length(start);
+    step_handle_t step = *on_path;
+    while (crossing.nodes.back() != end) {
+        if (bases > max_bases
+            || (along ? !graph.has_next_step(step) : !graph.has_previous_step(step))) {
+            return std::nullopt;
+        }
+        step = along ? graph.get_next_step(step) : graph.get_previous_step(step);
+        const handle_t node = graph.get_handle_of_step(step);
+        crossing.nodes.push_back(along ? node : graph.flip(node));
+        bases += graph.get_length(node);
+    }
+    return crossing;
+}
+
+/// Return `cross_uncalled` for the sites of `uncalled`, by their start bounds.
+static CrossUncalled crossing_of(const PathPositionHandleGraph& graph,
+                                 const EditSnarlDecompositionOverlay& decomposition,
+                                 const unordered_map<handle_t, const StagedSite*>& uncalled) {
+    return [&](const handle_t& start) -> optional<UncalledCrossing> {
+        const auto found = uncalled.find(start);
+        return found == uncalled.end()
+                   ? std::nullopt
+                   : cross_uncalled(graph, decomposition, *found->second, flank_bases);
+    };
+}
+
 vector<vector<StagedSite*>> AssemblyProposer::copy_deficit_runs(
         const Parts& parts, const AlleleSplicer& splicer,
         const vector<StagedSite*>& top_level) const {
@@ -1306,8 +1367,6 @@ vector<vector<StagedSite*>> AssemblyProposer::copy_deficit_runs(
         return {};
     }
     const PathPositionHandleGraph& graph = *parts.graph;
-    // The bases of each site's called walks, the mean of the strands', without its end bound,
-    // which the next site or junction has. A site no strand has a walk across has none.
     auto for_each_walk = [&](const StagedSite& site, const function<void(const Traversal&)>& visit) {
         for (int strand = 0; strand < 2; ++strand) {
             Traversal walk;
@@ -1317,7 +1376,34 @@ vector<vector<StagedSite*>> AssemblyProposer::copy_deficit_runs(
             }
         }
     };
+    // The next site of each site's chain, across the junction between them and any site with no
+    // call that the strands are written across.
+    unordered_map<handle_t, size_t> starts;
+    for (size_t t = 0; t < top_level.size(); ++t) {
+        starts[parts.sites->get_site_start(top_level[t]->net)] = t;
+    }
+    unordered_set<handle_t> uncalled;
+    unordered_map<handle_t, const StagedSite*> uncalled_sites;
+    parts.staged_sites->for_each([&](const StagedSite& site) {
+        if (site.placement.level == 0 && !parts.sites->is_edit(site.net)) {
+            const handle_t start = parts.sites->get_site_start(site.net);
+            if (!starts.contains(start)) {
+                uncalled.insert(start);
+                uncalled_sites.emplace(start, &site);
+            }
+        }
+    });
+    const CrossUncalled cross = crossing_of(graph, *parts.sites, uncalled_sites);
+    auto step_from = [&](size_t t) {
+        return next_on_chain(graph, parts.sites->get_site_end(top_level[t]->net), t, starts,
+                             uncalled, flank_bases, cross);
+    };
+    // The bases of each site's called walks, the mean of the strands', without its end bound, and
+    // whether a strand has a walk across it; and with them those of the junction after it, without
+    // the next site's start bound, so that each base of the strands is counted once.
     vector<double> lengths(top_level.size(), 0.0);
+    vector<char> walked(top_level.size(), 0);
+    vector<size_t> next(top_level.size(), SIZE_MAX);
 #pragma omp parallel for schedule(dynamic, 256)
     for (size_t t = 0; t < top_level.size(); ++t) {
         size_t walks = 0;
@@ -1328,46 +1414,19 @@ vector<vector<StagedSite*>> AssemblyProposer::copy_deficit_runs(
             }
         });
         lengths[t] /= (double)std::max<size_t>(walks, 1);
-    }
-    // The next site of each site's chain. Sites with no call are passed over.
-    unordered_map<handle_t, size_t> starts;
-    for (size_t t = 0; t < top_level.size(); ++t) {
-        starts[parts.sites->get_site_start(top_level[t]->net)] = t;
-    }
-    unordered_map<handle_t, handle_t> uncalled;
-    parts.staged_sites->for_each([&](const StagedSite& site) {
-        if (site.placement.level == 0 && !parts.sites->is_edit(site.net)) {
-            const handle_t start = parts.sites->get_site_start(site.net);
-            if (!starts.contains(start)) {
-                uncalled.emplace(start, parts.sites->get_site_end(site.net));
+        walked[t] = walks > 0;
+        const ChainStep step = step_from(t);
+        if (step.next) {
+            next[t] = *step.next;
+            for (size_t i = 0; i + 1 < step.junction.size(); ++i) {
+                lengths[t] += (double)graph.get_length(step.junction[i]);
             }
         }
-    });
-    vector<size_t> next(top_level.size(), SIZE_MAX);
+    }
     vector<char> followed(top_level.size(), 0);
-    for (size_t t = 0; t < top_level.size(); ++t) {
-        handle_t from = parts.sites->get_site_end(top_level[t]->net);
-        for (size_t passed = 0; passed <= uncalled.size(); ++passed) {
-            vector<handle_t> nodes;
-            size_t bases = 0;
-            size_t found = t;
-            if (walk_to_next_site(graph, from, flank_bases, [&](const handle_t& node) {
-                    const auto starting = starts.find(node);
-                    if (starting == starts.end() || starting->second == t) {
-                        return false;
-                    }
-                    found = starting->second;
-                    return true;
-                }, nodes, bases)) {
-                next[t] = found;
-                followed[found] = 1;
-                break;
-            }
-            const auto over = uncalled.find(nodes.back());
-            if (over == uncalled.end()) {
-                break;
-            }
-            from = over->second;
+    for (const size_t t : next) {
+        if (t != SIZE_MAX) {
+            followed[t] = 1;
         }
     }
     // Each chain's sites in blocks of `block_bases` bases or a little more, or of one long site.
@@ -1410,7 +1469,7 @@ vector<vector<StagedSite*>> AssemblyProposer::copy_deficit_runs(
         }
         chains.push_back(std::move(chain));
     }
-    // The block of each node of the called walks of the blocks `from` to before `to`: the first
+    // The block of each node of the called walks and junctions of the blocks `from` to before `to`: the first
     // it is in.
     auto nodes_of = [&](const Chain& chain, size_t from, size_t to) {
         unordered_map<nid_t, size_t> block_of;
@@ -1421,6 +1480,12 @@ vector<vector<StagedSite*>> AssemblyProposer::copy_deficit_runs(
                         block_of.emplace(graph.get_id(walk[i]), b);
                     }
                 });
+                if (next[chain.sites[s]] != SIZE_MAX) {
+                    const ChainStep step = step_from(chain.sites[s]);
+                    for (size_t i = 0; i + 1 < step.junction.size(); ++i) {
+                        block_of.emplace(graph.get_id(step.junction[i]), b);
+                    }
+                }
             }
         }
         return block_of;
@@ -1543,30 +1608,34 @@ vector<vector<StagedSite*>> AssemblyProposer::copy_deficit_runs(
         }
         for (const auto& [first, last] : copy_runs(chain.blocks, stretches, links, rule)) {
             cerr << "[vg call] assembly: copy deficit run " << describe(first, last) << endl;
-            // The first and the last site that each strand crosses, and between them one after
-            // every half flank of bases at the most, where a site is no longer than that.
+            // The first and the last site that a strand crosses, and between them each site that
+            // the next one is more than half a flank of bases after the one taken before it.
             vector<StagedSite*> members;
-            const size_t end = chain.starts[last + 1];
+            size_t before = SIZE_MAX;
             double since = 0.0;
-            for (size_t s = chain.starts[first]; s < end; ++s) {
-                if (lengths[chain.sites[s]] <= 0.0) {
+            for (size_t s = chain.starts[first]; s < chain.starts[last + 1]; ++s) {
+                const size_t t = chain.sites[s];
+                if (!walked[t]) {
+                    since += lengths[t];
                     continue;
                 }
-                const bool due = since + lengths[chain.sites[s]] > (double)flank_bases / 2;
-                if (members.empty() || due) {
-                    members.push_back(site_at(s));
-                    since = 0.0;
+                if (before == SIZE_MAX) {
+                    members.push_back(top_level[t]);
+                    since = lengths[t];
                 } else {
-                    since += lengths[chain.sites[s]];
-                }
-            }
-            for (size_t s = end; s-- > chain.starts[first];) {
-                if (lengths[chain.sites[s]] > 0.0) {
-                    if (members.back() != site_at(s)) {
-                        members.push_back(site_at(s));
+                    if (since > (double)flank_bases / 2 && members.back() != top_level[before]) {
+                        members.push_back(top_level[before]);
+                        since = lengths[before];
                     }
-                    break;
+                    since += lengths[t];
                 }
+                before = t;
+            }
+            if (before == SIZE_MAX) {
+                continue;
+            }
+            if (members.back() != top_level[before]) {
+                members.push_back(top_level[before]);
             }
             found.push_back(std::move(members));
         }
@@ -1606,59 +1675,6 @@ void AssemblyProposer::index_chains(const Parts& parts, const vector<StagedSite*
             }
         }
     }
-}
-
-/// Return the crossing of `site`, a top-level site with no call, that the strands are written
-/// with: the reference path's, which `walk_on` follows where a strand has no walk. Return nothing
-/// where the path does not cross the site the way its chain reads it, or takes more than
-/// `max_bases` bases to.
-static optional<UncalledCrossing> cross_uncalled(const PathPositionHandleGraph& graph,
-                                                 const EditSnarlDecompositionOverlay& decomposition,
-                                                 const StagedSite& site, size_t max_bases) {
-    if (site.reference.no_reference || !graph.has_path(site.reference.path_name)) {
-        return std::nullopt;
-    }
-    const path_handle_t path = graph.get_path_handle(site.reference.path_name);
-    const handle_t start = decomposition.get_site_start(site.net);
-    const handle_t end = decomposition.get_site_end(site.net);
-    optional<step_handle_t> on_path;
-    graph.for_each_step_on_handle(start, [&](const step_handle_t& step) {
-        if (graph.get_path_handle_of_step(step) == path) {
-            on_path = step;
-            return false;
-        }
-        return true;
-    });
-    if (!on_path) {
-        return std::nullopt;
-    }
-    const bool along = graph.get_handle_of_step(*on_path) == start;
-    UncalledCrossing crossing{.nodes = {start}, .record_key = site.record_key};
-    size_t bases = graph.get_length(start);
-    step_handle_t step = *on_path;
-    while (crossing.nodes.back() != end) {
-        if (bases > max_bases
-            || (along ? !graph.has_next_step(step) : !graph.has_previous_step(step))) {
-            return std::nullopt;
-        }
-        step = along ? graph.get_next_step(step) : graph.get_previous_step(step);
-        const handle_t node = graph.get_handle_of_step(step);
-        crossing.nodes.push_back(along ? node : graph.flip(node));
-        bases += graph.get_length(node);
-    }
-    return crossing;
-}
-
-/// Return `cross_uncalled` for the sites of `uncalled`, by their start bounds.
-static CrossUncalled crossing_of(const PathPositionHandleGraph& graph,
-                                 const EditSnarlDecompositionOverlay& decomposition,
-                                 const unordered_map<handle_t, const StagedSite*>& uncalled) {
-    return [&](const handle_t& start) -> optional<UncalledCrossing> {
-        const auto found = uncalled.find(start);
-        return found == uncalled.end()
-                   ? std::nullopt
-                   : cross_uncalled(graph, decomposition, *found->second, flank_bases);
-    };
 }
 
 optional<SiteRun> run_of(const HandleGraph& graph, const PhaseTable& phases,

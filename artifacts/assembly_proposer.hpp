@@ -349,6 +349,28 @@ struct UncalledCrossing {
 /// Return the crossing of the site with no call that starts at a node, or nothing.
 using CrossUncalled = function<optional<UncalledCrossing>(const handle_t&)>;
 
+/// What follows a site on its chain (`next_on_chain`).
+struct ChainStep {
+    /// The next site with a call, or nothing where the walk does not reach one.
+    optional<size_t> next;
+    /// The nodes from the site's end bound to the next site's start bound, or to where the walk
+    /// stopped, both included.
+    vector<handle_t> junction;
+    /// The record keys of the sites with no call that the junction crosses.
+    vector<size_t> crossed;
+};
+
+/**
+ * Walk from `end`, the end bound of the site `self`, to the next site of its chain, one of `starts`,
+ * through nodes that every walk of the chain takes (`walk_to_next_site`), over at most `max_bases`
+ * bases. Where the walk comes to a start bound in `uncalled` and `cross` gives a crossing of that
+ * site, it goes on along it.
+ */
+ChainStep next_on_chain(const HandleGraph& graph, const handle_t& end, size_t self,
+                        const unordered_map<handle_t, size_t>& starts,
+                        const unordered_set<handle_t>& uncalled, size_t max_bases,
+                        const CrossUncalled& cross = nullptr);
+
 /**
  * Return the run of top-level sites from the first of `selected` to the last, in the order of
  * their chain, with every site between them, or nothing, with `refusal` set, where there is

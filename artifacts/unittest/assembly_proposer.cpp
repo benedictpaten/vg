@@ -511,6 +511,24 @@ TEST_CASE("The selected sites of a unit make one run along their chain, with the
         REQUIRE(!chain_run(graph, ends, starts, uncalled, {0, 2}, window, 1000, why, no_crossing));
         REQUIRE(why == SpanRefusal::uncalled);
     }
+    SECTION("The junction to the next site holds every node of the chain between them") {
+        // Two sites, 1-4 and 6-9, with two nodes of chain between them.
+        bdsg::HashGraph apart;
+        for (nid_t id = 1; id <= 9; ++id) {
+            apart.create_handle("ACGT", id);
+        }
+        for (const auto& [from, to] : vector<pair<nid_t, nid_t>>{
+                 {1, 2}, {1, 3}, {2, 4}, {3, 4}, {4, 5}, {5, 6}, {6, 7}, {6, 8}, {7, 9}, {8, 9}}) {
+            apart.create_edge(apart.get_handle(from), apart.get_handle(to));
+        }
+        const unordered_map<handle_t, size_t> at{{apart.get_handle(1), 0}, {apart.get_handle(6), 1}};
+        const ChainStep step = next_on_chain(apart, apart.get_handle(4), 0, at, none, 1000);
+        REQUIRE(step.next == 1);
+        REQUIRE(step.junction == vector<handle_t>{apart.get_handle(4), apart.get_handle(5),
+                                                  apart.get_handle(6)});
+        REQUIRE(!next_on_chain(apart, apart.get_handle(9), 1, at, none, 1000).next);
+        REQUIRE(!next_on_chain(apart, apart.get_handle(4), 0, at, none, 5).next);
+    }
     SECTION("A site whose start bound is outside the unit's window keeps them apart") {
         window.erase(7);
         REQUIRE(!chain_run(graph, ends, starts, none, {0, 2}, window, 1000, why));
