@@ -151,7 +151,10 @@ struct ScaffoldOptions {
     /// land; or where that end, projected instead from a flank landing at the contig's own end by
     /// the contig's length, is (a later landing on a repeat the walk holds more copies of can
     /// project it past the other bound). At a chromosome's end, where a flank is shorter than `SCAFFOLD_SHORT_FLANK`, a
-    /// contig may run past that bound without landing. A contig that serves the site in neither
+    /// contig may run past that bound without landing. So may a contig in line that lands in one
+    /// flank and in the site and runs past the other bound, where the flank there holds a quarter
+    /// of the 31-mers of its bases past the bound: repeats leave it too few anchors to land by. A
+    /// contig that serves the site in neither
     /// way still serves a strand where it is in line and its span lies between the spans of two
     /// contigs that serve that strand, overlapping neither's (on both strands, the strand its
     /// 31-mers favour, as in 2.); a contig's span here goes no further from a flank landing at its
@@ -199,8 +202,12 @@ struct ScaffoldResult {
  *    placed on. A contig with a fixed strand serves it.
  * 3. Landings of a contig on its strand. Candidates, in each orientation: each segment of the best
  *    run of its chain against `before` alone (a start flank landing) and against `after` alone
- *    (an end flank landing), and each segment of its chain against the guide cut to the anchors
- *    inside the site, where at least `SCAFFOLD_MIN_ANCHORS` remain (a site landing). The contig
+ *    (an end flank landing), and each segment of its chain against `called` alone (a site
+ *    landing). Each of the three is taken alone so that a repeat with copies in two of them counts
+ *    alike in both. A chain being the longest, one on a copy of a repeat can hide a shorter one
+ *    where the contig does land: once the candidates have shared out the contig's bases as below,
+ *    the site candidates are sought again from the bases no flank candidate holds, and the flank
+ *    candidates from those no site candidate holds. The contig
  *    is taken in the orientation of its flank candidate with the most anchors left once all the
  *    candidates of both orientations are taken as below, each contig base landing once; where
  *    the largest flank candidates of the two orientations share contig bases (a fold-back, as an
@@ -237,7 +244,8 @@ struct ScaffoldResult {
  *    from the start of the site. A first contig that has no start flank landing and does not
  *    project to start at or before the start of the site is not cut there. A contig's cut at a
  *    bound is made by its chain against the
- *    `SCAFFOLD_NEAR_FLANK` guide bases beyond the bound: where the contig equals the guide base
+ *    `SCAFFOLD_NEAR_FLANK` guide bases beyond the bound, from the bases that land neither in the
+ *    site nor in the other flank: where the contig equals the guide base
  *    for base from an anchor of that chain to the bound, the nearest such anchor puts the cut
  *    (`bound`); otherwise the candidates are its anchors nearest the bound, one per diagonal, back
  *    to its most common diagonal; from each, the guide from the anchor to the bound is aligned

@@ -773,6 +773,40 @@ TEST_CASE("Called bases between two contigs are cut by those the first already s
     }
 }
 
+TEST_CASE("A contig that holds the site's copy of a repeat does not land in the flank's copy", "[contig_scaffold]") {
+    // The start flank ends in a repeat, and the site holds a copy of it with a base in 500 changed.
+    const string repeat = scaffold_bases(4000, 121);
+    const string before = scaffold_bases(3000, 122) + repeat;
+    const string called = scaffold_bases(2000, 123) + substituted(repeat, 500) + scaffold_bases(3000, 124);
+    const string after = scaffold_bases(3000, 125);
+    const array<optional<ScaffoldGuide>, 2> one{ScaffoldGuide{before, called, after}, nullopt};
+    // The contig starts inside the site, before the copy, and runs past its end.
+    const ScaffoldResult result =
+        scaffold_alleles(one, {{"c", called.substr(200) + after.substr(0, 1500), nullopt}}, {});
+    REQUIRE(result.flankless.empty());
+    REQUIRE(result.alleles[0]->contigs == vector<string>{"c+"});
+    REQUIRE(result.alleles[0]->bases == called);
+    REQUIRE(result.alleles[0]->contig_bases == called.size() - 200);
+}
+
+TEST_CASE("A contig in line across the site serves it where repeats leave it no anchor in one flank",
+          "[contig_scaffold]") {
+    // The start flank ends in two copies of a repeat, so none of their 31-mers is an anchor.
+    const string repeat = scaffold_bases(2000, 131);
+    const string before = scaffold_bases(3000, 132) + repeat + repeat;
+    const string called = scaffold_bases(5000, 133);
+    const string after = scaffold_bases(3000, 134);
+    const array<optional<ScaffoldGuide>, 2> one{ScaffoldGuide{before, called, after}, nullopt};
+    const string across = called + after.substr(0, 1500);
+    const ScaffoldResult result = scaffold_alleles(one, {{"c", repeat + repeat + across, nullopt}}, {});
+    REQUIRE(result.flankless.empty());
+    REQUIRE(result.alleles[0]->contigs == vector<string>{"c+"});
+    REQUIRE(result.alleles[0]->bases == called);
+    // One whose bases past the bound are not the flank's is left out.
+    const ScaffoldResult other = scaffold_alleles(one, {{"c", scaffold_bases(4000, 135) + across, nullopt}}, {});
+    REQUIRE(other.flankless == vector<string>{"c"});
+}
+
 TEST_CASE("Prefix edits are those of the whole alignment table", "[contig_scaffold]") {
     // The fewest edits of all of `x` against each prefix of `y`, by the whole table, and the
     // prefix taken: nearest `x`'s length, the shorter on a tie.

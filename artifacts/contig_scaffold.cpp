@@ -103,6 +103,19 @@ Unique unique_kmers(const string& bases) {
     return out;
 }
 
+/// Return those of `kmers` that start in none of the `held` ranges, ends included.
+Unique outside_of(const Unique& kmers, const vector<pair<int64_t, int64_t>>& held) {
+    Unique out;
+    for (size_t i = 0; i < kmers.codes.size(); ++i) {
+        const int64_t at = kmers.positions[i];
+        if (std::ranges::none_of(held, [&](const auto& range) { return at >= range.first && at <= range.second; })) {
+            out.codes.push_back(kmers.codes[i]);
+            out.positions.push_back(kmers.positions[i]);
+        }
+    }
+    return out;
+}
+
 /// Return the distinct 31-mers of `bases`, in order.
 vector<uint64_t> distinct_kmers(const string& bases) {
     vector<uint64_t> codes;
@@ -508,9 +521,10 @@ double share_in(const vector<uint64_t>& codes, const vector<uint64_t>& kmers) {
 struct ScaffoldMemo {
     /// Whether the guides' entries are made.
     bool guides_made = false;
-    /// Each strand's guide, its anchors, and those of its flanks alone.
+    /// Each strand's guide, and the anchors of its called bases and of each of its flanks, each
+    /// alone, so that a repeat with copies in two of them counts alike in both.
     array<string, 2> joined;
-    array<Unique, 2> guide_kmers;
+    array<Unique, 2> called_kmers;
     array<Unique, 2> before_kmers;
     array<Unique, 2> after_kmers;
     /// Each strand's guide near the site, where it starts on the guide, its anchors, and the
@@ -528,7 +542,7 @@ struct ScaffoldMemo {
     map<tuple<int, int64_t, int64_t>, Unique> windows;
     /// Each flank cut made (`Scaffolder::flank_cut`), by contig, orientation, strand, place and
     /// side, and the aligning it counted.
-    map<tuple<size_t, bool, int, int64_t, bool>, pair<optional<pair<int64_t, ScaffoldJunction>>, LimitCount>> flank_cuts;
+    map<tuple<size_t, bool, bool, int, int64_t, bool>, pair<optional<pair<int64_t, ScaffoldJunction>>, LimitCount>> flank_cuts;
 };
 
 /// The scaffolder at one site.
@@ -546,14 +560,14 @@ private:
     ScaffoldMemo& memo;
     /// Each strand's guide, its anchors, and those of its flanks alone (`ScaffoldMemo`).
     const array<string, 2>& joined;
-    const array<Unique, 2>& guide_kmers;
+    const array<Unique, 2>& called_kmers;
     const array<Unique, 2>& before_kmers;
     const array<Unique, 2>& after_kmers;
     /// The site's bounds on each strand's guide, as given.
     array<int64_t, 2> site_start{0, 0};
     array<int64_t, 2> site_end{0, 0};
     vector<array<optional<Placed>, 2>> placed;
-    map<tuple<size_t, bool, int, int64_t, bool>, vector<Anchor>> cut_chains;
+    map<tuple<size_t, bool, bool, int, int64_t, bool>, vector<Anchor>> cut_chains;
     ScaffoldCounters counted;
     vector<string> flankless;
 
@@ -571,7 +585,8 @@ private:
                                                         int strand, int64_t at, bool left,
                                                         ScaffoldCounters& count) const;
     char out_of_line(const Item& item, bool left, int64_t at, int strand);
-    bool flank_anchored(const Item& item, int strand) const;
+    bool flank_anchored(const Item& item, int strand);
+    bool runs_on_in_flank(const Item& item, int strand, bool left);
     void to_own_length(Item& item, int strand) const;
     Walk walk(int strand, int64_t start, int64_t end, const vector<const Item*>& items, bool first_pass);
     optional<pair<int64_t, int64_t>> pick_pair(int strand, const Item& item, bool left,
@@ -583,7 +598,7 @@ Scaffolder::Scaffolder(const array<optional<ScaffoldGuide>, 2>& guides, const ve
                        const vector<ScaffoldBoundPair>& candidates, const ScaffoldOptions& options,
                        ScaffoldMemo& memo)
     : guides(guides), contigs(contigs), candidates(candidates), options(options), memo(memo), joined(memo.joined),
-      guide_kmers(memo.guide_kmers), before_kmers(memo.before_kmers), after_kmers(memo.after_kmers),
+      called_kmers(memo.called_kmers), before_kmers(memo.before_kmers), after_kmers(memo.after_kmers),
       placed(contigs.size()) {
     if (!memo.guides_made) {
         memo.guides_made = true;
@@ -591,7 +606,7 @@ Scaffolder::Scaffolder(const array<optional<ScaffoldGuide>, 2>& guides, const ve
             if (guides[strand]) {
                 const ScaffoldGuide& guide = *guides[strand];
                 memo.joined[strand] = guide.before + guide.called + guide.after;
-                memo.guide_kmers[strand] = unique_kmers(memo.joined[strand]);
+                memo.called_kmers[strand] = unique_kmers(guide.called);
                 memo.before_kmers[strand] = unique_kmers(guide.before);
                 memo.after_kmers[strand] = unique_kmers(guide.after);
                 const size_t before = std::min(guide.before.size(), SCAFFOLD_NEAR_FLANK);
@@ -641,40 +656,41 @@ optional<pair<bool, vector<Landing>>> Scaffolder::landings(size_t contig, int st
     const int64_t start = site_start[strand], end = site_end[strand];
     // Where an anchor's 31-mer starts on the contig as given.
     auto given = [&](bool reverse, int64_t q) { return reverse ? n - q - kmer : q; };
-    vector<Landing> candidates_found;
-    for (const bool reverse : {false, true}) {
-        const Unique& contig_kmers = oriented_kmers(contig, reverse);
-        const vector<Anchor> left = best_run(chain(before_kmers[strand], contig_kmers), &counted);
-        vector<Anchor> right = best_run(chain(after_kmers[strand], contig_kmers), &counted);
-        for (Anchor& anchor : right) {
-            anchor.first += end;
-        }
-        // `best_run` counted the jumps and pieces of these chains, and the run it kept holds the
-        // same jumps again, so splitting it counts nothing.
-        for (vector<Anchor>& segment : segment_anchors(left)) {
-            candidates_found.push_back(Landing{'L', reverse, std::move(segment), {}});
-        }
-        for (vector<Anchor>& segment : segment_anchors(right)) {
-            candidates_found.push_back(Landing{'R', reverse, std::move(segment), {}});
-        }
-        for (const vector<Anchor>& segment :
-             segment_anchors(chain(guide_kmers[strand], contig_kmers), &counted)) {
-            vector<Anchor> inside;
-            for (const Anchor& anchor : segment) {
-                if (int64_t(anchor.first) >= start && int64_t(anchor.first) < end) {
-                    inside.push_back(anchor);
+    // The contig's candidates, in both orientations: site landings from its bases outside the
+    // ranges `flanks_hold`, and flank landings from those outside the ranges `site_holds`.
+    auto candidates = [&](const vector<pair<int64_t, int64_t>>& flanks_hold,
+                          const vector<pair<int64_t, int64_t>>& site_holds, ScaffoldCounters* count) {
+        vector<Landing> out;
+        auto add = [&](char kind, bool reverse, int64_t offset, vector<vector<Anchor>> found) {
+            for (vector<Anchor>& segment : found) {
+                Landing landing{kind, reverse, std::move(segment), {}};
+                for (Anchor& anchor : landing.anchors) {
+                    anchor.first += offset;
+                    landing.at.push_back(given(reverse, anchor.second));
                 }
+                out.push_back(std::move(landing));
             }
-            if (inside.size() >= SCAFFOLD_MIN_ANCHORS) {
-                candidates_found.push_back(Landing{'S', reverse, std::move(inside), {}});
-            }
+        };
+        for (const bool reverse : {false, true}) {
+            const Unique& all = oriented_kmers(contig, reverse);
+            // Those of its anchors outside `held`, whose ranges are on the contig as given.
+            auto outside = [&](vector<pair<int64_t, int64_t>> held) {
+                if (reverse) {
+                    for (auto& [low, high] : held) {
+                        std::tie(low, high) = make_pair(given(true, high), given(true, low));
+                    }
+                }
+                return outside_of(all, held);
+            };
+            const Unique for_flanks = outside(site_holds);
+            // `best_run` counts the jumps and pieces of these chains, and the run it keeps holds
+            // the same jumps again, so splitting it counts nothing.
+            add('L', reverse, 0, segment_anchors(best_run(chain(before_kmers[strand], for_flanks), count)));
+            add('R', reverse, end, segment_anchors(best_run(chain(after_kmers[strand], for_flanks), count)));
+            add('S', reverse, start, segment_anchors(chain(called_kmers[strand], outside(flanks_hold)), count));
         }
-    }
-    for (Landing& found : candidates_found) {
-        for (const Anchor& anchor : found.anchors) {
-            found.at.push_back(given(found.reverse, anchor.second));
-        }
-    }
+        return out;
+    };
     // Each contig base lands once: a candidate overlapping a landing taken on the contig loses its
     // anchors on the shared bases, or takes them, by the anchors each has there. Pieces set aside
     // are counted where `count` is set.
@@ -758,6 +774,19 @@ optional<pair<bool, vector<Landing>>> Scaffolder::landings(size_t contig, int st
         }
         return taken;
     };
+    // Each candidate is of the longest chain against the site or a flank, and a repeat with a copy
+    // in both can put the longest chain against one of them on contig bases that land in the other
+    // with more anchors, hiding a shorter chain that is where the contig does land. So once the
+    // candidates have shared out the contig's bases, the site's are sought again from the bases
+    // the flanks do not hold, and the flanks' from those the site does not.
+    vector<Landing> candidates_found = candidates({}, {}, &counted);
+    vector<pair<int64_t, int64_t>> flanks_hold, site_holds;
+    for (const Landing& landing : resolve(candidates_found, false)) {
+        (landing.kind == 'S' ? site_holds : flanks_hold).push_back(range_of(landing));
+    }
+    if (!flanks_hold.empty() && !site_holds.empty()) {
+        candidates_found = candidates(flanks_hold, site_holds, nullptr);
+    }
     // The orientation: that of the largest flank candidate; where the largest of the two
     // orientations share contig bases, that of the flank candidates or of the placement, as below.
     // A flank candidate counts by what is left of it once every candidate of both orientations
@@ -923,7 +952,31 @@ optional<pair<bool, vector<Landing>>> Scaffolder::landings(size_t contig, int st
     return make_pair(reverse, std::move(kept));
 }
 
-bool Scaffolder::flank_anchored(const Item& item, int strand) const {
+bool Scaffolder::runs_on_in_flank(const Item& item, int strand, bool left) {
+    // The contig's bases past the bound, placed by its landing nearest the bound, no more than the
+    // flank holds.
+    const string& bases = oriented(item.contig, item.reverse);
+    const int64_t n = bases.size();
+    const string& flank = left ? guides[strand]->before : guides[strand]->after;
+    const int64_t size = flank.size();
+    int64_t from = 0, to = n;
+    if (left) {
+        const Anchor& nearest = item.landings.front().anchors.front();
+        to = std::min<int64_t>(n, int64_t(nearest.second) - (int64_t(nearest.first) - site_start[strand]));
+        from = std::max<int64_t>(0, to - size);
+    } else {
+        const Anchor& nearest = item.landings.back().anchors.back();
+        from = std::max<int64_t>(0, int64_t(nearest.second) + (site_end[strand] - int64_t(nearest.first)));
+        to = std::min<int64_t>(n, from + size);
+    }
+    if (from >= to) {
+        return false;
+    }
+    const vector<uint64_t> beyond = distinct_kmers(bases.substr(from, to - from));
+    return beyond.size() >= SCAFFOLD_MIN_ANCHORS && 4 * hits_of(beyond, distinct_kmers(flank)) >= beyond.size();
+}
+
+bool Scaffolder::flank_anchored(const Item& item, int strand) {
     // Landings hold at least `SCAFFOLD_MIN_ANCHORS` anchors (`segment_anchors`); only those in
     // the orientation the contig is taken in count.
     bool start_flank = false;
@@ -952,6 +1005,12 @@ bool Scaffolder::flank_anchored(const Item& item, int strand) const {
     // so), and the mirror image.
     const int64_t head_end = item.head_end.value_or(item.projected_end);
     const int64_t tail_start = item.tail_start.value_or(item.projected_start);
+    // Or a contig in line across the site whose bases past the other bound are that flank's, though
+    // repeats leave it too few 31-mers unique in both to land by.
+    const bool lands_inside = std::ranges::any_of(item.landings, [](const Landing& one) { return one.kind == 'S'; });
+    if (item.in_line && lands_inside && start_flank != end_flank && runs_on_in_flank(item, strand, end_flank)) {
+        return true;
+    }
     return (reaches_start && reaches_end)
            || (start_flank && item.projected_end > start && item.projected_end < end + landing)
            || (end_flank && item.projected_start < end && item.projected_start > start - landing)
@@ -1083,7 +1142,7 @@ optional<Item> Scaffolder::make_item(size_t contig, int strand) {
 }
 
 const vector<Anchor>& Scaffolder::cut_chain(const Item& item, int strand, int64_t at, bool left) {
-    const auto key = make_tuple(item.contig, item.reverse, strand, at, left);
+    const auto key = make_tuple(item.contig, item.reverse, item.landings.empty(), strand, at, left);
     auto found = cut_chains.find(key);
     if (found == cut_chains.end()) {
         const string& guide = joined[strand];
@@ -1093,7 +1152,18 @@ const vector<Anchor>& Scaffolder::cut_chain(const Item& item, int strand, int64_
         if (window == memo.windows.end()) {
             window = memo.windows.try_emplace(make_tuple(strand, from, to), unique_kmers(guide.substr(from, to - from))).first;
         }
-        vector<Anchor> anchors = best_run(chain(window->second, oriented_kmers(item.contig, item.reverse)), &counted);
+        // From the bases that land nowhere else: a copy the contig holds of a repeat beyond the
+        // bound, where the contig lands in the site or the other flank, is not where it is cut.
+        vector<pair<int64_t, int64_t>> held;
+        for (const Landing& landing : item.landings) {
+            if (landing.kind != (left ? 'L' : 'R')) {
+                const auto [low, high] = std::ranges::minmax(landing.anchors, {}, &Anchor::second);
+                held.emplace_back(low.second, high.second);
+            }
+        }
+        const Unique& all = oriented_kmers(item.contig, item.reverse);
+        vector<Anchor> anchors = best_run(held.empty() ? chain(window->second, all)
+                                                       : chain(window->second, outside_of(all, held)), &counted);
         // A chain that reaches the end of a guide window cut at the near flank.
         const int64_t kmer = SCAFFOLD_KMER;
         if (!anchors.empty()
@@ -1144,7 +1214,7 @@ optional<pair<int64_t, ScaffoldJunction>> Scaffolder::item_flank_cut(const Item&
                                                                      bool left, ScaffoldCounters& counts) {
     // The chain counts what it finds once per scaffold, as before; the cut depends only on it.
     const vector<Anchor>& anchors = cut_chain(item, strand, at, left);
-    const auto key = make_tuple(item.contig, item.reverse, strand, at, left);
+    const auto key = make_tuple(item.contig, item.reverse, item.landings.empty(), strand, at, left);
     auto found = memo.flank_cuts.find(key);
     if (found == memo.flank_cuts.end()) {
         ScaffoldCounters aligned;
