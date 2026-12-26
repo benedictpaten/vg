@@ -285,7 +285,8 @@ void ReadPhaser::phase(
 void ReadPhaser::report() const {
     const ReadPhasingCounters& c = counters;
     cerr << "[vg call] read phasing: " << c.sites << " het sites, " << c.reliable
-         << " reliable, " << c.chains << " blocks, " << c.breaks << " chain breaks ("
+         << " reliable, " << c.chains << " blocks, " << c.bridge_sites
+         << " less reliable sites bridging breaks, " << c.breaks << " chain breaks ("
          << c.breaks_no_reads << " with no spanning read), " << c.hung
          << " sites hung off the chain (" << c.hung_no_reads << " with no read), " << c.flipped
          << " re-phased against the panel, " << c.strands_rederived

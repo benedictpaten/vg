@@ -154,6 +154,7 @@ double strand_likelihood(double q, double c) {
 void add_phase_set_counters(const ReadPhasingCounters& from, ReadPhasingCounters& into) {
     into.chains += from.chains;
     into.reliable += from.reliable;
+    into.bridge_sites += from.bridge_sites;
     into.breaks += from.breaks;
     into.breaks_no_reads += from.breaks_no_reads;
     into.hung += from.hung;
@@ -303,7 +304,8 @@ private:
     /// For each site, whether `flip` has been decided.
     vector<char> decided;
 
-    /// The phase chain: the reliable sites not removed for low coherence, in increasing order.
+    /// The phase chain: the reliable sites and those that bridge its breaks, less the ones removed
+    /// for low coherence, in increasing order.
     vector<size_t> chain;
     /// Every other site, in increasing order.
     vector<size_t> unchained;
@@ -323,7 +325,22 @@ private:
     size_t rounds = 0;
 
     const PhaseSite& site(size_t t) const { return first[t]; }
+    /// Return whether site `t` may be in the phase chain wherever it is, and not only to bridge a
+    /// break.
+    bool reliable(size_t t) const {
+        return (site(t).reliability >= params.reliability || site(t).assembled)
+               && site(t).gives_strands;
+    }
 
+    /// Add to the phase chain, at each of its breaks, the less reliable sites that reads carry the
+    /// strands across it by.
+    ///
+    /// Going from the piece before the break to the one after, a site joins the bridge if the reads
+    /// it shares with the sites before it say which way round it is with `break_threshold` or more.
+    /// A site whose alleles are not the strands', as where reads of another copy of a repeat make a
+    /// het, gets no such vote and is passed over, however well such sites agree with each other.
+    /// The bridge is used only if it reaches the first site after the break as surely.
+    void bridge_breaks();
     /// Build the phase chain and decide its sites' flips, through every round of the coherence
     /// stage.
     void phase_chain();
@@ -336,9 +353,10 @@ private:
     /// Return whether chain sites `before` and `after`, either side of the break before
     /// chain[b_start], are turned against each other relative to the sites either side of it.
     bool turned(size_t before, size_t after, size_t b_start) const;
-    /// Return the sum of the links across break `b` between nearby sites of the pieces either side
-    /// of it, each referred back to the sites either side of the break.
-    double read_relink(size_t b) const;
+    /// Return the sum of the links across break `b` between the last sites before it, from
+    /// chain[stretch_start] on, and the first of the later piece, each referred back to the sites
+    /// either side of the break.
+    double read_relink(size_t b, size_t stretch_start) const;
     /// Return the nearest sites the panel orders either side of break `b`, the one before it at or
     /// after chain[stretch_start] and the one after it in the later piece, if there are both.
     std::optional<std::pair<size_t, size_t>> panel_pair(size_t b, size_t stretch_start) const;
@@ -400,8 +418,7 @@ PhaseSetPhaser::PhaseSetPhaser(const PhaseSite* first_site, size_t site_count,
     // rest of the chain, and `keep_panel_order` takes the panel's order only from sites the panel
     // orders.
     for (size_t t = 0; t < n; ++t) {
-        if ((site(t).reliability >= params.reliability || site(t).assembled)
-            && site(t).gives_strands) {
+        if (reliable(t)) {
             chain.push_back(t);
         } else {
             unchained.push_back(t);
@@ -436,6 +453,7 @@ void PhaseSetPhaser::phase(const PanelErrorModel& errors) {
     panel = errors;
     ++result.counters.chains;
     result.counters.reliable += chain.size();
+    bridge_breaks();
     result.chain_state.assign(n, PhaseSite::OFF_CHAIN);
     for (const size_t t : chain) {
         result.chain_state[t] = PhaseSite::ON_CHAIN;
@@ -467,6 +485,48 @@ void PhaseSetPhaser::phase(const PanelErrorModel& errors) {
             ++result.counters.flipped;
         }
     }
+}
+
+void PhaseSetPhaser::bridge_breaks() {
+    if (chain.empty()) {
+        return;
+    }
+    link_pieces();
+    vector<size_t> bridged;
+    for (size_t b = 0; b + 2 < bounds.size(); ++b) {
+        const size_t end = bounds[b + 1];
+        bridged.insert(bridged.end(), chain.begin() + bounds[b], chain.begin() + end);
+        // The sites reads carry the strands from: the last of the piece, then the bridge's own.
+        const size_t from = max(bounds[b], end - min(end, params.relink));
+        vector<size_t> voters(chain.begin() + from, chain.begin() + end);
+        vector<size_t> bridge;
+        auto vote_on = [&](size_t t) {
+            FlipVote vote;
+            add_read_votes(t, voters, vote);
+            return vote;
+        };
+        for (size_t t = chain[end - 1] + 1; t < chain[end]; ++t) {
+            if (!site(t).gives_strands) {
+                continue;
+            }
+            if (const FlipVote vote = vote_on(t); std::fabs(vote.total) >= params.break_threshold) {
+                flip[t] = vote.flip();
+                bridge.push_back(t);
+                voters.push_back(t);
+                if (voters.size() > params.relink) {
+                    voters.erase(voters.begin());
+                }
+            }
+        }
+        if (std::fabs(vote_on(chain[end]).total) >= params.break_threshold) {
+            bridged.insert(bridged.end(), bridge.begin(), bridge.end());
+        }
+    }
+    bridged.insert(bridged.end(), chain.begin() + bounds[bounds.size() - 2], chain.end());
+    result.counters.bridge_sites += bridged.size() - chain.size();
+    chain.swap(bridged);
+    std::erase_if(unchained, [&](size_t t) { return std::ranges::binary_search(chain, t); });
+    std::ranges::fill(flip, 0);
 }
 
 void PhaseSetPhaser::phase_chain() {
@@ -525,12 +585,12 @@ bool PhaseSetPhaser::turned(size_t before, size_t after, size_t b_start) const {
     return (flip[before] ^ flip[chain[b_start - 1]]) ^ (flip[after] ^ flip[chain[b_start]]);
 }
 
-double PhaseSetPhaser::read_relink(size_t b) const {
-    // Piece A is chain[bounds[b], b_start) and piece B chain[b_start, b_end).
+double PhaseSetPhaser::read_relink(size_t b, size_t stretch_start) const {
+    // The later piece is chain[b_start, b_end).
     const size_t b_start = bounds[b + 1];
     const size_t b_end = bounds[b + 2];
     const size_t a_first = b_start > params.relink ? b_start - params.relink : 0;
-    const size_t a_lo = max(bounds[b], a_first);
+    const size_t a_lo = max(stretch_start, a_first);
     const size_t b_hi = min(b_end, b_start + params.relink);
     double total = 0.0;
     for (size_t i = a_lo; i < b_start; ++i) {
@@ -559,7 +619,7 @@ void PhaseSetPhaser::relink_pieces() {
     size_t stretch_start = 0;
     for (size_t b = 0; b + 2 < bounds.size(); ++b) {
         const size_t b_start = bounds[b + 1];
-        const double reads = read_relink(b);
+        const double reads = read_relink(b, stretch_start);
         breaks_no_reads += reads == 0.0 ? 1 : 0;
         double total = reads;
         // The panel votes for the order it gives its nearest sites either side of the break.
@@ -816,11 +876,18 @@ vector<size_t> PhaseSetPhaser::hang_unchained() {
     for (size_t t : unchained) {
         // The phase-chain sites before `t` are chain[0, split) and those after it
         // chain[split, end), since `chain` is sorted and does not hold `t`. The nearest on each
-        // side vote, so that a site near an end of the chain still hears from both sides.
+        // side vote, so that a site near an end of the chain still hears from both sides. Sites
+        // that bridge a break vote with the reliable ones and do not take their places.
         const size_t split = std::ranges::lower_bound(chain, t) - chain.begin();
-        const size_t lo = split > per_side ? split - per_side : 0;
-        const vector<size_t> voters(chain.begin() + lo,
-                                    chain.begin() + min(chain.size(), split + per_side));
+        size_t lo = split;
+        for (size_t taken = 0; lo > 0 && taken < per_side; --lo) {
+            taken += reliable(chain[lo - 1]);
+        }
+        size_t hi = split;
+        for (size_t taken = 0; hi < chain.size() && taken < per_side; ++hi) {
+            taken += reliable(chain[hi]);
+        }
+        const vector<size_t> voters(chain.begin() + lo, chain.begin() + hi);
         FlipVote vote;
         add_read_votes(t, voters, vote);
         const bool panel_ordered = site(t).panel_ordered;

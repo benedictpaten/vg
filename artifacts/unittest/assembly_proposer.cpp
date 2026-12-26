@@ -875,11 +875,19 @@ TEST_CASE("Read phasing joins both flanks of an assembled site through it", "[as
         REQUIRE(state == PhaseSite::ON_CHAIN);
         REQUIRE(flips == unordered_set<size_t>{4, 5});
     }
-    SECTION("any other site that unreliable stays off the chain, and the flanks are not joined") {
+    SECTION("any other site that unreliable joins them too where its reads place it surely") {
+        const auto [flips, state] = run(false);
+        REQUIRE(state == PhaseSite::ON_CHAIN);
+        REQUIRE(flips == unordered_set<size_t>{4, 5});
+    }
+    SECTION("the flanks are not joined through a site with too few reads at one end") {
+        std::erase_if(at_site, [](const auto& read) { return read.first >= 105; });
+        const double reliability = rebuilt.reliability;
+        rebuilt = site(3, 300, at_site);
+        rebuilt.reliability = reliability;
         const auto [flips, state] = run(false);
         REQUIRE(state == PhaseSite::OFF_CHAIN);
-        REQUIRE(flips.count(4) == 0);
-        REQUIRE(flips.count(5) == 0);
+        REQUIRE(flips.empty());
     }
 }
 

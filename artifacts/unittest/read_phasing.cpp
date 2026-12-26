@@ -91,6 +91,91 @@ TEST_CASE("the chain steps over an unreliable site rather than through it", "[re
     REQUIRE(flips.empty());
 }
 
+TEST_CASE("a relink weighs the sites before the last piece too", "[read_phasing]") {
+    // Site 3 is a piece of its own. Most reads it shares with site 4 are of another copy and say
+    // that the two are the other way round, but sites 1 and 2 share more reads with site 4 that
+    // say otherwise.
+    auto made = [](size_t key, uint64_t from, uint64_t to, uint64_t wrong_from) {
+        PhaseSite s;
+        s.record_key = key;
+        s.phase_set = 1;
+        s.position = 100 * key;
+        s.reliability = 12.0;
+        for (uint64_t read = from; read < to; ++read) {
+            s.read_key.push_back(read);
+            s.q0.push_back((read % 2 == 0) == (read < wrong_from) ? 1.0f : 0.0f);
+            s.c.push_back(0.95f);
+        }
+        return s;
+    };
+    vector<PhaseSite> sites{made(1, 0, 60, 60), made(2, 0, 60, 60), made(3, 50, 75, 57),
+                            made(4, 47, 100, 100)};
+    ReadPhasingParams params;
+    params.coherence_min = 0.0;
+    ReadPhasingCounters counters;
+    const auto flips = read_phase_flips(sites, params, counters);
+    REQUIRE(counters.breaks == 2);
+    REQUIRE(flips.empty());
+}
+
+TEST_CASE("less reliable sites bridge a break that no read crosses", "[read_phasing]") {
+    // Reads alternate between the strands. The two reliable sites share no read, and the reads
+    // that reach both sides do so through less reliable sites. `on_slot` gives a read's allele.
+    auto spanned = [](size_t key, size_t pos, double reliability, uint64_t from, uint64_t to,
+                      auto on_slot) {
+        PhaseSite s;
+        s.record_key = key;
+        s.phase_set = 1;
+        s.position = pos;
+        s.reliability = reliability;
+        for (uint64_t read = from; read < to; ++read) {
+            s.read_key.push_back(read);
+            s.q0.push_back(on_slot(read) == 0 ? 1.0f : 0.0f);
+            s.c.push_back(0.95f);
+        }
+        return s;
+    };
+    auto strand = [](uint64_t read) { return read % 2; };
+    auto turned = [](uint64_t read) { return 1 - read % 2; };
+    // The reads of another copy make a het of their own, which has nothing to do with the strands.
+    auto other_copy = [](uint64_t read) { return read / 2 % 2; };
+    ReadPhasingParams params;
+    ReadPhasingCounters counters;
+
+    SECTION("The reads place the site after the break, whatever the panel says") {
+        vector<PhaseSite> sites{spanned(1, 100, 12.0, 0, 60, strand),
+                                spanned(2, 200, 6.0, 20, 100, strand),
+                                spanned(3, 300, 12.0, 60, 120, turned)};
+        const auto flips = read_phase_flips(sites, params, counters);
+        REQUIRE(counters.bridge_sites == 1);
+        REQUIRE(counters.breaks == 0);
+        REQUIRE(flips == unordered_set<size_t>{3});
+    }
+    SECTION("Sites that agree only with each other are passed over") {
+        vector<PhaseSite> sites{spanned(1, 100, 12.0, 0, 60, strand),
+                                spanned(2, 200, 6.0, 20, 100, other_copy),
+                                spanned(3, 210, 6.0, 20, 100, strand),
+                                spanned(4, 220, 6.0, 20, 100, other_copy),
+                                spanned(5, 300, 12.0, 60, 120, turned)};
+        const auto flips = read_phase_flips(sites, params, counters);
+        REQUIRE(counters.bridge_sites == 1);
+        REQUIRE(sites[1].chain_state == PhaseSite::OFF_CHAIN);
+        REQUIRE(sites[2].chain_state == PhaseSite::ON_CHAIN);
+        REQUIRE(sites[3].chain_state == PhaseSite::OFF_CHAIN);
+        REQUIRE(flips.contains(5));
+        REQUIRE_FALSE(flips.contains(3));
+    }
+    SECTION("A bridge that does not reach the other side is not used") {
+        vector<PhaseSite> sites{spanned(1, 100, 12.0, 0, 60, strand),
+                                spanned(2, 200, 6.0, 20, 60, strand),
+                                spanned(3, 300, 12.0, 60, 120, turned)};
+        const auto flips = read_phase_flips(sites, params, counters);
+        REQUIRE(counters.bridge_sites == 0);
+        REQUIRE(counters.breaks_no_reads == 1);
+        REQUIRE(flips.empty());
+    }
+}
+
 TEST_CASE("a site sharing no reads with the chain cannot move it", "[read_phasing]") {
     // Disjoint read keys, so there is no evidence at all. The panel's frame has to stand: returning
     // a flip here would invent a phase out of nothing.

@@ -11,7 +11,9 @@
  * `PanelErrorModel`), across all phase sets. Then each phase set is phased in stages:
  *
  *   1. Link each reliable site to the next, making the phase chain. Break it where a link is
- *      weak, and orient each piece from its first site.
+ *      weak, and orient each piece from its first site. Before that, bridge what breaks it can
+ *      with the less reliable sites in them, each of which the reads of the sites before it place
+ *      as surely as a link that is not weak.
  *   2. Decide each break from the links across it and from the panel's order of the sites either
  *      side, weighed by how often that is wrong. Turn each stretch of pieces so decided so that its
  *      first site the panel orders keeps the panel's order.
@@ -189,7 +191,8 @@ struct ReadPhasingParams {
     size_t relink = 10;
     /// The number of phase-chain sites a site off the chain is hung from.
     ///
-    /// We use the nearest hang / 2 + 1 on each side, so up to 6 in all at the default of 4.
+    /// We use the nearest hang / 2 + 1 on each side, so up to 6 in all at the default of 4, and
+    /// the sites bridging a break among them, which are not counted.
     size_t hang = 4;
     /// The weight, in log10 units, of a vote for the panel's order when hanging a site, where the
     /// panel's error rates could not be fitted (see `PanelErrorModel`).
@@ -255,6 +258,8 @@ struct ReadPhasingCounters {
     size_t reliable = 0;
     /// Phase sets, each with one phase chain.
     size_t chains = 0;
+    /// Less reliable sites put on a phase chain to bridge its breaks.
+    size_t bridge_sites = 0;
     /// Breaks in the phase chains.
     size_t breaks = 0;
     /// Breaks that no read links across.

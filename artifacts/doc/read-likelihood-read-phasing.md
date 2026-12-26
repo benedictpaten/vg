@@ -109,9 +109,15 @@ Each phase set goes through four stages:
    breaks divide it into **pieces**. The first site of each piece keeps its phase. Each later site
    of the piece is flipped relative to the site before it when their link, taken in the panel's
    phases, is negative.
+   Before that, each break is **bridged** where reads allow it. Going from the last site before the
+   break to the first one after it, each less reliable site joins the phase chain if the reads it
+   shares with the last `--phase-relink` sites before it, bridging sites included, say which way
+   round it is with `--phase-break` $\log_{10}$ units or more. A het made by the reads of another
+   copy of a repeat gets no such vote and is passed over, however well such sites agree with each
+   other. The bridge is kept only if the first site after the break gets such a vote too.
 2. **Relink.** At each break, read phasing decides from the links across it whether to flip the
-   later piece. Take the last `--phase-relink` sites of the piece before the break and the first
-   `--phase-relink` sites of the piece after it, or all of a piece's sites if it has fewer. Sum the
+   later piece. Take the last `--phase-relink` sites before the break, back to the last break
+   that was not decided, and the first `--phase-relink` sites of the piece after it. Sum the
    links between every site on one side and every site on the other, each in the current phases.
    With the panel's error rates fitted, the sum also takes the panel's vote (see [The panel's
    errors](#the-panels-errors)) for its phase of two sites it phases: the nearest one after the
@@ -140,7 +146,8 @@ Each phase set goes through four stages:
    sites only when at least 2 would be left. `--phase-coherence 0` skips this stage.
 4. **Hang.** Each phaseable site $t$ of the phase set that is not in the phase chain, because it
    is unreliable or stage 3 removed it, is then phased on its own. Its nearest phase-chain sites
-   are used, up to $\lfloor H/2 \rfloor + 1$ on each side, where $H$ is `--phase-hang`. The reads
+   are used, up to $\lfloor H/2 \rfloor + 1$ on each side, where $H$ is `--phase-hang`, and
+   with them the bridging sites among them, which are not counted. The reads
    that $t$ shares with them vote, once for each run (see [Runs](#runs)) among those sites. For the
    sites $U$ of one run that a read $r$ spans, in their current phases, the read's alleles have
    likelihood
