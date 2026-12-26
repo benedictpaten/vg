@@ -824,6 +824,50 @@ TEST_CASE("Where a bound moves past the near flank, a contig is used from its fl
     REQUIRE(result.alleles[1]->fill_bases == 12000);
 }
 
+TEST_CASE("A contig across a deletion runs on past a repeat with a copy in the flank",
+          "[contig_scaffold]") {
+    // The repeat is twice in the called bases and once in the end flank, so that alone the contig's
+    // copy lands in the flank, in the middle of the contig. The contig lacks 120 kb and ends 5 kb
+    // before the end of the site.
+    const string before = scaffold_bases(5000, 1);
+    const string repeat = scaffold_bases(3000, 2);
+    const string head = scaffold_bases(20000, 3);
+    const string deleted = scaffold_bases(60000, 4) + repeat + scaffold_bases(57000, 5);
+    const string kept = scaffold_bases(60000, 6) + repeat + scaffold_bases(60000, 7);
+    const string tail = scaffold_bases(5000, 8);
+    const string after = scaffold_bases(5000, 9) + repeat + scaffold_bases(5000, 10);
+    const ScaffoldGuide guide{before, head + deleted + kept + tail, after};
+    const auto alleles = scaffold({guide, nullopt}, {{"c", before + head + kept, nullopt}});
+    REQUIRE(alleles[0]);
+    REQUIRE(alleles[0]->bases == head + kept + tail);
+    REQUIRE(alleles[0]->fill_bases == tail.size());
+    REQUIRE(junction_names(*alleles[0]) == vector<string>{"bound", "fill"});
+}
+
+TEST_CASE("What an allele drops is looked for in the rest of its own contigs",
+          "[contig_scaffold]") {
+    const string before = scaffold_bases(5000, 1);
+    const string head = scaffold_bases(20000, 2);
+    const string tail = scaffold_bases(30000, 3);
+    const string after = scaffold_bases(5000, 4);
+    const ScaffoldGuide guide{before, head + tail, after};
+    // An allele of the contig's bases up to the end of `head`.
+    ScaffoldedAllele allele;
+    allele.bases = head;
+    allele.start = before.size();
+    allele.end = before.size() + head.size() + tail.size();
+    allele.provenance = {{0, head.size(), true, "c+", 5000, 25000}};
+    const auto dropped = [&](const string& contig) {
+        return dropped_bases_in_contigs(guide, allele, {{"c", contig, nullopt}, {"d", tail, nullopt}});
+    };
+    // A real deletion, with the contig going on in the flank; and a contig cut too early.
+    REQUIRE(dropped(before + head + after) == 0);
+    REQUIRE(dropped(before + head + tail + after) == tail.size() - 30);
+    // The contig as given reversed.
+    allele.provenance = {{0, head.size(), true, "c-", 5000, 25000}};
+    REQUIRE(dropped(reverse_complement(before + head + tail)) == tail.size() - 30);
+}
+
 TEST_CASE("Prefix edits are those of the whole alignment table", "[contig_scaffold]") {
     // The fewest edits of all of `x` against each prefix of `y`, by the whole table, and the
     // prefix taken: nearest `x`'s length, the shorter on a tie.

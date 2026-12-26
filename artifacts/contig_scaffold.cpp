@@ -442,6 +442,8 @@ struct Item {
     vector<Anchor> end_flank;
     vector<Landing> landings;
     bool in_line = true;
+    /// For a bridge, whether its last landing goes forward and ends all it spans, as in line.
+    bool ends_forward = false;
     bool flank = false;
     /// Where it ends projected from its first landing by its own length, where that landing is a
     /// start flank landing in the orientation it is taken in; and where it starts projected from
@@ -869,7 +871,8 @@ optional<pair<bool, vector<Landing>>> Scaffolder::landings(size_t contig, int st
         return a.anchors.front().second < b.anchors.front().second;
     });
     // Kept: the flank landings, the largest site landing, and site landings continuing a kept
-    // neighbour.
+    // neighbour, or the site landing beyond flank landings that lie between the two: a landing on
+    // a repeat's copy in a flank can split a site landing that runs on past it.
     vector<bool> keep(taken.size(), false);
     optional<size_t> largest_site;
     for (size_t i = 0; i < taken.size(); ++i) {
@@ -892,12 +895,17 @@ optional<pair<bool, vector<Landing>>> Scaffolder::landings(size_t contig, int st
     };
     for (bool grew = true; grew;) {
         grew = false;
-        for (size_t i = 0; i + 1 < taken.size(); ++i) {
-            if (continues(taken[i], taken[i + 1]) && keep[i] != keep[i + 1]) {
-                const size_t j = keep[i] ? i + 1 : i;
-                if (taken[j].kind == 'S') {
-                    keep[j] = true;
-                    grew = true;
+        for (size_t i = 0; i < taken.size(); ++i) {
+            for (size_t next = i + 1; next < taken.size(); ++next) {
+                if (continues(taken[i], taken[next]) && keep[i] != keep[next]) {
+                    const size_t j = keep[i] ? next : i;
+                    if (taken[j].kind == 'S') {
+                        keep[j] = true;
+                        grew = true;
+                    }
+                }
+                if (taken[next].kind == 'S') {
+                    break;
                 }
             }
         }
@@ -1111,9 +1119,12 @@ optional<Item> Scaffolder::make_item(size_t contig, int strand) {
         item.projected_start = head.kind == 'L' || (!head.reversed && int64_t(head.anchors.front().first) == item.span_start)
                                    ? int64_t(head.anchors.front().first) - head.anchors.front().second
                                    : item.span_start;
-        item.projected_end = tail.kind == 'R' || (!tail.reversed && int64_t(tail.anchors.back().first) == item.span_end)
-                                 ? int64_t(tail.anchors.back().first) + n - tail.anchors.back().second
-                                 : item.span_end;
+        item.ends_forward = tail.kind == 'R'
+                            || (!tail.reversed
+                                && int64_t(tail.anchors.back().first) == item.span_end);
+        item.projected_end =
+            item.ends_forward ? int64_t(tail.anchors.back().first) + n - tail.anchors.back().second
+                              : item.span_end;
         if (!item.in_line) {
             ++counted.bridges;
         }
@@ -1566,8 +1577,11 @@ Walk Scaffolder::walk(int strand, int64_t start, int64_t end, const vector<const
                 }
             } else {
                 to = bases.size();
-                next = item.in_line ? item.projected_end
-                                    : covered_to(std::max({reached, fill_to, first ? start : item.span_start}));
+                // A bridge that ends going forward, past all it spans, has crossed that stretch of
+                // the strand, and what it passes over there, a deletion, is not in the strand.
+                next = item.in_line || item.ends_forward
+                           ? item.projected_end
+                           : covered_to(std::max({reached, fill_to, first ? start : item.span_start}));
             }
             if (to <= from && first && !out_at_start && junction != ScaffoldJunction::fill && !inside.empty()) {
                 // A start cut at or past where the contig ends for the walk is not where it runs:
@@ -2078,7 +2092,61 @@ size_t bases_not_in(const string& bases, const vector<string>& alleles) {
     return counted;
 }
 
+size_t dropped_bases_in_contigs(const ScaffoldGuide& guide, const ScaffoldedAllele& allele,
+                                const vector<ScaffoldContig>& contigs) {
+    // The part of each contig the allele uses, on the contig as it is taken.
+    map<string, pair<int64_t, int64_t>> used;
+    for (const ScaffoldInterval& stretch : allele.provenance) {
+        if (stretch.from_contig) {
+            auto [at, added] =
+                used.try_emplace(stretch.source, stretch.source_from, stretch.source_to);
+            at->second.first = std::min(at->second.first, stretch.source_from);
+            at->second.second = std::max(at->second.second, stretch.source_to);
+        }
+    }
+    // The 31-mers of the rest of those contigs, in either orientation, that the allele lacks.
+    vector<uint64_t> rest;
+    for (const ScaffoldContig& contig : contigs) {
+        for (const auto& [taken, part] : used) {
+            if (taken.compare(0, taken.size() - 1, contig.name) == 0) {
+                const string bases =
+                    taken.back() == '-' ? reverse_complemented(contig.bases) : contig.bases;
+                for (const string& end : {bases.substr(0, part.first), bases.substr(part.second)}) {
+                    std::ranges::copy(both_orientations(end), std::back_inserter(rest));
+                }
+            }
+        }
+    }
+    std::ranges::sort(rest);
+    const string whole = guide.before + guide.called + guide.after;
+    vector<uint64_t> dropped =
+        distinct_kmers(whole.substr(allele.start, allele.end - allele.start));
+    // Those also in the allele, or in the guide around it, where the contigs do run on.
+    for (const string& kept :
+         {allele.bases, whole.substr(0, allele.start), whole.substr(allele.end)}) {
+        const vector<uint64_t> codes = both_orientations(kept);
+        std::erase_if(dropped,
+                      [&](uint64_t code) { return std::ranges::binary_search(codes, code); });
+    }
+    return hits_of(dropped, rest);
+}
+
 namespace {
+
+/// Leave out each allele of `result` that is far shorter than the bases it replaces, by more than
+/// `SCAFFOLD_JUMP`, where the contigs it is made of hold as many of the bases it drops: those
+/// contigs, and the reads they are made of, say that the strand has them.
+void refuse_contradicted(const array<optional<ScaffoldGuide>, 2>& guides,
+                         const vector<ScaffoldContig>& contigs, ScaffoldResult& result) {
+    for (int strand = 0; strand < 2; ++strand) {
+        optional<ScaffoldedAllele>& allele = result.alleles[strand];
+        if (allele && allele->end - allele->start > allele->bases.size() + SCAFFOLD_JUMP
+            && dropped_bases_in_contigs(*guides[strand], *allele, contigs) > SCAFFOLD_JUMP) {
+            allele.reset();
+            ++result.counters.contradicted;
+        }
+    }
+}
 
 /// Return whether `allele` uses the contig named `name`, in either orientation.
 bool uses_contig(const optional<ScaffoldedAllele>& allele, std::string_view name) {
@@ -2163,6 +2231,7 @@ ScaffoldResult scaffold_alleles(const array<optional<ScaffoldGuide>, 2>& guides,
     ScaffoldMemo memo;
     ScaffoldResult result = Scaffolder(guides, contigs, candidates, options, memo).run();
     if (!guides[0] || !guides[1]) {
+        refuse_contradicted(guides, contigs, result);
         return result;
     }
     // A contig left out for landing in no flank is not the site's, on either strand: it is not
@@ -2189,6 +2258,7 @@ ScaffoldResult scaffold_alleles(const array<optional<ScaffoldGuide>, 2>& guides,
             retry_on_each_strand(guides, candidates, options, flankless, i, best, memo);
         }
     }
+    refuse_contradicted(guides, contigs, best.result);
     return best.result;
 }
 

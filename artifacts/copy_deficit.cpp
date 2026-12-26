@@ -6,9 +6,30 @@ namespace vg::multipass {
 
 using namespace std;
 
-vector<CopyStretch> copy_stretches(const vector<ChainBlock>& blocks, double coverage,
+double chain_depth(const vector<ChainBlock>& blocks) {
+    // Each block's depth over two copies, and its bases.
+    vector<pair<double, double>> depths;
+    double bases = 0.0;
+    for (const ChainBlock& block : blocks) {
+        if (block.length > 0.0 && block.copies > 0.0) {
+            depths.emplace_back(2.0 * block.primary / (block.length * block.copies), block.length);
+            bases += block.length;
+        }
+    }
+    std::ranges::sort(depths);
+    for (double below = 0.0; const auto& [depth, length] : depths) {
+        below += length;
+        if (2.0 * below >= bases) {
+            return depth;
+        }
+    }
+    return 0.0;
+}
+
+vector<CopyStretch> copy_stretches(const vector<ChainBlock>& blocks,
                                    const CopyDeficitOptions& options) {
     vector<CopyStretch> found;
+    const double coverage = chain_depth(blocks);
     if (coverage <= 0.0) {
         return found;
     }
@@ -51,17 +72,16 @@ vector<CopyStretch> copy_stretches(const vector<ChainBlock>& blocks, double cove
     }
     for (size_t first = 0; first < blocks.size();) {
         size_t last = first;
-        double length = blocks[first].length;
-        double secondary = blocks[first].secondary;
-        while (last + 1 < blocks.size() && marked[last + 1] == marked[first]) {
-            ++last;
-            length += blocks[last].length;
-            secondary += blocks[last].secondary;
+        // The bases the primary records lack in the stretch, less those of the secondary records.
+        double unexplained = 0.0;
+        for (; last < blocks.size() && marked[last] == marked[first]; ++last) {
+            unexplained +=
+                expected_of(blocks[last]) - blocks[last].primary - blocks[last].secondary;
         }
-        if (marked[first] != 0 && secondary >= options.min_secondary * coverage * length) {
-            found.push_back(CopyStretch{first, last, marked[first] < 0});
+        if (marked[first] > 0 || (marked[first] < 0 && unexplained <= 0.0)) {
+            found.push_back(CopyStretch{first, last - 1, marked[first] < 0});
         }
-        first = last + 1;
+        first = last;
     }
     return found;
 }

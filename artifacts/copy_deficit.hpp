@@ -15,8 +15,10 @@
  *
  * Read depth alone says less: it varies by a quarter or so over a hundred kilobases of unique
  * sequence, and falls where a sequence is hard to read. So a stretch counts only where it is long,
- * where about a whole copy is missing, and where secondary records show that the sequence has
- * homologous copies for its reads to be at.
+ * where about a whole copy is missing, and where the secondary records on it have at least the
+ * bases that are missing: enough of the reads of homologous copies for its own to be among them.
+ * What depth a stretch should have is taken from the rest of its own chain, counted the same way,
+ * and not from an estimate of the sample's coverage.
  */
 
 #include <cstddef>
@@ -39,12 +41,10 @@ struct CopyDeficitOptions {
     double deficit = 2.0 / 3.0;
     /// A stretch has reads of other copies where they cover it more than this share.
     double excess = 1.25;
-    /// The least depth of secondary records on a stretch, as a share of the sample's coverage of
-    /// two copies.
-    double min_secondary = 0.25;
     /// The least share of the reads of a stretch with an excess that have a secondary record on a
-    /// stretch with a deficit, for the two to be made one run.
-    double link_fraction = 0.05;
+    /// stretch with a deficit, for the two to be made one run: where the two are copies of each
+    /// other most of its reads fit both, its own and those drawn to it.
+    double link_fraction = 0.5;
     /// The most bases between two such stretches.
     double max_distance = 5'000'000;
     /// The bases a run goes on for beyond its stretches on either side, since the depth changes
@@ -73,13 +73,19 @@ struct CopyStretch {
 };
 
 /**
- * Return the stretches of `blocks`, a chain's in order, with a deficit or an excess of reads, in
- * order. `coverage` is how many times the sample's reads cover two copies; where it is not
- * positive there are none. A block is in a stretch where it is in a window of
- * `CopyDeficitOptions::min_length` bases that has the deficit or the excess, and a stretch counts
- * where the depth of its secondary records is enough. A chain shorter than a window has none.
+ * Return the depth of primary records over two copies that half the bases of `blocks`, a chain's,
+ * have no more than, each block's scaled by the copies called there, or 0 where there are none.
  */
-vector<CopyStretch> copy_stretches(const vector<ChainBlock>& blocks, double coverage,
+double chain_depth(const vector<ChainBlock>& blocks);
+
+/**
+ * Return the stretches of `blocks`, a chain's in order, with a deficit or an excess of reads
+ * against the chain's own depth (`chain_depth`), in order. A block is in a stretch where it is in
+ * a window of `CopyDeficitOptions::min_length` bases that has the deficit or the excess. A stretch
+ * with a deficit counts where its secondary records have as many bases as its primary ones lack. A
+ * chain shorter than a window has none.
+ */
+vector<CopyStretch> copy_stretches(const vector<ChainBlock>& blocks,
                                    const CopyDeficitOptions& options);
 
 /// The reads of a stretch with an excess, and how many of them have a secondary record on each

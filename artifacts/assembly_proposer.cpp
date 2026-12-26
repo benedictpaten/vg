@@ -18,6 +18,7 @@
 #include <iostream>
 #include <cctype>
 #include <map>
+#include <ranges>
 #include <set>
 #include <sstream>
 #include <string_view>
@@ -609,6 +610,7 @@ static void add_counters(ScaffoldCounters& into, const ScaffoldCounters& more) {
     into.between_contigs += more.between_contigs;
     into.between_bases += more.between_bases;
     into.end_flank_stops += more.end_flank_stops;
+    into.contradicted += more.contradicted;
     into.no_anchor += more.no_anchor;
     into.min_anchors += more.min_anchors;
     into.jump += more.jump;
@@ -1358,14 +1360,6 @@ vector<vector<StagedSite*>> AssemblyProposer::copy_deficit_runs(
     if (!rule.enabled || top_level.empty()) {
         return {};
     }
-    // The coverage is the one given or measured. Where it was given as unknown, it is measured.
-    const auto measure = [&]() { return two_copy_read_depth(*parts.staged_sites, *parts.sites); };
-    const double coverage =
-        assembly_coverage(options.coverage && *options.coverage > 0.0 ? options.coverage : nullopt,
-                          measure, options.min_depth_sites).coverage;
-    if (coverage <= 0.0) {
-        return {};
-    }
     const PathPositionHandleGraph& graph = *parts.graph;
     auto for_each_walk = [&](const StagedSite& site, const function<void(const Traversal&)>& visit) {
         for (int strand = 0; strand < 2; ++strand) {
@@ -1534,7 +1528,7 @@ vector<vector<StagedSite*>> AssemblyProposer::copy_deficit_runs(
     }
     vector<vector<StagedSite*>> found;
     for (const Chain& chain : chains) {
-        const vector<CopyStretch> stretches = copy_stretches(chain.blocks, coverage, rule);
+        const vector<CopyStretch> stretches = copy_stretches(chain.blocks, rule);
         if (std::ranges::none_of(stretches, &CopyStretch::deficit)) {
             continue;
         }
@@ -1591,10 +1585,16 @@ vector<vector<StagedSite*>> AssemblyProposer::copy_deficit_runs(
             line << std::fixed << std::setprecision(2) << site_at(chain.starts[first])->id << ".."
                  << site_at(chain.starts[last + 1] - 1)->id << " bases " << (size_t)length
                  << " primary depth " << primary / std::max(length, 1.0) << " secondary depth "
-                 << secondary / std::max(length, 1.0) << " coverage " << coverage;
+                 << secondary / std::max(length, 1.0) << " chain depth "
+                 << chain_depth(chain.blocks);
             return line.str();
         };
         for (size_t s = 0; s < stretches.size(); ++s) {
+            if (!stretches[s].deficit
+                && std::ranges::all_of(links[s].on_deficit | std::views::values,
+                                       [](size_t count) { return count == 0; })) {
+                continue;
+            }
             std::ostringstream line;
             line << "[vg call] assembly: copy " << (stretches[s].deficit ? "deficit " : "excess ")
                  << describe(stretches[s].first, stretches[s].last);

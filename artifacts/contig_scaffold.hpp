@@ -124,6 +124,9 @@ struct ScaffoldCounters {
     size_t between_contigs = 0;
     size_t between_bases = 0;
     size_t end_flank_stops = 0;
+    /// Alleles left out because their own contigs hold the bases they drop
+    /// (`dropped_bases_in_contigs`).
+    size_t contradicted = 0;
     /// The limits of the scaffolder that fired (see `limit_counts.hpp`): contigs with no 31-mer
     /// anchor on any guide they may serve, and their bases; chain pieces and landing pieces set
     /// aside for fewer than `SCAFFOLD_MIN_ANCHORS` anchors, and the contig bases they span; chains
@@ -222,7 +225,8 @@ struct ScaffoldResult {
  *    least `SCAFFOLD_MIN_ANCHORS` anchors. Landings are ordered along the contig; one in the other
  *    orientation is reversed, and a reversed flank landing is taken as a site landing. Kept are
  *    the flank landings, the site landing with the most anchors and site landings continuing a
- *    kept neighbour (the next along the contig, reversed alike, no jump between them); the rest
+ *    kept neighbour (the next along the contig, or the next site landing where only flank landings
+ *    lie between, reversed alike, no jump between them); the rest
  *    are stray. Flank landings must be at the contig's ends: where other landings follow the
  *    first end flank landing, the side with more anchors stays, and so for landings before the
  *    last start flank landing.
@@ -267,8 +271,10 @@ struct ScaffoldResult {
  *    whole (`abut`). A contig that projects past the end of the site, and has an end flank
  *    landing where any contig taken has one, ends the walk at its cut at the end (`bound` or
  *    `flank`), and without one at its last anchor wholly inside the site, called bases filling
- *    the rest (`fill`); a contig with neither is not used. After an in-line contig the walk
- *    resumes at its projected end; after a bridge, at the end of the covered stretch it entered.
+ *    the rest (`fill`); a contig with neither is not used. After an in-line contig, or
+ *    a bridge whose last landing is not reversed and ends its span, the walk resumes at its
+ *    projected end: the strand has crossed the guide to there, and what the bridge passes over is
+ *    deleted. After any other bridge it resumes at the end of the covered stretch it entered.
  *    The walk ends where it reaches the end of the site and no later contig has an end flank
  *    landing. Called bases fill what remains, only where no bridge taken covers the guide. A
  *    bridge the walk takes no bases from is left out, and the walk is made again, until every
@@ -295,6 +301,10 @@ struct ScaffoldResult {
  *    panel's haplotypes, and where the sample differs from all of them in structure it can send a
  *    contig to the strand where another contig covers it.
  *
+ * 8. An allele shorter than the bases it replaces by more than `SCAFFOLD_JUMP` is left out where
+ *    its own contigs hold more than that many of the 31-mers it drops
+ *    (`dropped_bases_in_contigs`).
+ *
  * Contigs are taken in the order of their names, and ties are broken by that order.
  */
 ScaffoldResult scaffold_alleles(const array<optional<ScaffoldGuide>, 2>& guides,
@@ -316,6 +326,16 @@ double orientation_certainty(size_t forward, size_t backward);
  * orientation.
  */
 size_t bases_not_in(const string& bases, const vector<string>& alleles);
+
+/**
+ * Return how many distinct 31-mers of the bases of `guide` that `allele` replaces are missing from
+ * the allele and from the guide around it, and yet are in the parts of its own contigs, of
+ * `contigs`, that it does not use: what the allele drops against the contigs it is made of. A real
+ * deletion drops bases its contigs pass over; a contig cut at a wrong place holds them past the
+ * cut.
+ */
+size_t dropped_bases_in_contigs(const ScaffoldGuide& guide, const ScaffoldedAllele& allele,
+                                const vector<ScaffoldContig>& contigs);
 
 /**
  * Return the fewest unit-cost edits that align all of `x` to a prefix of `y`, if at most `most`,
