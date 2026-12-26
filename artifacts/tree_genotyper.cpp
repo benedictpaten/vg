@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 #include "limit_counts.hpp"
@@ -21,7 +22,11 @@ void TreeGenotyper::configure(const Parts& parts, const Options& options) {
                                            .edit_source = parts.edit_source,
                                            .edit_outcomes = parts.edit_outcomes,
                                            .ref_paths = parts.ref_paths,
-                                           .sites = parts.sites},
+                                           .sites = parts.sites,
+                                           .suppress_branch_hp_edits =
+                                               (parts.genotyper != nullptr
+                                                && parts.genotyper->calculator().hp_model()
+                                                       != nullptr)},
                      options.edit_bar);
 }
 
@@ -435,6 +440,33 @@ string TreeGenotyper::reference_through(handle_t node, const string& preferred,
 
 void TreeGenotyper::genotype_top_level_edits(vector<EditCandidate> candidates) {
     vector<vector<EditCandidate>> by_node = placer.group_unclaimed(std::move(candidates));
+    if (by_node.empty()) {
+        return;
+    }
+    if (parts.read_source != nullptr) {
+        // Group consecutive node batches that fall in the same read window so each thread
+        // processes an entire window while it is hot in the window cache.
+        std::ranges::sort(by_node, {}, [](const vector<EditCandidate>& group) {
+            return group.front().node;
+        });
+        vector<size_t> starts;
+        starts.push_back(0);
+        for (size_t i = 1; i < by_node.size(); ++i) {
+            if (!parts.read_source->fetched_together(by_node[starts.back()].front().node,
+                                                     by_node[i].front().node)) {
+                starts.push_back(i);
+            }
+        }
+        const size_t windows = starts.size();
+        starts.push_back(by_node.size());
+#pragma omp parallel for schedule(dynamic, 1)
+        for (size_t w = 0; w < windows; ++w) {
+            for (size_t i = starts[w]; i < starts[w + 1]; ++i) {
+                genotype_free_edits(by_node[i]);
+            }
+        }
+        return;
+    }
 #pragma omp parallel for schedule(dynamic, 1)
     for (size_t i = 0; i < by_node.size(); ++i) {
         genotype_free_edits(by_node[i]);
@@ -503,9 +535,26 @@ void TreeGenotyper::genotype_edit_site(const HeldEdit& edit,
     const bool carries_alt =
         std::any_of(genotype.begin(), genotype.end(), [](int a) { return a > 0; });
     const double max_dr = options.edit_bar.max_depth_ratio;
+    bool foreign_copy_gated = false;
+    if (score != nullptr && options.edit_bar.collapsed_depth_ratio > 0.0
+        && score->depth_ratio > options.edit_bar.collapsed_depth_ratio
+        && score->allele_support.size() >= 2) {
+        const int ref_reads = static_cast<int>(std::llround(score->allele_support[0]));
+        double alt_sum = 0.0;
+        for (size_t a = 1; a < score->allele_support.size(); ++a) {
+            alt_sum += score->allele_support[a];
+        }
+        const int alt_reads = static_cast<int>(std::llround(alt_sum));
+        const double expected_depth =
+            score->depth_ratio > 0.0 ? static_cast<double>(score->n_reads) / score->depth_ratio
+                                     : 0.0;
+        foreign_copy_gated = options.edit_bar.fails_foreign_copy_depth_gate(
+            score->depth_ratio, ref_reads, alt_reads, expected_depth);
+    }
     if (score == nullptr || genotype.size() != (size_t)ploidy || !carries_alt
         || score->gq < options.edit_bar.min_gq
-        || (max_dr > 0.0 && score->depth_ratio > max_dr)) {
+        || (max_dr > 0.0 && score->depth_ratio > max_dr)
+        || foreign_copy_gated) {
         // Stage nothing for a call without its ALT, a call without confidence, or a call from
         // more reads than the called genotype accounts for.
         parts.edit_outcomes->add(std::move(outcome));
@@ -605,9 +654,11 @@ bool TreeGenotyper::regenotype(StagedSite& site, size_t first_added) const {
 
 optional<StagedSite> TreeGenotyper::merged_site(const StagedSite& first, const StagedSite& last,
                                                 CandidateAlleles alleles,
-                                                size_t first_added) const {
-    const handle_t start = parts.sites->get_site_start(first.net);
-    const handle_t end = parts.sites->get_site_end(last.net);
+                                                size_t first_added,
+                                                optional<handle_t> start_override,
+                                                optional<handle_t> end_override) const {
+    const handle_t start = start_override.value_or(parts.sites->get_site_start(first.net));
+    const handle_t end = end_override.value_or(parts.sites->get_site_end(last.net));
     optional<StagedSite> site(std::in_place);
     site->id = parts.site_id(start, end);
     site->record_key = record_key_of(site->id);

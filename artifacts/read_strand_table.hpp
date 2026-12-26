@@ -142,6 +142,47 @@ public:
      */
     bool site_own_strand_log_odds(size_t record_key, unordered_map<uint64_t, double>& out) const;
 
+    /**
+     * Precomputed state for excluding a set of sites (such as every member of a multi-snarl
+     * consensus run) in `read_strand_log_odds_excluding`.
+     */
+    struct ExcludedSites {
+        /// Unique record keys excluded from the read's strand evidence.
+        vector<size_t> record_keys;
+        /// Per-site own strand log-odds maps, parallel to `record_keys`.
+        vector<unordered_map<uint64_t, double>> site_own;
+        /// `PhaseSite::run` for each site, parallel to `record_keys` (`NO_RUN` if absent).
+        vector<size_t> site_run;
+        /// Shared phase set of the excluded sites, or `NO_PHASE_SET` if none has one.
+        size_t phase_set = NO_PHASE_SET;
+        /// True when excluded sites span two or more distinct known phase sets.
+        bool multi_phase_set = false;
+        /// Run whose frame the returned log-odds are expressed in (`NO_RUN` if none of the
+        /// excluded sites belongs to a run).
+        size_t frame_run = NO_RUN;
+        /// True when excluded sites span two or more distinct runs (excluding `NO_RUN`).
+        bool multi_run = false;
+    };
+
+    /**
+     * Prepare an `ExcludedSites` bundle for a set of record keys (deduplicating duplicates).
+     */
+    ExcludedSites prepare_excluded_sites(const vector<size_t>& record_keys) const;
+
+    /**
+     * Return the tempered strand log-odds of a read, leaving out every site in `excluded`.
+     *
+     * Unlike summing `read_strand_log_odds` across members (which counts outside evidence once
+     * per member and leaks every other member's own log-odds back in), this subtracts every
+     * unique excluded site once from both the read's total and its run parts before evaluating
+     * `read_strand` and reorientation once in `excluded.frame_run`.
+     *
+     * Returns NaN when `excluded.multi_phase_set` is true or when the read's strand belongs to
+     * a different phase set than `excluded.phase_set`.
+     */
+    double read_strand_log_odds_excluding(const ExcludedSites& excluded,
+                                          std::string_view read_name) const;
+
 private:
     /// The evidence of each diploid heterozygous site, reduced to its chosen pair.
     vector<PhaseSite> phase_sites;

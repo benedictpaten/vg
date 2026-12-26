@@ -201,8 +201,10 @@ struct CallOptions {
     double linkage_freq_prior = 5.0;
     double linkage_mutation = LinkageModel::Params().mutation;
     int linkage_haplotypes = (int)LinkageModel::Params().haplotypes;
+    double linkage_min_override_gqn = LinkageModel::Params().min_override_gqn;
     double hp_prior = 0.0;
     int hp_prior_run = 11;
+    string hp_model_path;
     double sv_prior = 0.0;
     bool flat_mixture = false;
     double depth_weight = 0.1;
@@ -309,7 +311,8 @@ static const vector<pair<string, vector<PresetSetting>>> PRESETS = {
     {"hifi", {{"read-phasing", nullptr}, {"regenotype", nullptr}, {"gap-open", "1"},
               {"gap-extend", "1"}, {"mismap-min", "0.05"}, {"read-min-mapq", "5"},
               {"insertion-nats", "-1.8"}, {"hp-prior", "0"}, {"linkage-weight", "1"},
-              {"off-panel-indels", "7,0.25,5"}}},
+              {"off-panel-indels", "7,0.25,5"},
+              {"linkage-gqn", "-0.01"}}},
     {"illumina", {{"read-phasing", nullptr}, {"regenotype", nullptr}, {"linkage-prior", "2"},
                   {"sv-prior", "4"}}},
 };
@@ -515,10 +518,16 @@ void help_call(char** argv) {
          << "                            allele and any pinned or window-edge haplotypes;" << endl
          << "                            0 keeps all [" << LinkageModel::Params().haplotypes
          << "]" << endl
+         << "      --linkage-gqn G       minimum recomputed GQN for linkage to override" << endl
+         << "                            the direct call (DP<5 or max allele diff>=40" << endl
+         << "                            exempt; -1 disables) ["
+         << LinkageModel::Params().min_override_gqn << "]" << endl
          << "      --hp-prior F          exponent used instead of --linkage-prior where an" << endl
          << "                            allele differs from the reference only in the" << endl
          << "                            length of a homopolymer run; 0 disables it [0]" << endl
          << "      --hp-prior-run N      shortest homopolymer run for --hp-prior [11]" << endl
+         << "      --hp-model=FILE       shasta2 CSV homopolymer model for read-likelihood" << endl
+         << "                            genotyping, off-panel indels, and consensus scoring" << endl
          << "      --sv-prior F          exponent used instead of --linkage-prior, and of" << endl
          << "                            --hp-prior, where the longest and shortest" << endl
          << "                            candidate alleles differ in length by "
@@ -861,6 +870,7 @@ constexpr int OPT_FASTA_OUT = 1161;
 constexpr int OPT_CHECK_OUTPUT = 1138;
 constexpr int OPT_DIST_NAME = 1151;
 constexpr int OPT_LINKAGE_HAPLOTYPES = 1152;
+constexpr int OPT_LINKAGE_MIN_OVERRIDE_GQN = 1164;
 constexpr int OPT_CONSENSUS_METHOD = 1153;
 constexpr int OPT_CONSENSUS_HP_MODEL = 1154;
 constexpr int OPT_CONSENSUS_HP_MIN_RUN = 1155;
@@ -868,6 +878,7 @@ constexpr int OPT_CONSENSUS_MAX_READS = 1156;
 constexpr int OPT_CONSENSUS_FLANK = 1157;
 constexpr int OPT_CONSENSUS_NO_BACKBONE = 1158;
 constexpr int OPT_CONSENSUS_RUN_MIN_GAIN = 1159;
+constexpr int OPT_HP_MODEL = 1163;
 
 /// Return the long options of vg call, grouped by the subsystem they configure, by its name.
 /// Every subsystem with a switch is part of the read-likelihood genotyper.
@@ -960,10 +971,12 @@ static map<string, OptionGroup> call_option_groups() {
             {"linkage-prior", required_argument, nullptr, OPT_LINKAGE_FREQ_PRIOR},
             {"linkage-mutation", required_argument, nullptr, OPT_LINKAGE_MUTATION},
             {"linkage-haps", required_argument, nullptr, OPT_LINKAGE_HAPLOTYPES},
+            {"linkage-gqn", required_argument, nullptr, OPT_LINKAGE_MIN_OVERRIDE_GQN},
             {"off-panel", no_argument, nullptr, OPT_OFF_PANEL},
             {"no-off-panel", no_argument, nullptr, OPT_NO_OFF_PANEL},
             {"hp-prior", required_argument, nullptr, OPT_HP_PRIOR},
             {"hp-prior-run", required_argument, nullptr, OPT_HP_PRIOR_RUN},
+            {"hp-model", required_argument, nullptr, OPT_HP_MODEL},
             {"sv-prior", required_argument, nullptr, OPT_SV_PRIOR},
             {"enumerate-support", no_argument, nullptr, OPT_ENUMERATE_SUPPORT},
             {"dist-name", required_argument, nullptr, OPT_DIST_NAME},
@@ -1277,6 +1290,9 @@ static void apply_call_option(CallOptions& opts, int c, const char* optarg,
     case OPT_CONSENSUS_HP_MODEL:
         opts.read_consensus.consensus.hp_model_path = optarg;
         break;
+    case OPT_HP_MODEL:
+        opts.hp_model_path = optarg;
+        break;
     case OPT_CONSENSUS_HP_MIN_RUN: {
         const int64_t min_run = parse<int64_t>(optarg);
         if (min_run < 0) {
@@ -1541,6 +1557,9 @@ static void apply_call_option(CallOptions& opts, int c, const char* optarg,
         break;
     case OPT_LINKAGE_HAPLOTYPES:
         opts.linkage_haplotypes = parse<int>(optarg);
+        break;
+    case OPT_LINKAGE_MIN_OVERRIDE_GQN:
+        opts.linkage_min_override_gqn = parse<double>(optarg);
         break;
     case OPT_HP_PRIOR:
         opts.hp_prior = parse<double>(optarg);
@@ -2444,6 +2463,21 @@ static void build_read_likelihood_genotyper(ReadLikelihoodGenotyper& built, Call
     likelihood_params.max_mismap_prob = opts.max_mismap_prob;
     likelihood_params.min_mismap_prob = opts.min_mismap_prob;
     likelihood_params.insertion_gap_nats = opts.insertion_gap_nats;
+    if (!opts.hp_model_path.empty()) {
+        string model_error;
+        likelihood_params.hp_model = HomopolymerModel::load(opts.hp_model_path, model_error);
+        if (!likelihood_params.hp_model) {
+            logger.error() << model_error << endl;
+        }
+    }
+    likelihood_params.align_panel_indels =
+        (opts.preset == "hifi"
+         || (opts.preset == "ont" && likelihood_params.hp_model != nullptr));
+    if (opts.read_consensus.enabled
+        && (opts.preset == "hifi"
+            || (opts.preset == "ont" && likelihood_params.hp_model != nullptr))) {
+        likelihood_params.sequence_allele_max_bases = 25000;
+    }
     likelihood_params.optimal_pairing = opts.optimal_pairing;
     likelihood_params.collect_anchors = opts.anchor_params.enabled;
     // The likelihood calculator and the anchor writer count into the same counters.
@@ -3033,8 +3067,24 @@ static void set_up_linkage(CallOptions& opts, const CallGraph& loaded,
             linkage_params.weight = opts.linkage_weight;
             linkage_params.scale = opts.linkage_scale;
             linkage_params.freq_prior = opts.linkage_freq_prior;
+            if (hap_index.size() < 8 && opts.preset == "hifi"
+                && !opts.is_explicit("linkage-prior")) {
+                linkage_params.freq_prior = 0.0;
+            }
             linkage_params.mutation = opts.linkage_mutation;
             linkage_params.haplotypes = (size_t)opts.linkage_haplotypes;
+            linkage_params.min_override_gqn = opts.linkage_min_override_gqn;
+            if (opts.preset == "hifi") {
+                if (opts.linkage_min_override_gqn > -0.15) {
+                    linkage_params.min_override_gqn_initial = -0.15;
+                }
+                // 0.05 log10 (~0.115 nats) guard against multiallelic hom->het GL inversions
+                // and low-depth (0 < DP < 5) zero-alt hom-ref overrides.
+                linkage_params.het_alt_gl_guard_nats = 0.05 * log(10.0);
+            }
+            if (opts.preset == "ont" && opts.linkage_min_override_gqn <= -1.0) {
+                linkage_params.snv_min_override_gqn = -0.5;
+            }
             linkage_params.hp_prior = opts.hp_prior;
             linkage_params.hp_prior_run = (size_t)opts.hp_prior_run;
             linkage_params.sv_prior = opts.sv_prior;
@@ -3407,14 +3457,29 @@ int main_call(int argc, char** argv) {
     }
     multipass_settings.max_snarl_edges = opts.max_snarl_edges_opt;
     if (opts.read_consensus.enabled) {
+        if (opts.preset == "hifi" || opts.preset == "ont") {
+            opts.read_consensus.consensus.repeat_consensus_ext = true;
+        }
+        if (opts.preset == "hifi"
+            || (opts.preset == "ont" && !opts.hp_model_path.empty())) {
+            opts.read_consensus.min_mapq = 10;
+        }
         if (opts.preset == "hifi" && !opts.is_explicit("consensus-hp-min-run")) {
             opts.read_consensus.consensus.homopolymer_min_run = 0;
             opts.read_consensus.consensus.keep_homopolymer_lengths = false;
+        } else if (opts.preset == "ont" && !opts.hp_model_path.empty()
+                   && !opts.is_explicit("consensus-hp-min-run")) {
+            opts.read_consensus.consensus.homopolymer_min_run = 10;
+            opts.read_consensus.consensus.keep_homopolymer_lengths = true;
         }
         if (!opts.is_explicit("consensus-method") && have_plegma()) {
             opts.read_consensus.consensus.method = ConsensusMethod::plegma;
         }
         if (opts.read_consensus.consensus.method == ConsensusMethod::plegma) {
+            if (!opts.hp_model_path.empty()
+                && !opts.is_explicit("consensus-hp-model")) {
+                opts.read_consensus.consensus.hp_model_path = opts.hp_model_path;
+            }
             if (!opts.is_explicit("consensus-max-reads")) {
                 opts.read_consensus.consensus.max_reads = 64;
             }
@@ -3423,6 +3488,24 @@ int main_call(int argc, char** argv) {
             }
             if (opts.preset == "hifi" && !opts.is_explicit("consensus-no-backbone")) {
                 opts.read_consensus.consensus.plegma_include_backbone = false;
+            }
+        }
+    }
+    if (!opts.hp_model_path.empty() && (opts.preset == "hifi" || opts.preset == "ont")) {
+        if (!opts.is_explicit("insertion-nats")) {
+            opts.insertion_gap_nats = 0.0;
+        }
+        if (!opts.is_explicit("off-panel-indels")) {
+            opts.off_panel_bar.indel_min_alt_fragments = 4;
+            opts.off_panel_bar.indel_min_fraction = 0.2;
+            opts.off_panel_bar.indel_max_homopolymer = 0;
+        }
+        if (opts.preset == "ont") {
+            if (!opts.is_explicit("hp-prior")) {
+                opts.hp_prior = 8.0;
+            }
+            if (!opts.is_explicit("hp-prior-run")) {
+                opts.hp_prior_run = 15;
             }
         }
     }
@@ -3608,8 +3691,20 @@ int main_call(int argc, char** argv) {
             if (opts.off_panel) {
                 // The reads are counted as they are fetched, from the first site on.
                 EditCountParams count_params;
+                if (opts.preset == "hifi"
+                    || (opts.preset == "ont"
+                        && genotyper.likelihood_calculator->hp_model() != nullptr)) {
+                    count_params.max_indel_length = 1000;
+                    count_params.cluster_large_indels = true;
+                }
                 if (coverage.value_or(0.0) > 0) {
                     opts.off_panel_bar.scale_to_coverage(*coverage, count_params.min_fragments);
+                }
+                if ((opts.preset == "hifi" || opts.preset == "ont")
+                    && genotyper.likelihood_calculator->hp_model() != nullptr) {
+                    opts.off_panel_bar.hp_model = genotyper.likelihood_calculator->hp_model();
+                    opts.off_panel_bar.indel_min_qual = 15.0;
+                    opts.off_panel_bar.hifi_low_depth_snv_rescue = (opts.preset == "hifi");
                 }
                 count_params.bar = &opts.off_panel_bar;
                 genotyper.read_source->count_edits(loaded.graph, count_params);

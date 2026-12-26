@@ -62,6 +62,17 @@ struct SiteRun {
     /// The nodes from each member's end bound to the next member's start bound, both included.
     /// It is the one node where the two share a bound.
     vector<vector<handle_t>> junctions;
+    /// Optional linear-chain extension nodes before the first member's start bound, from the new
+    /// outer start bound through the first member's start bound, both included (`size() >= 2`
+    /// when extended left; empty otherwise).
+    vector<handle_t> left_nodes;
+    /// Optional linear-chain extension nodes after the last member's end bound, from the last
+    /// member's end bound through the new outer end bound, both included (`size() >= 2` when
+    /// extended right; empty otherwise).
+    vector<handle_t> right_nodes;
+
+    /// Return whether the run widens either outer bound along a linear chain.
+    bool extended() const { return !left_nodes.empty() || !right_nodes.empty(); }
 };
 
 /// The alleles proposed for one run, and the site the commit makes of them.

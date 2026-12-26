@@ -11,6 +11,8 @@
  * is described in artifacts/doc/read-likelihood-direct-genotyping.md.
  */
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <iostream>
@@ -35,6 +37,7 @@
 #include "../src/snarls.hpp"
 
 #include "anchor.hpp"
+#include "hp_likelihood.hpp"
 #include "read_phasing.hpp"
 
 namespace vg {
@@ -499,6 +502,14 @@ struct AlleleLikelihoodParams {
      */
     double insertion_gap_nats = 0.0;
 
+    /// Optional empirical shasta2 homopolymer error model for exact run-length log-likelihoods
+    /// on pure homopolymer snarls and off-panel homopolymer indels.
+    shared_ptr<const HomopolymerModel> hp_model;
+
+    /// Align spanning reads directly against allele sequences on short pure-panel indel snarls
+    /// (length-differing alleles up to 1500 bp, <= 16 walks, non-HP sites).
+    bool align_panel_indels = false;
+
     /**
      * The rate at which a read shows an insertion that the sequence it was read from lacks, per
      * base of the repeat tract it shows it in.
@@ -684,6 +695,8 @@ public:
         size_t length = 0;
         /// Whether the read was reverse-complemented to run the way the snarl's alleles do.
         bool is_reverse = false;
+        /// The read's mapping quality.
+        int32_t mapping_quality = 60;
         /// Those bases, in upper case, read the way the snarl's alleles are. Empty where the read
         /// has more of them than `AlleleLikelihoodParams::sequence_allele_max_bases`.
         string bases;
@@ -698,6 +711,20 @@ public:
      * `set_counted_fetches(false)` fetches them. The default returns none.
      */
     virtual vector<SpanningRead> spanning_reads(const MaterializedSite& /*site*/) const {
+        return {};
+    }
+
+    /// One read's measured full homopolymer length at a `GraphHomopolymerSite`.
+    struct HpReadObs {
+        string name;
+        int obs_m = 0;
+        int strand = HP_STRAND_UNKNOWN;
+    };
+
+    /// Measure `(name, obs_m, strand)` for every read spanning `site` at `hp_site`, including
+    /// CIGAR indels inside `hp_site.left_chain` / `hp_site.right_chain`.
+    virtual vector<HpReadObs> homopolymer_observations(
+        const MaterializedSite& /*site*/, const GraphHomopolymerSite& /*hp_site*/) const {
         return {};
     }
 
@@ -751,13 +778,19 @@ public:
      * the score is known to be below `at_least`.
      */
     virtual optional<double> sequence_nats(const string& /*bases*/, const string& /*sequence*/,
-                                           optional<double> /*at_least*/ = std::nullopt) const {
+                                           optional<double> /*at_least*/ = std::nullopt,
+                                           const string* /*before_flank*/ = nullptr,
+                                           const string* /*after_flank*/ = nullptr,
+                                           int /*read_strand*/ = HP_STRAND_UNKNOWN) const {
         return std::nullopt;
     }
 
     /// Return the most nats by which one read can favour one allele over another: the least
     /// chance that a read is mismapped bounds its say. The default is 0.
     virtual double read_clamp() const { return 0.0; }
+
+    /// Return the empirical homopolymer error model, or null if none is configured.
+    virtual const HomopolymerModel* hp_model() const { return nullptr; }
 };
 
 /**
@@ -828,14 +861,22 @@ public:
 
     vector<SpanningRead> spanning_reads(const MaterializedSite& site) const override;
 
+    vector<HpReadObs> homopolymer_observations(
+        const MaterializedSite& site, const GraphHomopolymerSite& hp_site) const override;
+
     void set_counted_fetches(bool counted) override { counted_fetches = counted; }
 
     void hold_first_fetch(bool on) const override;
 
     optional<double> sequence_nats(const string& bases, const string& sequence,
-                                   optional<double> at_least = std::nullopt) const override;
+                                   optional<double> at_least = std::nullopt,
+                                   const string* before_flank = nullptr,
+                                   const string* after_flank = nullptr,
+                                   int read_strand = HP_STRAND_UNKNOWN) const override;
 
     double read_clamp() const override { return -std::log(params.min_mismap_prob); }
+
+    const HomopolymerModel* hp_model() const override { return params.hp_model.get(); }
 
     SequenceAlleleLimits sequence_allele_limits() const override {
         return {params.sequence_allele_max_bases, params.sequence_allele_max_alignments};
@@ -932,8 +973,95 @@ protected:
      * @return False if the read cannot tell the alleles apart, because it lies within one
      * boundary node, which every allele shares.
      */
-    bool get_read_steps(const SiteRead& read, const unordered_set<nid_t>& site_nodes,
-                        const unordered_set<nid_t>& boundary_nodes,
+    /// Compact sorted set of node IDs with inline storage for small snarls (no heap allocation
+    /// for `<= 16` nodes, linear scan for small sets, binary search above).
+public:
+    struct NodeSet {
+        static constexpr size_t kInlineCap = 16;
+        std::array<nid_t, kInlineCap> inline_ids{};
+        size_t inline_size = 0;
+        vector<nid_t> heap_ids;
+
+        bool empty() const {
+            return heap_ids.empty() && inline_size == 0;
+        }
+        size_t size() const {
+            return heap_ids.empty() ? inline_size : heap_ids.size();
+        }
+        bool contains(nid_t id) const {
+            if (heap_ids.empty()) {
+                for (size_t i = 0; i < inline_size; ++i) {
+                    if (inline_ids[i] == id) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            return std::binary_search(heap_ids.begin(), heap_ids.end(), id);
+        }
+        void insert(nid_t id) {
+            if (heap_ids.empty()) {
+                size_t pos = 0;
+                while (pos < inline_size && inline_ids[pos] < id) {
+                    ++pos;
+                }
+                if (pos < inline_size && inline_ids[pos] == id) {
+                    return;
+                }
+                if (inline_size < kInlineCap) {
+                    for (size_t i = inline_size; i > pos; --i) {
+                        inline_ids[i] = inline_ids[i - 1];
+                    }
+                    inline_ids[pos] = id;
+                    ++inline_size;
+                    return;
+                }
+                heap_ids.reserve(kInlineCap * 2);
+                heap_ids.insert(heap_ids.end(), inline_ids.begin(), inline_ids.begin() + pos);
+                heap_ids.push_back(id);
+                heap_ids.insert(heap_ids.end(), inline_ids.begin() + pos,
+                                inline_ids.begin() + inline_size);
+                inline_size = 0;
+                return;
+            }
+            auto it = std::lower_bound(heap_ids.begin(), heap_ids.end(), id);
+            if (it == heap_ids.end() || *it != id) {
+                heap_ids.insert(it, id);
+            }
+        }
+        template<typename Iter>
+        void insert(Iter first, Iter last) {
+            for (Iter it = first; it != last; ++it) {
+                insert(*it);
+            }
+        }
+        vector<pair<nid_t, nid_t>> to_ranges() const {
+            vector<pair<nid_t, nid_t>> ranges;
+            const nid_t* data = heap_ids.empty() ? inline_ids.data() : heap_ids.data();
+            const size_t n = heap_ids.empty() ? inline_size : heap_ids.size();
+            if (n == 0) {
+                return ranges;
+            }
+            ranges.reserve(n);
+            nid_t lo = data[0];
+            nid_t hi = data[0];
+            for (size_t i = 1; i < n; ++i) {
+                const nid_t id = data[i];
+                if (id == hi + 1) {
+                    hi = id;
+                } else {
+                    ranges.emplace_back(lo, hi);
+                    lo = hi = id;
+                }
+            }
+            ranges.emplace_back(lo, hi);
+            return ranges;
+        }
+    };
+
+protected:
+    bool get_read_steps(const SiteRead& read, const NodeSet& site_nodes,
+                        const NodeSet& boundary_nodes,
                         vector<ReadStep>& steps_out) const;
 
     /**
@@ -955,11 +1083,12 @@ protected:
      * @param own_steps If given, gets the read's visits in its own alignment when the read is
      * flipped, and is left alone otherwise.
      */
-    const Alignment* orient_read(const SiteRead& read, const unordered_set<nid_t>& site_nodes,
-                                 const unordered_set<nid_t>& boundary_nodes,
+    const Alignment* orient_read(const SiteRead& read, const NodeSet& site_nodes,
+                                 const NodeSet& boundary_nodes,
                                  const SiteAlleles& alleles, vector<ReadStep>& read_steps,
                                  Alignment& flipped,
-                                 vector<ReadStep>* own_steps = nullptr) const;
+                                 vector<ReadStep>* own_steps = nullptr,
+                                 const NodeSet* extra_span_nodes = nullptr) const;
 
     /**
      * Score the read's own edits on a node the read and the allele share.
@@ -1099,7 +1228,7 @@ protected:
      *
      * @return The lowest mapping quality of the alignments used, or nothing where none was.
      */
-    optional<int32_t> score_realigned(const Alignment& aln, const unordered_set<nid_t>& site_nodes,
+    optional<int32_t> score_realigned(const Alignment& aln, const NodeSet& site_nodes,
                                       const CandidateAlleles& alleles,
                                       const EditAlignmentScorer& read_scorer,
                                       vector<double>& row) const;
@@ -1134,16 +1263,27 @@ protected:
      * aligns it.
      */
     struct SpannedBases {
-        /// The read's bases between the bounds, in upper case.
+        /// The read's bases between the bounds (plus any widened boundary-node flanks), in upper case.
         string bases;
-        /// The read's score on the two boundary nodes, in nats.
+        /// The read's score on the un-widened portions of the two boundary nodes, in nats.
         double boundary = 0.0;
+        /// Strand of the oriented read relative to the snarl (for `HomopolymerModel`).
+        int read_strand = HP_STRAND_UNKNOWN;
+        /// Number of leading bases of each widened allele interior not covered by this read.
+        size_t start_trim = 0;
+        /// Number of trailing bases of each widened allele interior not covered by this read.
+        size_t end_trim = 0;
     };
 
-    /// Return what a read that spans a snarl with a sequence allele has between the bounds, or
-    /// nothing if it has more bases there than `sequence_allele_max_bases`.
+    /// Return what a read that spans a snarl with a sequence allele has between the bounds (plus
+    /// the widened tail of `start` and head of `end` when `start_flank` / `end_flank` are non-zero),
+    /// or nothing if it has more bases there than `sequence_allele_max_bases` or cannot be split
+    /// cleanly at the flank boundary.
     optional<SpannedBases> spanned_bases(const Alignment& aln, const vector<ReadStep>& read_steps,
-                                         const EditAlignmentScorer& read_scorer) const;
+                                         const EditAlignmentScorer& read_scorer,
+                                         int read_strand = HP_STRAND_UNKNOWN,
+                                         size_t start_len = 0, size_t start_flank = 0,
+                                         size_t end_flank = 0) const;
 
     /// Fill `row` with the ln-likelihood of the read whose bases between the bounds are
     /// `spanned` under each allele of `sequences`. Return false, leaving `row` as it was, if an

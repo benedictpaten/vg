@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <unordered_map>
@@ -37,6 +38,9 @@ static optional<string> walk_interior(const HandleGraph& graph, const Traversal&
 optional<Traversal> join_walks(const vector<StagedSite*>& sites, const SiteRun& run,
                                const function<optional<int>(const StagedSite&)>& pick) {
     optional<Traversal> walk(std::in_place);
+    if (run.left_nodes.size() >= 2) {
+        walk->insert(walk->end(), run.left_nodes.begin(), run.left_nodes.end() - 1);
+    }
     for (size_t m = 0; m < run.members.size(); ++m) {
         const StagedSite& member = *sites[run.members[m]];
         const optional<int> allele = pick(member);
@@ -49,6 +53,9 @@ optional<Traversal> join_walks(const vector<StagedSite*>& sites, const SiteRun& 
             walk->insert(walk->end(), run.junctions[m - 1].begin() + 1, run.junctions[m - 1].end());
         }
         walk->insert(walk->end(), part.begin() + (m > 0 ? 1 : 0), part.end());
+    }
+    if (run.right_nodes.size() >= 2) {
+        walk->insert(walk->end(), run.right_nodes.begin() + 1, run.right_nodes.end());
     }
     return walk;
 }
@@ -97,33 +104,44 @@ bool edits_between(const HandleGraph& graph, const PhaseTable& phases,
                    const unordered_map<nid_t, vector<const StagedSite*>>& edits_on,
                    const SiteRun& run, vector<size_t>& found, size_t* unphased) {
     bool changed = false;
-    for (const vector<handle_t>& junction : run.junctions) {
-        for (const handle_t& node : junction) {
-            const auto on_node = edits_on.find(graph.get_id(node));
-            if (on_node == edits_on.end()) {
-                continue;
-            }
-            for (const StagedSite* edit : on_node->second) {
-                vector<int> carried = edit->genotype;
-                if (const LinkageCollector::PhaseCall* phase = phases.rendered(edit->record_key)) {
-                    carried = {phase->trav_first};
-                    if (phase->ploidy != 1) {
-                        carried.push_back(phase->trav_second);
-                    }
+    auto scan_node = [&](const handle_t& node, bool block_called) {
+        const auto on_node = edits_on.find(graph.get_id(node));
+        if (on_node == edits_on.end()) {
+            return;
+        }
+        for (const StagedSite* edit : on_node->second) {
+            const LinkageCollector::PhaseCall* phase = phases.rendered(edit->record_key);
+            vector<int> carried = edit->genotype;
+            if (phase != nullptr) {
+                carried = {phase->trav_first};
+                if (phase->ploidy != 1) {
+                    carried.push_back(phase->trav_second);
                 }
-                const bool called = std::ranges::any_of(carried, [&](int allele) {
-                    return allele != edit->alleles.ref_allele;
-                });
+            }
+            const bool called = std::ranges::any_of(carried, [&](int allele) {
+                return allele != edit->alleles.ref_allele;
+            });
+            if (block_called) {
                 changed = changed || called;
-                if (std::ranges::find(found, edit->record_key) == found.end()) {
-                    found.push_back(edit->record_key);
-                    if (unphased != nullptr && called
-                        && phases.rendered(edit->record_key) == nullptr) {
-                        ++*unphased;
-                    }
+            }
+            if (std::ranges::find(found, edit->record_key) == found.end()) {
+                found.push_back(edit->record_key);
+                if (unphased != nullptr && called && phase == nullptr) {
+                    ++*unphased;
                 }
             }
         }
+    };
+    for (const vector<handle_t>& junction : run.junctions) {
+        for (const handle_t& node : junction) {
+            scan_node(node, true);
+        }
+    }
+    for (size_t i = 1; i < run.left_nodes.size(); ++i) {
+        scan_node(run.left_nodes[i], false);
+    }
+    for (size_t i = 0; i + 1 < run.right_nodes.size(); ++i) {
+        scan_node(run.right_nodes[i], false);
     }
     return changed;
 }
@@ -245,15 +263,30 @@ void ProposalStep::build_site(const Parts& parts, const AlleleSplicer& splicer,
     }
     // The alleles so far spell what was called at the member sites.
     const size_t first_proposal = across.walks.size();
+    bool proposal_changes_called = false;
     for (const AlleleProposal& proposal : proposed.proposals) {
+        if (proposal.strand >= 0 && proposal.strand < 2 && strand_bases[proposal.strand]
+            && proposal.allele != *strand_bases[proposal.strand]) {
+            proposal_changes_called = true;
+        }
         enter(proposal, true);
     }
-    if (across.walks.size() == first_proposal) {
+    const bool hifi_hp_model = parts.genotyper->calculator().hp_model() != nullptr;
+    if (across.walks.size() == first_proposal
+        && !should_build_without_new_walk(assembled, run, proposal_changes_called, hifi_hp_model)) {
         // Each proposal is what a strand is called as, or the reference.
         return;
     }
+    const optional<handle_t> start_override =
+        run.left_nodes.size() >= 2 ? optional<handle_t>(run.left_nodes.front()) : std::nullopt;
+    const optional<handle_t> end_override =
+        run.right_nodes.size() >= 2 ? optional<handle_t>(run.right_nodes.back()) : std::nullopt;
     proposed.site = parts.tree_genotyper->merged_site(first, last, std::move(across),
-                                                      first_proposal);
+                                                      first_proposal, start_override, end_override);
+    if (proposed.site && !assembled && loses_spanning_reads(sites, run, *proposed.site)) {
+        proposed.site.reset();
+        return;
+    }
     if (proposed.site) {
         // The proposals of one site come from one proposer.
         (assembled ? proposed.site->first_assembled_allele
@@ -275,22 +308,57 @@ void ProposalStep::build_site(const Parts& parts, const AlleleSplicer& splicer,
             }
             genotype.push_back(allele_of[found - interiors.begin()]);
         }
-        if (genotype.size() != (size_t)proposed.site->ploidy) {
-            return;
-        }
-        // The score keeps that genotype alone, at the likelihood the reads gave it, so that the
-        // linkage model chooses it; its qualities are not written.
-        SiteScore& score = *proposed.site->score;
-        vector<int> sorted = genotype;
-        std::ranges::sort(sorted);
-        const auto had = score.genotype_lls.find(sorted);
-        const double ll = had != score.genotype_lls.end() ? had->second : 0.0;
-        score.genotype_lls = {{sorted, ll}};
-        score.alt_ploidy_info.reset();
-        score.alt_ploidy_best.clear();
-        score.pinned = true;
-        proposed.site->genotype = std::move(genotype);
+        pin_genotype(*proposed.site, std::move(genotype));
     }
+}
+
+void ProposalStep::pin_genotype(StagedSite& site, vector<int> genotype) {
+    if (site.score == nullptr || genotype.size() != (size_t)site.ploidy) {
+        return;
+    }
+    // The score keeps that genotype alone, at the likelihood the reads gave it, so that the
+    // linkage model chooses it; its qualities are not written.
+    SiteScore& score = *site.score;
+    vector<int> sorted = genotype;
+    std::ranges::sort(sorted);
+    const auto had = score.genotype_lls.find(sorted);
+    const double ll = had != score.genotype_lls.end() ? had->second : 0.0;
+    score.genotype_lls = {{sorted, ll}};
+    score.alt_ploidy_info.reset();
+    score.alt_ploidy_best.clear();
+    score.pinned = true;
+    site.genotype = std::move(genotype);
+}
+
+bool ProposalStep::should_build_without_new_walk(bool assembled, const SiteRun& run,
+                                                 bool proposal_changes_called,
+                                                 bool hifi_hp_model) {
+    if (run.extended()) {
+        return true;
+    }
+    return !assembled && run.members.size() > 1 && proposal_changes_called && hifi_hp_model;
+}
+
+bool ProposalStep::loses_spanning_reads(const vector<StagedSite*>& sites, const SiteRun& run,
+                                        const StagedSite& merged, uint32_t min_member_reads,
+                                        double max_loss_fraction) {
+    if (run.members.size() <= 1 || merged.score == nullptr) {
+        return false;
+    }
+    uint32_t min_member_reads_seen = std::numeric_limits<uint32_t>::max();
+    for (const size_t member_idx : run.members) {
+        if (member_idx >= sites.size() || sites[member_idx] == nullptr
+            || sites[member_idx]->score == nullptr) {
+            return false;
+        }
+        min_member_reads_seen =
+            std::min(min_member_reads_seen, sites[member_idx]->score->spans.reads);
+    }
+    if (min_member_reads_seen < min_member_reads) {
+        return false;
+    }
+    return (double)merged.score->spans.reads
+           < (1.0 - max_loss_fraction) * (double)min_member_reads_seen;
 }
 
 void ProposalStep::spell_called(const Parts& parts, const AlleleSplicer& splicer,
@@ -321,6 +389,26 @@ void ProposalStep::spell_called(const Parts& parts, const AlleleSplicer& splicer
             }
         }
     }
+    auto add_flank = [&](const vector<handle_t>& nodes, size_t from, size_t to, bool prepend) {
+        if (nodes.size() < 2) {
+            return;
+        }
+        string seq;
+        for (size_t i = from; i < to; ++i) {
+            seq += graph.get_sequence(nodes[i]);
+        }
+        for (int strand = 0; strand < 2; ++strand) {
+            if (crosses[strand]) {
+                if (prepend) {
+                    called[strand].insert(0, seq);
+                } else {
+                    called[strand] += seq;
+                }
+            }
+        }
+    };
+    add_flank(run.left_nodes, 1, run.left_nodes.size(), true);
+    add_flank(run.right_nodes, 0, run.right_nodes.size() - 1, false);
 }
 
 
@@ -363,6 +451,7 @@ ProposalStep::Dispatched ProposalStep::dispatch(const Parts& parts, const Allele
     for (size_t i = 0; i < placed.size(); ++i) {
         dispatched.phased[i] = placed[i].second;
     }
+    dispatched.order.reserve(dispatched.phased.size());
     for (size_t i = 0; i < dispatched.phased.size(); ++i) {
         dispatched.order[dispatched.phased[i]] = i;
     }
@@ -491,31 +580,45 @@ size_t ProposalStep::run(ReadConsensusStep& consensus, AssemblyProposer& assembl
             build_site(parts, splicer, sites, aligner, run);
         });
     }
-    // One commit takes both proposers' sites, in the order of the snarls dispatch visited, so
-    // the members are renumbered as indices of both lists together.
-    vector<StagedSite*> both = sites;
-    for (const SiteProposals& one : assembled) {
-        for (const size_t member : one.run.members) {
-            both.push_back(dispatched.top_level[member]);
+    size_t filed = 0;
+    if (assembled.empty()) {
+        // Without assembled sites, `sites` is already in dispatch order and no renumbering is
+        // needed.
+        filed = commit(parts, sites, proposed);
+    } else {
+        // One commit takes both proposers' sites, in the order of the snarls dispatch visited, so
+        // the members are renumbered as indices of both lists together.
+        size_t extra = 0;
+        for (const SiteProposals& one : assembled) {
+            extra += one.run.members.size();
         }
-    }
-    std::ranges::sort(both, {}, [&](StagedSite* site) { return dispatched.order.at(site); });
-    unordered_map<const StagedSite*, size_t> index_of;
-    for (size_t i = 0; i < both.size(); ++i) {
-        index_of[both[i]] = i;
-    }
-    auto renumber = [&](vector<SiteProposals>& runs, const vector<StagedSite*>& from) {
-        for (SiteProposals& run : runs) {
-            for (size_t& member : run.run.members) {
-                member = index_of.at(from[member]);
+        vector<StagedSite*> both;
+        both.reserve(sites.size() + extra);
+        both.insert(both.end(), sites.begin(), sites.end());
+        for (const SiteProposals& one : assembled) {
+            for (const size_t member : one.run.members) {
+                both.push_back(dispatched.top_level[member]);
             }
         }
-    };
-    renumber(proposed, sites);
-    renumber(assembled, dispatched.top_level);
-    proposed.insert(proposed.end(), std::make_move_iterator(assembled.begin()),
-                    std::make_move_iterator(assembled.end()));
-    const size_t filed = commit(parts, both, proposed);
+        std::ranges::sort(both, {}, [&](StagedSite* site) { return dispatched.order.at(site); });
+        unordered_map<const StagedSite*, size_t> index_of;
+        index_of.reserve(both.size());
+        for (size_t i = 0; i < both.size(); ++i) {
+            index_of[both[i]] = i;
+        }
+        auto renumber = [&](vector<SiteProposals>& runs, const vector<StagedSite*>& from) {
+            for (SiteProposals& run : runs) {
+                for (size_t& member : run.run.members) {
+                    member = index_of.at(from[member]);
+                }
+            }
+        };
+        renumber(proposed, sites);
+        renumber(assembled, dispatched.top_level);
+        proposed.insert(proposed.end(), std::make_move_iterator(assembled.begin()),
+                        std::make_move_iterator(assembled.end()));
+        filed = commit(parts, both, proposed);
+    }
 
     // The phase is frozen again before the render, once it is final.
     parts.phase_table->freeze_for_render(false);
@@ -636,7 +739,137 @@ void ProposalStep::report(ostream& out, const ReadConsensusCounts& proposed) con
         << " of them called with a consensus allele; consensus alleles: " << counted.threaded
         << " as a walk with changes, " << counted.unspelled
         << " as bases where a strand has no walk across the site; left alone: " << proposed.over_cap
-        << " snarls over a limit of the scorer" << endl;
+        << " snarls over a limit of the scorer";
+    if (proposed.homopolymer_genotypes > 0) {
+        out << "; homopolymer genotypes set: " << proposed.homopolymer_genotypes;
+    }
+    if (proposed.deep_tail_edits > 0) {
+        out << "; deep tail edits: " << proposed.deep_tail_edits;
+    }
+    out << endl;
+}
+
+/// Return true if `edit` should be absorbed by `merged` (a read-consensus run that replaced its
+/// members): true when `edit` is uncalled, or when every explicit change on the called alt
+/// allele(s) of `edit` is covered by an edit on some called allele of `merged` (allowing
+/// same-edit shifts across neighboring steps/repeats, or same-delta indel shifts on the same
+/// node, or when the edited node is absent from every called allele of `merged`, or a called
+/// allele is a walkless sequence allele).
+bool edit_covered_by_merged(const HandleGraph& graph, const PhaseTable& phases,
+                                   const StagedSite& edit, const StagedSite& merged) {
+    vector<int> carried = edit.genotype;
+    if (const LinkageCollector::PhaseCall* phase = phases.rendered(edit.record_key)) {
+        carried = {phase->trav_first};
+        if (phase->ploidy != 1) {
+            carried.push_back(phase->trav_second);
+        }
+    }
+    const bool called = std::ranges::any_of(carried, [&](int allele) {
+        return allele != edit.alleles.ref_allele;
+    });
+    if (!called) {
+        return true;
+    }
+    for (const int allele : carried) {
+        if (allele == edit.alleles.ref_allele || allele < 0
+            || (size_t)allele >= edit.alleles.walks.size()
+            || (size_t)allele >= edit.alleles.edits.size()
+            || edit.alleles.edits[allele].empty()) {
+            continue;
+        }
+        const Traversal& edit_walk = edit.alleles.walks[allele];
+        for (const AlleleEdit& ae : edit.alleles.edits[allele]) {
+            if (ae.step >= edit_walk.size()) {
+                continue;
+            }
+            const handle_t edit_step = edit_walk[ae.step];
+            const nid_t nid = graph.get_id(edit_step);
+            const size_t node_len = graph.get_length(edit_step);
+            const bool e_rev = graph.get_is_reverse(edit_step);
+            const size_t e_begin = e_rev
+                ? node_len - std::min(node_len, ae.at + ae.removed)
+                : ae.at;
+            const size_t e_end = e_begin + ae.removed;
+            const int64_t e_delta = (int64_t)ae.added.size() - (int64_t)ae.removed;
+
+            bool covered = false;
+            bool node_visited = false;
+            auto abs_diff = [](size_t a, size_t b) { return a > b ? a - b : b - a; };
+            for (const int m_allele : merged.genotype) {
+                if (covered) {
+                    break;
+                }
+                if (m_allele < 0 || (size_t)m_allele >= merged.alleles.walks.size()) {
+                    continue;
+                }
+                const Traversal& m_walk = merged.alleles.walks[m_allele];
+                if (m_walk.empty()) {
+                    covered = true;
+                    break;
+                }
+                vector<size_t> step_start(m_walk.size(), 0);
+                for (size_t k = 1; k < m_walk.size(); ++k) {
+                    step_start[k] = step_start[k - 1] + graph.get_length(m_walk[k - 1]);
+                }
+                for (size_t s = 0; s < m_walk.size() && !covered; ++s) {
+                    if (graph.get_id(m_walk[s]) != nid) {
+                        continue;
+                    }
+                    node_visited = true;
+                    if ((size_t)m_allele >= merged.alleles.edits.size()) {
+                        continue;
+                    }
+                    const bool m_rev = graph.get_is_reverse(m_walk[s]);
+                    const size_t e_walk_pos =
+                        step_start[s] + (m_rev ? node_len - std::min(node_len, e_end) : e_begin);
+                    const string e_added =
+                        (m_rev != e_rev) ? reverse_complement(ae.added) : ae.added;
+                    for (const AlleleEdit& me : merged.alleles.edits[m_allele]) {
+                        if (me.step >= m_walk.size()) {
+                            continue;
+                        }
+                        if (me.step == s) {
+                            const size_t m_begin = m_rev
+                                ? node_len - std::min(node_len, me.at + me.removed)
+                                : me.at;
+                            const size_t m_end = m_begin + me.removed;
+                            const bool overlap = (ae.removed == 0 && me.removed == 0)
+                                ? (e_begin == m_begin)
+                                : (m_begin <= e_end && e_begin <= m_end);
+                            const int64_t m_delta = (int64_t)me.added.size() - (int64_t)me.removed;
+                            if (overlap
+                                || (abs_diff(m_begin, e_begin) <= 32
+                                    && e_delta != 0 && e_delta == m_delta)) {
+                                covered = true;
+                                break;
+                            }
+                        }
+                        if (abs_diff(step_start[me.step] + me.at, e_walk_pos) <= 16
+                            && ae.removed == me.removed && e_added == me.added) {
+                            covered = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!covered && node_visited) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void ProposalStep::expand_absorbed_parents(StagedSiteTable& staged_sites,
+                                           const unordered_set<size_t>& absorbed_parents,
+                                           unordered_set<size_t>& absorbed) {
+    for (const size_t parent_key : absorbed_parents) {
+        if (const vector<size_t>* kids = staged_sites.children_of(parent_key)) {
+            for (const size_t kid : *kids) {
+                absorbed.insert(staged_sites.nested()[kid].record_key);
+            }
+        }
+    }
 }
 
 size_t ProposalStep::commit(const Parts& parts, const vector<StagedSite*>& sites,
@@ -651,8 +884,20 @@ size_t ProposalStep::commit(const Parts& parts, const vector<StagedSite*>& sites
     // File each site again, one at a time, in the order of the sites.
     LinkageCollector* model = parts.linker->collector();
     size_t filed = 0;
+    const bool has_edits_between = std::ranges::any_of(proposed, [](const SiteProposals& p) {
+        return !p.edits_between.empty();
+    });
+    unordered_map<size_t, StagedSite*> staged_by_key;
+    if (has_edits_between) {
+        staged_by_key = parts.staged_sites->by_key();
+    }
     // The record keys of the sites that a run made one site takes the place of.
     unordered_set<size_t> absorbed;
+    // Parent keys whose children must be absorbed after all in-place replacements finish, so
+    // children whose record_key changed in this same commit() pass are not orphaned.
+    unordered_set<size_t> absorbed_parents;
+    vector<nid_t> junction_nodes;
+    vector<nid_t> ext_nodes;
     for (size_t t = 0; t < tasks.size(); ++t) {
         SiteProposals& treated = proposed[tasks[t]];
         const SiteRun& run = treated.run;
@@ -678,12 +923,45 @@ size_t ProposalStep::commit(const Parts& parts, const vector<StagedSite*>& sites
             for (const size_t i : run.members) {
                 absorbed.insert(sites[i]->record_key);
             }
-        } else if (const vector<size_t>* kids = parts.staged_sites->children_of(site.record_key)) {
-            for (const size_t kid : *kids) {
-                absorbed.insert(parts.staged_sites->nested()[kid].record_key);
+        } else if (parts.staged_sites->children_of(site.record_key) != nullptr) {
+            absorbed_parents.insert(site.record_key);
+        }
+        junction_nodes.clear();
+        ext_nodes.clear();
+        if (!assembled && !treated.edits_between.empty()
+            && (run.left_nodes.size() >= 2 || run.right_nodes.size() >= 2)) {
+            for (const vector<handle_t>& junction : run.junctions) {
+                for (const handle_t& h : junction) {
+                    junction_nodes.push_back(parts.graph->get_id(h));
+                }
+            }
+            for (size_t i = 1; i < run.left_nodes.size(); ++i) {
+                ext_nodes.push_back(parts.graph->get_id(run.left_nodes[i]));
+            }
+            for (size_t i = 0; i + 1 < run.right_nodes.size(); ++i) {
+                ext_nodes.push_back(parts.graph->get_id(run.right_nodes[i]));
             }
         }
-        absorbed.insert(treated.edits_between.begin(), treated.edits_between.end());
+        for (const size_t edit_key : treated.edits_between) {
+            if (!assembled && !ext_nodes.empty()) {
+                const auto found = staged_by_key.find(edit_key);
+                if (found != staged_by_key.end() && !found->second->alleles.walks.empty()) {
+                    bool on_ext = false;
+                    bool on_junc = false;
+                    for (const handle_t& h : found->second->alleles.walks.front()) {
+                        const nid_t id = parts.graph->get_id(h);
+                        on_ext = on_ext || std::ranges::find(ext_nodes, id) != ext_nodes.end();
+                        on_junc = on_junc || std::ranges::find(junction_nodes, id) != junction_nodes.end();
+                    }
+                    if (on_ext && !on_junc
+                        && !edit_covered_by_merged(*parts.graph, *parts.phase_table,
+                                                   *found->second, *treated.site)) {
+                        continue;
+                    }
+                }
+            }
+            absorbed.insert(edit_key);
+        }
         model->retract(site.record_key);
         site = std::move(*treated.site);
         (assembled ? changed_assembled : changed).push_back(site.record_key);
@@ -694,6 +972,7 @@ size_t ProposalStep::commit(const Parts& parts, const vector<StagedSite*>& sites
     // Remove what the merged sites take the place of, which can be a site that gained an allele
     // or was made of a run itself. This moves the staged sites, so nothing above is read after
     // it.
+    expand_absorbed_parents(*parts.staged_sites, absorbed_parents, absorbed);
     if (!absorbed.empty()) {
         unordered_set<size_t> removed;
         parts.staged_sites->remove_with_nested(absorbed, [&](const StagedSite& gone) {

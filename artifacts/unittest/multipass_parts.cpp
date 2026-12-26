@@ -289,6 +289,90 @@ TEST_CASE("A strand from another run counts in the anchor path as far as the run
     REQUIRE(strands.read_strand_log_odds(20, "far") == Approx(-near).epsilon(1e-4));
 }
 
+TEST_CASE("Leave-run-out strand log-odds excludes every member of a multi-site run once",
+          "[graph_caller][read_consensus_step]") {
+    auto key = [](const string& name) { return (uint64_t)std::hash<std::string_view>{}(name); };
+    auto site = [&](size_t record_key, size_t phase_set, size_t run, double corr,
+                    const vector<string>& reads, float q0) {
+        PhaseSite s;
+        s.record_key = record_key;
+        s.phase_set = phase_set;
+        s.run = run;
+        s.run_correlation = corr;
+        for (const string& name : reads) {
+            s.read_key.push_back(key(name));
+            s.q0.push_back(q0);
+            s.c.push_back(1.0f);
+        }
+        return s;
+    };
+
+    ReadStrandTable strands;
+    // Run 0 contains two members (100, 101) that both push "self_only" and "mixed" to strand 0.
+    // Run 1 contains an outside site (200) that pushes "mixed" and "outside_only" to strand 1.
+    // Site 300 has NO_RUN and pushes "no_run_read" to strand 0, while 301 and 302 (also NO_RUN)
+    // form a 2-site excluded run.
+    strands.sites() = {
+        site(100, 7, 0, 1.0 - 1e-6, {"self_only", "mixed"}, 0.9f),
+        site(101, 7, 0, 1.0 - 1e-6, {"self_only", "mixed"}, 0.9f),
+        site(200, 7, 1, 1.0 - 1e-6, {"mixed", "outside_only"}, 0.1f),
+        site(300, 7, NO_RUN, 0.0, {"no_run_read"}, 0.9f),
+        site(301, 7, NO_RUN, 0.0, {"no_run_read"}, 0.9f),
+        site(302, 7, NO_RUN, 0.0, {"no_run_read"}, 0.9f),
+        site(400, 9, 0, 1.0 - 1e-6, {"other_ps"}, 0.9f),
+    };
+    auto call = [](size_t record_key, size_t phase_set) {
+        ReadStrandTable::PhaseCall pc;
+        pc.record_key = record_key;
+        pc.phase_set = phase_set;
+        return pc;
+    };
+    strands.build_lambda({call(100, 7), call(101, 7), call(200, 7), call(300, 7),
+                          call(301, 7), call(302, 7), call(400, 9)},
+                         [](const string&, size_t phase_set) { return phase_set; },
+                         StrandCalibration{1.0, 1.0}, RegenotypeParams());
+    strands.run_correlations() = RunCorrelationTable(strands.sites());
+
+    // Single-site exclusion matches `read_strand_log_odds` exactly.
+    const auto ex_single = strands.prepare_excluded_sites({100});
+    REQUIRE(strands.read_strand_log_odds_excluding(ex_single, "mixed")
+            == Approx(strands.read_strand_log_odds(100, "mixed")));
+
+    // Multi-site exclusion for {100, 101} (plus duplicate 100 to verify deduplication).
+    const auto ex_run = strands.prepare_excluded_sites({100, 101, 100});
+    REQUIRE(ex_run.record_keys.size() == 2);
+    REQUIRE(!ex_run.multi_phase_set);
+    REQUIRE(!ex_run.multi_run);
+    // "self_only" has zero outside evidence once both members are excluded (previously summing
+    // per-member `read_strand_log_odds` leaked 101 into 100 and 100 into 101!).
+    REQUIRE(strands.read_strand_log_odds_excluding(ex_run, "self_only") == 0.0);
+    // "mixed" must see ONLY the outside site 200 (negative / strand 1), NOT the other member
+    // of run 0 (positive / strand 0).
+    const double outside = strands.read_strand_log_odds_excluding(ex_run, "outside_only");
+    REQUIRE(outside < 0.0);
+    REQUIRE(strands.read_strand_log_odds_excluding(ex_run, "mixed")
+            == Approx(outside).epsilon(1e-6));
+    // A read from another phase set returns NaN.
+    REQUIRE(std::isnan(strands.read_strand_log_odds_excluding(ex_run, "other_ps")));
+
+    // Excluding {100, 400} spans two phase sets -> NaN for any known read.
+    const auto ex_mps = strands.prepare_excluded_sites({100, 400});
+    REQUIRE(ex_mps.multi_phase_set);
+    REQUIRE(std::isnan(strands.read_strand_log_odds_excluding(ex_mps, "mixed")));
+
+    // Multi-site NO_RUN exclusion subtracts each member once and counts site 300 once (not twice).
+    const auto ex_norun = strands.prepare_excluded_sites({301, 302});
+    const double nr_excl = strands.read_strand_log_odds_excluding(ex_norun, "no_run_read");
+    REQUIRE(nr_excl == Approx(std::log(9.0)).epsilon(1e-6));
+    REQUIRE(nr_excl == Approx(-outside).epsilon(1e-4));
+    REQUIRE(nr_excl < strands.read_strand_log_odds(301, "no_run_read"));
+
+    // Uncorrelated outside run shrinks to 0 even when both members are excluded.
+    strands.sites()[2].run_correlation = 0.0;
+    strands.run_correlations() = RunCorrelationTable(strands.sites());
+    REQUIRE(strands.read_strand_log_odds_excluding(ex_run, "mixed") == 0.0);
+}
+
 TEST_CASE("A parent's phase swap carries its nested strands and their haplotypes with it",
           "[graph_caller]") {
     const size_t W = LinkageModel::NO_HAPLOTYPE;

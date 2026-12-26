@@ -1,8 +1,12 @@
 #include "off_panel.hpp"
+#include "hp_likelihood.hpp"
 #include "limit_counts.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cmath>
+#include <limits>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
@@ -22,6 +26,189 @@ using namespace std;
 double EditCandidate::fraction() const {
     const uint32_t covering = alt_fragments + ref_fragments + other_fragments;
     return covering == 0 ? 0.0 : (double)alt_fragments / (double)covering;
+}
+
+namespace {
+
+/// Compute sum_{i=lo}^{hi-1} exp(log_term(i)) stably using log-sum-exp, preserving exact
+/// iteration order.
+template <typename LogTerm>
+double log_sum_exp_range(int lo, int hi, const LogTerm& log_term) {
+    vector<double> terms;
+    terms.reserve(static_cast<size_t>(hi - lo));
+    double top = -std::numeric_limits<double>::infinity();
+    for (int i = lo; i < hi; ++i) {
+        const double lt = log_term(i);
+        top = std::max(top, lt);
+        terms.push_back(lt);
+    }
+    double sum = 0.0;
+    for (double lt : terms) {
+        sum += std::exp(lt - top);
+    }
+    return std::min(1.0, std::exp(top) * sum);
+}
+
+}  // namespace
+
+double poisson_upper_tail(int k, double mean) {
+    if (k <= 0) {
+        return 1.0;
+    }
+    if (mean <= 0.0) {
+        return 0.0;
+    }
+    if (mean < 700.0) {
+        double below = 0.0;
+        double term = std::exp(-mean);
+        for (int i = 0; i < k; ++i) {
+            below += term;
+            term *= mean / static_cast<double>(i + 1);
+        }
+        return std::max(0.0, 1.0 - below);
+    }
+    const double log_m = std::log(mean);
+    if (static_cast<double>(k) <= mean) {
+        const double below = log_sum_exp_range(0, k, [&](int i) {
+            return -mean + static_cast<double>(i) * log_m - std::lgamma(static_cast<double>(i + 1));
+        });
+        return std::max(0.0, 1.0 - below);
+    }
+    const double top = -mean + static_cast<double>(k) * log_m
+                       - std::lgamma(static_cast<double>(k + 1));
+    double term = 1.0;
+    double total = 1.0;
+    int i = k;
+    while (term > 1e-16 * total) {
+        term *= mean / static_cast<double>(i + 1);
+        total += term;
+        ++i;
+    }
+    return std::min(1.0, std::exp(top) * total);
+}
+
+double binomial_upper_tail(int k, int n, double p) {
+    if (k <= 0) {
+        return 1.0;
+    }
+    if (n <= 0 || k > n || p <= 0.0) {
+        return 0.0;
+    }
+    if (p >= 1.0) {
+        return 1.0;
+    }
+    const double log_q = std::log(1.0 - p);
+    if (static_cast<double>(n) * log_q > -700.0) {
+        double below = 0.0;
+        double term = std::pow(1.0 - p, static_cast<double>(n));
+        for (int i = 0; i < k; ++i) {
+            below += term;
+            term *= static_cast<double>(n - i) / static_cast<double>(i + 1) * p / (1.0 - p);
+        }
+        return std::max(0.0, 1.0 - below);
+    }
+    const double log_p = std::log(p);
+    const double log_n1 = std::lgamma(static_cast<double>(n + 1));
+    auto log_pmf = [&](int i) {
+        return log_n1 - std::lgamma(static_cast<double>(i + 1))
+               - std::lgamma(static_cast<double>(n - i + 1))
+               + static_cast<double>(i) * log_p
+               + static_cast<double>(n - i) * log_q;
+    };
+    if (static_cast<double>(k) >= static_cast<double>(n) * p) {
+        return log_sum_exp_range(k, n + 1, log_pmf);
+    }
+    return std::max(0.0, 1.0 - log_sum_exp_range(0, k, log_pmf));
+}
+
+bool is_foreign_copy_counts(int n_big, int n_small, double median) {
+    if (median <= 0.0 || n_big < 0 || n_small < 0) {
+        return false;
+    }
+    return poisson_upper_tail(n_big, median / 2.0) < kForeignCopyAlpha
+           && 1.0 - binomial_upper_tail(n_small + 1, n_big + n_small, 0.5) < kForeignCopyAlpha;
+}
+
+bool EditCallBar::fails_foreign_copy_depth_gate(double depth_ratio, int ref_reads, int alt_reads,
+                                                double expected_depth) const {
+    if (collapsed_depth_ratio <= 0.0 || !(depth_ratio > collapsed_depth_ratio)) {
+        return false;
+    }
+    if (ref_reads <= 0 || alt_reads <= 0 || expected_depth <= 0.0) {
+        return false;
+    }
+    const double alt_frac = static_cast<double>(alt_reads) / static_cast<double>(ref_reads + alt_reads);
+    if (alt_frac >= foreign_copy_max_alt_fraction) {
+        return false;
+    }
+    return is_foreign_copy_counts(ref_reads, alt_reads, expected_depth);
+}
+
+bool is_pure_hp_indel(const EditCandidate& candidate) {
+    if (!candidate.is_indel() || candidate.sequence.empty() || candidate.homopolymer < 2) {
+        return false;
+    }
+    const char first = (char)std::toupper((unsigned char)candidate.sequence[0]);
+    if (first != 'A' && first != 'C' && first != 'G' && first != 'T') {
+        return false;
+    }
+    for (char ch : candidate.sequence) {
+        if ((char)std::toupper((unsigned char)ch) != first) {
+            return false;
+        }
+    }
+    return true;
+}
+
+double hp_indel_llr(const EditCandidate& candidate, const HomopolymerModel& model) {
+    if (!is_pure_hp_indel(candidate)) {
+        return 0.0;
+    }
+    const int base = hp_base_code(candidate.sequence[0]);
+    if (base < 0) {
+        return 0.0;
+    }
+    const int n_ref = (int)candidate.homopolymer;
+    const int delta = (candidate.kind == 'I' ? 1 : -1) * (int)candidate.sequence.size();
+    const int n_alt = n_ref + delta;
+    if (n_ref < 2 || n_alt < 2) {
+        return 0.0;
+    }
+    if (!model.covers(base, n_ref) || !model.covers(base, n_alt)) {
+        return 0.0;
+    }
+    const double k_alt = (double)candidate.alt_fragments;
+    const double k_ref = (double)candidate.ref_fragments;
+    if (k_alt <= 0.0) {
+        return 0.0;
+    }
+    const double ln_p_rr = model.ln_prob(base, HP_FLANK_UNKNOWN, HP_FLANK_UNKNOWN,
+                                         n_ref, n_ref, HP_STRAND_UNKNOWN);
+    const double ln_p_ra = model.ln_prob(base, HP_FLANK_UNKNOWN, HP_FLANK_UNKNOWN,
+                                         n_ref, n_alt, HP_STRAND_UNKNOWN);
+    const double ln_p_ar = model.ln_prob(base, HP_FLANK_UNKNOWN, HP_FLANK_UNKNOWN,
+                                         n_alt, n_ref, HP_STRAND_UNKNOWN);
+    const double ln_p_aa = model.ln_prob(base, HP_FLANK_UNKNOWN, HP_FLANK_UNKNOWN,
+                                         n_alt, n_alt, HP_STRAND_UNKNOWN);
+
+    const double p_rr = std::exp(ln_p_rr);
+    const double p_ra = std::exp(ln_p_ra);
+    const double p_ar = std::exp(ln_p_ar);
+    const double p_aa = std::exp(ln_p_aa);
+
+    const double ln_het_ref = std::log(std::max(1e-300, 0.5 * (p_rr + p_ar)));
+    const double ln_het_alt = std::log(std::max(1e-300, 0.5 * (p_ra + p_aa)));
+
+    const double llr_het = k_alt * (ln_het_alt - ln_p_ra) + k_ref * (ln_het_ref - ln_p_rr);
+    const double llr_hom = k_alt * (ln_p_aa - ln_p_ra) + k_ref * (ln_p_ar - ln_p_rr);
+    return std::max(llr_het, llr_hom);
+}
+
+bool EditCallBar::hp_admits_indel(const EditCandidate& candidate) const {
+    if (hp_model == nullptr || candidate.homopolymer < 5 || !is_pure_hp_indel(candidate)) {
+        return false;
+    }
+    return hp_indel_llr(candidate, *hp_model) >= hp_min_llr;
 }
 
 namespace {
@@ -61,21 +248,33 @@ bool base_quality_ok(const string& qual, size_t r, int min_q) {
     return qual.empty() || (r < qual.size() && (int)(uint8_t)qual[r] >= min_q);
 }
 
+constexpr std::array<char, 256> make_norm_base_lut(bool revcomp) {
+    std::array<char, 256> lut{};
+    lut[static_cast<unsigned char>('A')] = revcomp ? 'T' : 'A';
+    lut[static_cast<unsigned char>('a')] = revcomp ? 'T' : 'A';
+    lut[static_cast<unsigned char>('C')] = revcomp ? 'G' : 'C';
+    lut[static_cast<unsigned char>('c')] = revcomp ? 'G' : 'C';
+    lut[static_cast<unsigned char>('G')] = revcomp ? 'C' : 'G';
+    lut[static_cast<unsigned char>('g')] = revcomp ? 'C' : 'G';
+    lut[static_cast<unsigned char>('T')] = revcomp ? 'A' : 'T';
+    lut[static_cast<unsigned char>('t')] = revcomp ? 'A' : 'T';
+    return lut;
+}
+
+inline constexpr std::array<char, 256> kNormBaseFwd = make_norm_base_lut(false);
+inline constexpr std::array<char, 256> kNormBaseRev = make_norm_base_lut(true);
+
 /// Read base `i` of the aligned edit `e` along the node's forward strand into `base`: 0 for a
 /// match, or the substituted base. False for a substituted base other than A, C, G or T.
-bool forward_read_base(const Edit& e, size_t i, bool reverse, char& base) {
-    base = 0;
-    if (e.sequence().empty()) {
+inline bool forward_read_base(const Edit& e, size_t i, bool reverse, char& base) {
+    const string& seq = e.sequence();
+    if (seq.empty()) {
+        base = 0;
         return true;
     }
-    base = (char)toupper(e.sequence()[i]);
-    if (base != 'A' && base != 'C' && base != 'G' && base != 'T') {
-        return false;
-    }
-    if (reverse) {
-        base = reverse_complement(base);
-    }
-    return true;
+    const auto c = static_cast<unsigned char>(seq[i]);
+    base = reverse ? kNormBaseRev[c] : kNormBaseFwd[c];
+    return base != 0;
 }
 
 /// Give `visit` the node, forward offset and forward base (0 for a match) of each aligned base of
@@ -151,29 +350,6 @@ namespace {
 /// The source of the reads to count, which calls its argument on each read.
 using ReadSource = function<void(const function<void(const Alignment&)>&)>;
 
-/// Return how many of the read's aligned bases on the nodes `owns` accepts have a quality below
-/// `min_q`, which the counts leave out.
-size_t low_quality_bases(const HandleGraph& graph, const Alignment& aln, int min_q,
-                         const function<bool(nid_t)>& owns) {
-    const string& qual = aln.quality();
-    size_t low = 0;
-    size_t read_pos = 0;
-    for (const Mapping& m : aln.path().mapping()) {
-        const nid_t node = m.position().node_id();
-        const bool take = !qual.empty() && owns(node) && graph.has_node(node);
-        for (const Edit& e : m.edit()) {
-            const auto to = (size_t)e.to_length();
-            if (take && (size_t)e.from_length() == to) {
-                for (size_t r = read_pos; r < read_pos + to && r < qual.size(); ++r) {
-                    low += (int)(uint8_t)qual[r] < min_q ? 1 : 0;
-                }
-            }
-            read_pos += to;
-        }
-    }
-    return low;
-}
-
 /// Collect the substitutions the reads make on the nodes `owns` accepts, sorted.
 vector<Observation> collect_substitutions(const HandleGraph& graph, const ReadSource& for_each_read,
                                           const function<bool(nid_t)>& owns,
@@ -195,20 +371,72 @@ vector<Observation> collect_substitutions(const HandleGraph& graph, const ReadSo
             }
             return;
         }
-        if (const size_t low = low_quality_bases(graph, aln, params.min_base_quality, owns)) {
-            below_quality.note(low, low, (size_t)params.min_base_quality);
-        } else if (owns_start && aln.quality().empty() && params.min_base_quality > 0) {
-            // Every base of such a read passes the floor untested.
-            no_quality.note(0, 0, (size_t)params.min_base_quality);
+        const string& qual = aln.quality();
+        const int min_q = params.min_base_quality;
+        const bool check_q = !qual.empty() && min_q > 0;
+        const int32_t mapq = aln.mapping_quality();
+        size_t low = 0;
+        size_t read_pos = 0;
+        bool has_fragment = false;
+        uint64_t fragment = 0;
+        for (const Mapping& m : aln.path().mapping()) {
+            const nid_t node = m.position().node_id();
+            const bool take = owns(node) && graph.has_node(node);
+            if (!take) {
+                for (const Edit& e : m.edit()) {
+                    read_pos += (size_t)e.to_length();
+                }
+                continue;
+            }
+            const bool reverse = m.position().is_reverse();
+            auto node_pos = (size_t)m.position().offset();
+            size_t node_len = 0;
+            bool have_node_len = false;
+            for (const Edit& e : m.edit()) {
+                const auto from = (size_t)e.from_length();
+                const auto to = (size_t)e.to_length();
+                if (from == to && from > 0) {
+                    if (check_q) {
+                        const size_t q_end = std::min(read_pos + to, qual.size());
+                        for (size_t r = read_pos; r < q_end; ++r) {
+                            low += (int)(uint8_t)qual[r] < min_q ? 1 : 0;
+                        }
+                    }
+                    const string& seq = e.sequence();
+                    if (!seq.empty()) {
+                        if (!have_node_len) {
+                            node_len = graph.get_length(graph.get_handle(node));
+                            have_node_len = true;
+                        }
+                        const auto& lut = reverse ? kNormBaseRev : kNormBaseFwd;
+                        for (size_t i = 0; i < from; ++i) {
+                            const size_t visited = node_pos + i;
+                            if (visited >= node_len || !base_quality_ok(qual, read_pos + i, min_q)) {
+                                continue;
+                            }
+                            const char base = lut[static_cast<unsigned char>(seq[i])];
+                            if (base != 0) {
+                                if (!has_fragment) {
+                                    fragment = name_hash(aln.name());
+                                    has_fragment = true;
+                                }
+                                alts.emplace_back(
+                                    node, (uint32_t)(reverse ? node_len - 1 - visited : visited),
+                                    base, fragment, mapq);
+                            }
+                        }
+                    }
+                }
+                node_pos += from;
+                read_pos += to;
+            }
         }
-        const uint64_t fragment = name_hash(aln.name());
-        for_each_aligned_base(graph, aln, params.min_base_quality, owns,
-                              [&](nid_t node, uint32_t offset, char base) {
-                                  if (base != 0) {
-                                      alts.emplace_back(node, offset, base, fragment,
-                                                        aln.mapping_quality());
-                                  }
-                              });
+        if (low > 0) {
+            below_quality.note(low, low, (size_t)min_q);
+        } else if (owns_start && qual.empty() && min_q > 0) {
+            // Every base of such a read passes the floor untested.
+            no_quality.note(0, 0, (size_t)min_q);
+        }
     });
     add_limit_count(Limit::offpanel_mapq, below_mapq);
     add_limit_count(Limit::offpanel_base_quality, below_quality);
@@ -538,6 +766,8 @@ struct IndelObservationRow {
     /// The `ReadWalk::walk_hash` of the nodes from the anchor's to that of the first base after the
     /// tract.
     uint64_t walk_hash;
+    /// True when this key represents a cluster of nearby-length large indel buckets.
+    bool clustered = false;
 
     /// Whether two rows are of the same indel.
     bool same_key(const IndelObservationRow& o) const {
@@ -682,12 +912,36 @@ void file_read_indels(const HandleGraph& graph, const ReadWalk& walk, uint64_t f
     }
 }
 
+/// Whether two indel lengths lie within the clustering tolerance (±10%, floor 2 bp).
+inline bool indel_lengths_compatible(uint32_t a, uint32_t b) {
+    const uint32_t lo = std::min(a, b);
+    const uint32_t hi = std::max(a, b);
+    return (hi - lo) <= std::max<uint32_t>(2, lo / 10);
+}
+
 /// Return one row for each key in the sorted `rows` that at least `min_fragments` fragments carry,
 /// with the walk most of the key's reads take to the end of its tract. Keys no read covers to the
-/// end of the tract are left out. The keys come out sorted by node.
+/// end of the tract are left out. When `cluster_large_indels` is true, rows with length at least
+/// `cluster_min_length` at the same (node, offset, kind) within `indel_lengths_compatible` are
+/// greedily clustered around the most-supported bucket so length/sequence jitter does not fragment
+/// them below `min_fragments`. The keys come out sorted by node.
 vector<IndelObservationRow> recurring_indel_keys(const vector<IndelObservationRow>& rows,
-                                                 size_t min_fragments) {
+                                                 size_t min_fragments,
+                                                 bool cluster_large_indels = false,
+                                                 uint32_t cluster_min_length = 50) {
+    struct LargeBucket {
+        size_t begin;
+        size_t end;
+        size_t fragments;
+        IndelObservationRow rep;
+        map<pair<uint32_t, uint64_t>, size_t> walks;
+    };
+    auto best_walk = [](const map<pair<uint32_t, uint64_t>, size_t>& w) {
+        // Ties go to the first walk in map order.
+        return std::ranges::max_element(w, {}, [](const auto& entry) { return entry.second; });
+    };
     vector<IndelObservationRow> keys;
+    vector<LargeBucket> large_buckets;
     for (size_t i = 0; i < rows.size();) {
         size_t j = i;
         size_t fragments = 0;
@@ -701,16 +955,89 @@ vector<IndelObservationRow> recurring_indel_keys(const vector<IndelObservationRo
                 ++walks[make_pair(rows[j].span, rows[j].walk_hash)];
             }
         }
-        if (fragments >= min_fragments && !walks.empty()) {
-            // Ties go to the first walk in map order.
-            const auto best = std::ranges::max_element(
-                walks, {}, [](const auto& entry) { return entry.second; });
+        if (cluster_large_indels && rows[i].length >= cluster_min_length) {
+            large_buckets.push_back(LargeBucket{i, j, fragments, rows[i], std::move(walks)});
+        } else if (fragments >= min_fragments && !walks.empty()) {
+            const auto best = best_walk(walks);
             IndelObservationRow key = rows[i];
             key.span = best->first.first;
             key.walk_hash = best->first.second;
             keys.push_back(key);
         }
         i = j;
+    }
+    if (!large_buckets.empty()) {
+        // Group large buckets by (node, offset, kind).
+        for (size_t i = 0; i < large_buckets.size();) {
+            size_t j = i;
+            const auto& first = large_buckets[i].rep;
+            while (j < large_buckets.size() && large_buckets[j].rep.node == first.node
+                   && large_buckets[j].rep.offset == first.offset
+                   && large_buckets[j].rep.kind == first.kind) {
+                ++j;
+            }
+            // Order buckets by support descending (tie-break by length/hash for determinism).
+            vector<size_t> order;
+            order.reserve(j - i);
+            for (size_t k = i; k < j; ++k) {
+                order.push_back(k);
+            }
+            std::ranges::sort(order, [&](size_t a, size_t b) {
+                if (large_buckets[a].fragments != large_buckets[b].fragments) {
+                    return large_buckets[a].fragments > large_buckets[b].fragments;
+                }
+                if (large_buckets[a].rep.length != large_buckets[b].rep.length) {
+                    return large_buckets[a].rep.length < large_buckets[b].rep.length;
+                }
+                return large_buckets[a].rep.sequence_hash < large_buckets[b].rep.sequence_hash;
+            });
+            vector<uint8_t> used(order.size(), 0);
+            for (size_t a = 0; a < order.size(); ++a) {
+                if (used[a]) {
+                    continue;
+                }
+                used[a] = 1;
+                const LargeBucket& seed = large_buckets[order[a]];
+                vector<uint64_t> frags;
+                map<pair<uint32_t, uint64_t>, size_t> walks = seed.walks;
+                size_t members = 1;
+                for (size_t r = seed.begin; r < seed.end; ++r) {
+                    frags.push_back(rows[r].fragment);
+                }
+                for (size_t b = a + 1; b < order.size(); ++b) {
+                    if (used[b]) {
+                        continue;
+                    }
+                    const LargeBucket& cand = large_buckets[order[b]];
+                    if (!indel_lengths_compatible(seed.rep.length, cand.rep.length)) {
+                        continue;
+                    }
+                    used[b] = 1;
+                    ++members;
+                    for (size_t r = cand.begin; r < cand.end; ++r) {
+                        frags.push_back(rows[r].fragment);
+                    }
+                    for (const auto& [wk, cnt] : cand.walks) {
+                        walks[wk] += cnt;
+                    }
+                }
+                std::ranges::sort(frags);
+                const size_t total_frags =
+                    (size_t)(std::unique(frags.begin(), frags.end()) - frags.begin());
+                if (total_frags >= min_fragments && !walks.empty()) {
+                    // Prefer the seed's own walk if present so the representative sequence is
+                    // guaranteed to match the walk in Pass 2.
+                    const auto best = best_walk(!seed.walks.empty() ? seed.walks : walks);
+                    IndelObservationRow key = seed.rep;
+                    key.span = best->first.first;
+                    key.walk_hash = best->first.second;
+                    key.clustered = (members > 1);
+                    keys.push_back(key);
+                }
+            }
+            i = j;
+        }
+        std::ranges::sort(keys);
     }
     return keys;
 }
@@ -786,8 +1113,17 @@ public:
             if (!c.walk.empty()) {
                 count_floors(c, params);
             }
+            const bool hp_rescued = params.bar != nullptr && params.bar->hp_admits_indel(c);
+            // On HiFi (cluster_large_indels), a well-supported large indel (>= 50 bp) or non-HP
+            // STR/short indel carried linearly across the reference walk by >= 10 fragments at
+            // >= 30% AF can be dropped by spelled_by_panel even when the panel bubble walk failed
+            // to attract those reads (e.g. chr20:65025604, chr20:4994785, chr20:1268614).
+            const bool allow_panel_cigar =
+                params.cluster_large_indels && c.alt_fragments >= 10 && c.fraction() >= 0.30
+                && (c.sequence.size() >= LARGE_INDEL_MIN_LENGTH || !is_pure_hp_indel(c));
             if (c.walk.empty() || c.alt_fragments < params.min_fragments
-                || c.fraction() < params.min_fraction || spelled_by_panel(graph, c)) {
+                || (c.fraction() < params.min_fraction && !hp_rescued)
+                || (!allow_panel_cigar && spelled_by_panel(graph, c))) {
                 continue;
             }
             c.mean_alt_mapq = tally.mapq_count == 0
@@ -825,6 +1161,35 @@ private:
         seen.resize(first);
     }
 
+    /// Classify `walk` against key `k` at `wanted`/`after`, setting `exact_match` when matched.
+    IndelObservation classify_indel_key(const ReadWalk& walk, const IndelObservationRow& k,
+                                        const WalkIndel& wanted, int64_t after,
+                                        bool& exact_match) {
+        IndelObservation observed = observe_indel(walk.alignment(), wanted, after, &touching);
+        exact_match = (observed == IndelObservation::ALT);
+        // `wanted` has no inserted bases, so an insertion of the key's length and bases at its
+        // place reads as another indel. It is this one.
+        if (observed == IndelObservation::OTHER && touching.size() == 1 && k.kind == 'I'
+            && touching[0]->at == wanted.at && touching[0]->deleted == 0
+            && touching[0]->inserted.size() == k.length
+            && sequence_hasher(touching[0]->inserted) == k.sequence_hash) {
+            exact_match = true;
+            return IndelObservation::ALT;
+        }
+        if (observed == IndelObservation::OTHER && k.clustered && touching.size() == 1
+            && touching[0]->at == wanted.at) {
+            const bool same_kind = (k.kind == 'D') ? (touching[0]->deleted > 0)
+                                                       : (touching[0]->deleted == 0);
+            const uint32_t obs_len = (k.kind == 'D') ? touching[0]->deleted
+                                                         : (uint32_t)touching[0]->inserted.size();
+            if (same_kind && indel_lengths_compatible(obs_len, k.length)) {
+                exact_match = false;
+                return IndelObservation::ALT;
+            }
+        }
+        return observed;
+    }
+
     /// Record what `walk` says about key number `key`, anchored on the node of mapping `i`.
     void observe_key(const HandleGraph& graph, const ReadWalk& walk, size_t i, size_t key,
                      uint64_t fragment, int32_t mapq, int min_q) {
@@ -841,15 +1206,8 @@ private:
         if (k.kind == 'D') {
             wanted.deleted = k.length;
         }
-        IndelObservation observed = observe_indel(walk.alignment(), wanted, after, &touching);
-        // `wanted` has no inserted bases, so an insertion of the key's length and bases at its
-        // place reads as another indel. It is this one.
-        if (observed == IndelObservation::OTHER && touching.size() == 1 && k.kind == 'I'
-            && touching[0]->at == wanted.at && touching[0]->deleted == 0
-            && touching[0]->inserted.size() == k.length
-            && sequence_hasher(touching[0]->inserted) == k.sequence_hash) {
-            observed = IndelObservation::ALT;
-        }
+        bool exact_match = false;
+        const IndelObservation observed = classify_indel_key(walk, k, wanted, after, exact_match);
         seen.emplace_back(key, fragment, (uint8_t)observed);
         if (observed != IndelObservation::ALT) {
             return;
@@ -857,7 +1215,7 @@ private:
         KeyTally& tally = by_key[key];
         tally.mapq_total += mapq;
         ++tally.mapq_count;
-        if (tally.candidate.walk.empty()) {
+        if (tally.candidate.walk.empty() && (!k.clustered || exact_match)) {
             fill_candidate(tally.candidate, graph, walk, i, k, anchor);
         }
     }
@@ -926,7 +1284,8 @@ vector<EditCandidate> count_indel_edits(const HandleGraph& graph, const ReadSour
         return {};
     }
     std::ranges::sort(rows);
-    vector<IndelObservationRow> keys = recurring_indel_keys(rows, params.min_fragments);
+    vector<IndelObservationRow> keys = recurring_indel_keys(
+        rows, params.min_fragments, params.cluster_large_indels, params.cluster_min_length);
     if (keys.empty()) {
         return {};
     }

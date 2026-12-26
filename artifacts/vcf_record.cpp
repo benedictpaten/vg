@@ -584,6 +584,164 @@ void flatten_common_allele_ends(vcflib::Variant& variant, bool backward, size_t 
     }
 }
 
+bool left_align_variant(const PathPositionHandleGraph& graph, vcflib::Variant& variant,
+                        const string& ref_path_name) {
+    if (variant.alt.empty() || variant.alleles.size() < 2 || variant.position <= 0) {
+        return false;
+    }
+    auto upper_char = [](char c) -> char {
+        return static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    };
+    for (const string& a : variant.alleles) {
+        if (a.empty() || std::ranges::any_of(a, [&](char c) {
+                const char u = upper_char(c);
+                return u != 'A' && u != 'C' && u != 'G' && u != 'T' && u != 'N';
+            })) {
+            return false;
+        }
+    }
+    auto all_edge_equal = [&](const vector<string>& alleles, bool back) {
+        const char edge = upper_char(back ? alleles[0].back() : alleles[0].front());
+        return std::ranges::all_of(alleles, [&](const string& a) {
+            return upper_char(back ? a.back() : a.front()) == edge;
+        });
+    };
+    auto min_allele_len = [](const vector<string>& alleles) {
+        size_t m = alleles[0].size();
+        for (size_t i = 1; i < alleles.size(); ++i) {
+            m = std::min(m, alleles[i].size());
+        }
+        return m;
+    };
+
+    // Fast path: nothing to trim or rotate.
+    if (!all_edge_equal(variant.alleles, true)
+        && !(all_edge_equal(variant.alleles, false) && min_allele_len(variant.alleles) > 1)) {
+        return false;
+    }
+
+    struct PathCursor {
+        const PathPositionHandleGraph& graph;
+        step_handle_t step;
+        size_t start = 0;
+        string seq;
+        void load(step_handle_t s) {
+            step = s;
+            start = graph.get_position_of_step(s);
+            seq = graph.get_sequence(graph.get_handle_of_step(s));
+        }
+        char at(size_t pos0, bool forward) {
+            while (forward ? pos0 >= start + seq.size() : pos0 < start) {
+                if (!(forward ? graph.has_next_step(step) : graph.has_previous_step(step))) {
+                    return 0;
+                }
+                load(forward ? graph.get_next_step(step) : graph.get_previous_step(step));
+            }
+            return static_cast<char>(std::toupper(static_cast<unsigned char>(seq[pos0 - start])));
+        }
+    };
+
+    const string& path_name = ref_path_name.empty() ? variant.sequenceName : ref_path_name;
+    path_handle_t path;
+    bool found_path = false;
+    if (graph.has_path(path_name)) {
+        path = graph.get_path_handle(path_name);
+        found_path = true;
+    } else {
+        // Match a path whose base name equals `path_name` or ends with "#<path_name>" and whose
+        // reference bases at `variant.position` agree with `variant.ref`.
+        const string suffix = "#" + path_name;
+        const size_t p0 = static_cast<size_t>(variant.position - 1);
+        auto check_path = [&](const path_handle_t& candidate) {
+            if (graph.get_subrange(candidate) != PathMetadata::NO_SUBRANGE) {
+                return true;
+            }
+            const string name = graph.get_path_name(candidate);
+            if (name != path_name && !name.ends_with(suffix)) {
+                return true;
+            }
+            if (p0 + variant.ref.size() > graph.get_path_length(candidate)) {
+                return true;
+            }
+            PathCursor cur{graph, {}, 0, {}};
+            cur.load(graph.get_step_at_position(candidate, p0));
+            for (size_t i = 0; i < variant.ref.size(); ++i) {
+                if (cur.at(p0 + i, true) != upper_char(variant.ref[i])) {
+                    return true;
+                }
+            }
+            path = candidate;
+            found_path = true;
+            return false;
+        };
+        graph.for_each_path_of_sense(PathSense::REFERENCE, check_path);
+        if (!found_path) {
+            graph.for_each_path_handle(check_path);
+        }
+    }
+    if (!found_path || static_cast<size_t>(variant.position - 1) >= graph.get_path_length(path)) {
+        return false;
+    }
+
+    int64_t pos = variant.position;
+    bool cursor_init = false;
+    size_t cursor_pos0 = 0;
+    PathCursor back{graph, {}, 0, {}};
+    vector<string> alleles = variant.alleles;
+    bool changed = false;
+
+    while (all_edge_equal(alleles, true)) {
+        const size_t m = min_allele_len(alleles);
+        char prep = 0;
+        if (m == 1) {
+            if (pos <= 1) {
+                break;
+            }
+            if (!cursor_init) {
+                cursor_pos0 = static_cast<size_t>(pos - 1);
+                back.load(graph.get_step_at_position(path, cursor_pos0));
+                cursor_init = true;
+            }
+            if (cursor_pos0 == 0) {
+                break;
+            }
+            prep = back.at(--cursor_pos0, false);
+            if (prep == 0) {
+                break;
+            }
+        }
+        for (string& a : alleles) {
+            a.pop_back();
+            if (m == 1) {
+                a.insert(a.begin(), prep);
+            }
+        }
+        if (m == 1) {
+            --pos;
+        }
+        changed = true;
+    }
+
+    while (min_allele_len(alleles) > 1 && all_edge_equal(alleles, false)) {
+        for (string& a : alleles) {
+            a.erase(a.begin());
+        }
+        ++pos;
+        changed = true;
+    }
+
+    if (!changed) {
+        return false;
+    }
+    variant.position = pos;
+    variant.alleles = std::move(alleles);
+    variant.ref = variant.alleles[0];
+    for (size_t i = 1; i < variant.alleles.size(); ++i) {
+        variant.alt[i - 1] = variant.alleles[i];
+    }
+    return true;
+}
+
 int64_t base_path_position(const string& ref_path_name, int64_t along_path) {
     subrange_t subrange;
     Paths::strip_subrange(ref_path_name, &subrange);

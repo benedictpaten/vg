@@ -124,7 +124,13 @@ void MultiPassCaller::call(GraphCaller::RecurseType recurse_type,
         fill_anchors.place(sites);
         fill_anchors.resolve_reads(*read_source);
     }
-    release_reads();
+    // Keep cached windows and reader handles alive when proposal_step will fetch reads again;
+    // add_read_consensus_alleles() calls release_reads() immediately after proposal_step.run().
+    const bool keeps_reads_for_proposal =
+        (read_consensus.enabled() || assembly.enabled()) && linker.enabled();
+    if (!keeps_reads_for_proposal) {
+        release_reads();
+    }
 
     // Round 1's linkage pass, then read phasing and any further rounds, then the render.
     run_linkage_pass();
@@ -277,6 +283,31 @@ int64_t MultiPassCaller::StagedSiteEmitter::phase(const CalledSite& site,
                                         trav_to_allele, gt);
 }
 
+static void warn_vcf_line_too_long(vcflib::Variant& line) {
+    stringstream text;
+    text << line;
+    count_limit(Limit::vcf_line, 0, text.str().size(),
+                (size_t)SortedVCFWriter::max_vcf_line_length);
+    cerr << "Warning [vg call]: Skipping variant at " << line.sequenceName << ":"
+         << line.position << " with ID=" << line.id
+         << " because its line length of " << text.str().length()
+         << " exceeds vg's limit of " << SortedVCFWriter::max_vcf_line_length
+         << endl;
+}
+
+template <typename KeySet>
+static void record_non_op_indels(const vcflib::Variant& line, std::mutex& mu, KeySet& keys) {
+    if (line.infoFlags.count("OP") != 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    for (const string& alt : line.alt) {
+        if (line.ref.size() != alt.size()) {
+            keys.insert({line.sequenceName, line.position, line.ref, alt});
+        }
+    }
+}
+
 int MultiPassCaller::StagedSiteEmitter::write_blocks(const PathPositionHandleGraph& graph,
                                                      const CalledSite& site,
                                                      const SiteRecord& record) {
@@ -297,18 +328,21 @@ int MultiPassCaller::StagedSiteEmitter::write_blocks(const PathPositionHandleGra
                 // The records at one POS are ordered by the run's ID and their index among the
                 // run's records, whichever sites own them.
                 const string order = staged.flat->run->id + "_" + std::to_string(cut);
+                const bool is_single_indel = line.alt.size() == 1 && line.ref.size() != line.alt[0].size();
+                if (caller.off_panel_indel_min_qual > 0.0 && is_single_indel) {
+                    if (line.infoFlags.count("OP") != 0) {
+                        std::lock_guard<std::mutex> lock(caller.op_dedup_mutex);
+                        caller.buffered_op_indels.push_back(BufferedOpRecord{line, cut, order});
+                        return true;
+                    }
+                }
                 const bool added = output.add_variant(line, cut, false, &order);
+                if (added && caller.off_panel_indel_min_qual > 0.0) {
+                    record_non_op_indels(line, caller.op_dedup_mutex, caller.emitted_non_op_keys);
+                }
                 if (!added) {
                     // The writer refuses a line longer than it holds.
-                    stringstream text;
-                    text << line;
-                    count_limit(Limit::vcf_line, 0, text.str().size(),
-                                (size_t)SortedVCFWriter::max_vcf_line_length);
-                    cerr << "Warning [vg call]: Skipping variant at " << line.sequenceName << ":"
-                         << line.position << " with ID=" << line.id
-                         << " because its line length of " << text.str().length()
-                         << " exceeds vg's limit of " << SortedVCFWriter::max_vcf_line_length
-                         << endl;
+                    warn_vcf_line_too_long(line);
                 }
                 return added;
             },
@@ -331,6 +365,9 @@ bool MultiPassCaller::StagedSiteEmitter::withholds_record(const CalledSite& site
 void MultiPassCaller::StagedSiteEmitter::finish_record(const CalledSite& site, SiteRecord& record) {
     caller.finish_moved_record(record.variant);
     caller.add_fill_field(caller.rendered_site(site), record);
+    if (caller.off_panel_indel_min_qual > 0.0 && !caller.withholds_lines(caller.rendered_site(site))) {
+        record_non_op_indels(record.variant, caller.op_dedup_mutex, caller.emitted_non_op_keys);
+    }
 }
 
 void MultiPassCaller::StagedSiteEmitter::on_site_done(const CalledSite& site,
@@ -977,6 +1014,38 @@ RecordRenderer::WrittenAlleles MultiPassCaller::write_site(StagedSite& site,
     }
     consensus_called = consensus_called && read_consensus.enabled();
     assembled_called = assembled_called && assembly.enabled();
+    if (sites.is_edit(site.net) && off_panel_indel_min_qual > 0.0 && spelled.size() >= 2) {
+        const auto* score = dynamic_cast<const SiteScore*>(site.call_info.get());
+        const string ref_seq = allele_sequence(graph, spelled[0], own_sequences(&steps, 0));
+        bool has_indel = false;
+        if (score != nullptr && !score->pinned) {
+            for (size_t a = 1; a < spelled.size(); ++a) {
+                if (allele_sequence(graph, spelled[a], own_sequences(&steps, a)).size()
+                    != ref_seq.size()) {
+                    has_indel = true;
+                    break;
+                }
+            }
+        }
+        if (has_indel) {
+            const vector<int> ref_gt(site.ploidy, 0);
+            const auto ref_it = score->genotype_lls.find(ref_gt);
+            if (ref_it != score->genotype_lls.end()) {
+                double total_ll = -std::numeric_limits<double>::infinity();
+                bool first = true;
+                for (const auto& entry : score->genotype_lls) {
+                    total_ll = first ? entry.second : add_log(total_ll, entry.second);
+                    first = false;
+                }
+                if (std::isfinite(total_ll)
+                    && logprob_to_phred(ref_it->second - total_ll) < off_panel_indel_min_qual) {
+                    site.spliced.reset();
+                    site.flat.reset();
+                    return {};
+                }
+            }
+        }
+    }
     RecordRenderer::WrittenAlleles written;
     const SiteEmitter::Outcome outcome = site_emitter.emit(
         graph,
@@ -1458,6 +1527,26 @@ void MultiPassCaller::render_retained_records() {
                 });
             }
         });
+    if (off_panel_indel_min_qual > 0.0 && !buffered_op_indels.empty()) {
+        for (BufferedOpRecord& rec : buffered_op_indels) {
+            const VariantKey key{rec.line.sequenceName, rec.line.position,
+                                 rec.line.ref, rec.line.alt[0]};
+            if (emitted_non_op_keys.count(key) != 0) {
+                ++op_dup_suppressed;
+                continue;
+            }
+            const bool added = output.add_variant(rec.line, rec.cut, false, &rec.order);
+            if (!added) {
+                warn_vcf_line_too_long(rec.line);
+            }
+        }
+        if (op_dup_suppressed > 0) {
+            cerr << "[vg call] off-panel dup-suppression: suppressed " << op_dup_suppressed
+                 << " OP indel record(s) matching emitted panel/CR records" << endl;
+        }
+        buffered_op_indels.clear();
+        emitted_non_op_keys.clear();
+    }
     if (nested_check) {
         check_nested_records(*nested_check);
     }

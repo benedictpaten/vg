@@ -376,5 +376,119 @@ TEST_CASE("plegma builds the consensus of the reads where vg has it", "[read_con
     }
 }
 
+
+TEST_CASE("Diploid plegma phased and clustered wrappers separate a het STR", "[read_consensus]") {
+    if (!have_plegma()) {
+        return;
+    }
+    const string left = "ACGTACGTACGTACGT";
+    const string right = "TGCATGCATGCATGCA";
+    const string h0 = "CACACACACA";
+    const string h1 = "CACACACACACACA";
+    vector<string> reads;
+    vector<int> haps;
+    vector<bool> rev;
+    for (int i = 0; i < 6; ++i) {
+        reads.push_back(h0);
+        haps.push_back(0);
+        rev.push_back(false);
+        reads.push_back(h1);
+        haps.push_back(1);
+        rev.push_back(false);
+    }
+    PlegmaDiploidResult phased =
+        plegma_phased_consensus_vg(reads, haps, rev, left, right, 32, nullptr);
+    REQUIRE(phased.strand[0].has_value());
+    REQUIRE(phased.strand[1].has_value());
+    REQUIRE(*phased.strand[0] == h0);
+    REQUIRE(*phased.strand[1] == h1);
+
+    PlegmaDiploidResult clustered =
+        plegma_clustered_consensus_vg(reads, rev, left, right, 32, nullptr, 2, 0.25f);
+    REQUIRE(clustered.strand[0].has_value());
+    REQUIRE(clustered.strand[1].has_value());
+    const bool ok = (*clustered.strand[0] == h0 && *clustered.strand[1] == h1)
+                    || (*clustered.strand[0] == h1 && *clustered.strand[1] == h0);
+    REQUIRE(ok);
+    REQUIRE(clustered.read_cluster.size() == reads.size());
+}
+
+TEST_CASE("plegma diploid consensus preserves empty deletion reads when padded",
+          "[read_consensus]") {
+    if (!have_plegma()) {
+        return;
+    }
+    const string left = "ACGTACGTACGTACGTACGTACGT";
+    const string right = "TGCATGCATGCATGCATGCATGCA";
+    const string h0 = "ACGTACGT";
+    const string h1 = "";
+    vector<string> reads;
+    vector<int> haps;
+    vector<bool> rev;
+    for (int i = 0; i < 8; ++i) {
+        reads.push_back(h0);
+        haps.push_back(0);
+        rev.push_back(false);
+        reads.push_back(h1);
+        haps.push_back(1);
+        rev.push_back(false);
+    }
+    PlegmaDiploidResult phased =
+        plegma_phased_consensus_vg(reads, haps, rev, left, right, 32, nullptr);
+    REQUIRE(phased.strand[0].has_value());
+    REQUIRE(phased.strand[1].has_value());
+    REQUIRE(*phased.strand[0] == h0);
+    REQUIRE(*phased.strand[1] == h1);
+
+    PlegmaDiploidResult clustered =
+        plegma_clustered_consensus_vg(reads, rev, left, right, 32, nullptr, 2, 0.25f);
+    REQUIRE(clustered.strand[0].has_value());
+    REQUIRE(clustered.strand[1].has_value());
+    const bool ok = (*clustered.strand[0] == h0 && *clustered.strand[1] == h1)
+                    || (*clustered.strand[0] == h1 && *clustered.strand[1] == h0);
+    REQUIRE(ok);
+}
+
+TEST_CASE("collapsed_non_hp_het_reads detects non-HP het support", "[read_consensus][plegma]") {
+    const string fl = "ACGTACGTAC";
+    const string fr = "TGCATGCATG";
+    // Non-HP het: 3 of 10 reads disagree (>= 2 and >= 0.18).
+    vector<string> non_hp_het = {"GTCA", "GTCA", "GTCA", "GTCA", "GTCA",
+                                 "GTCA", "GTCA", "GACA", "GACA", "GACA"};
+    REQUIRE(collapsed_non_hp_het_reads(non_hp_het, "GTCA", fl, fr, 0.18, 10));
+    // Below AF floor: 1 of 10 reads disagrees (< 2).
+    vector<string> hom = {"GTCA", "GTCA", "GTCA", "GTCA", "GTCA",
+                          "GTCA", "GTCA", "GTCA", "GTCA", "GACA"};
+    REQUIRE(!collapsed_non_hp_het_reads(hom, "GTCA", fl, fr, 0.18, 10));
+    // Homopolymer region is excluded.
+    vector<string> hp_het = {"AAAAAAAA", "AAAAAAAA", "AAAAAAAA", "AAAAAAAA", "AAAAAAAA",
+                             "AAAAAAAA", "AAAAAAAA", "AAAAAAA", "AAAAAAA", "AAAAAAA"};
+    REQUIRE(!collapsed_non_hp_het_reads(hp_het, "AAAAAAAA", fl, fr, 0.18, 10));
+}
+
+TEST_CASE("collapsed_phased_override_allowed blocks 1-2 bp stutter when S != win_called",
+          "[read_consensus][plegma]") {
+    // When collapsed S matches win_called, keep existing behavior for all length diffs.
+    REQUIRE(collapsed_phased_override_allowed(true, "ACGT", "ACGTA"));
+    REQUIRE(collapsed_phased_override_allowed(true, "ACGT", "ACGTAT"));
+    // When collapsed S != win_called (e.g. scrambled-phase collapse), allow SNV/MNV (0 bp)
+    // and >= 3 bp indel splits, but reject 1-2 bp STR stutter splits.
+    REQUIRE(collapsed_phased_override_allowed(false, "ACGT", "ACCT"));
+    REQUIRE(!collapsed_phased_override_allowed(false, "ACGT", "ACGTA"));
+    REQUIRE(!collapsed_phased_override_allowed(false, "ACGT", "ACGTAT"));
+    REQUIRE(collapsed_phased_override_allowed(false, "ACGT", "ACGTATA"));
+    REQUIRE(collapsed_phased_override_allowed(false, "AAAAAAAA", "AAAAAAAAAAAAAAAA"));
+}
+
+TEST_CASE("has_homopolymer_run detects >= min_len ACGT homopolymers",
+          "[read_consensus][plegma]") {
+    REQUIRE(!has_homopolymer_run("", 6));
+    REQUIRE(!has_homopolymer_run("ATTTTTG", 6));
+    REQUIRE(has_homopolymer_run("ATTTTTTG", 6));
+    REQUIRE(has_homopolymer_run("acgattttttttagta", 6));
+    REQUIRE(!has_homopolymer_run("ANNNNNNG", 6));
+    REQUIRE(!has_homopolymer_run("ATATATATATAT", 6));
+}
+
 }
 }

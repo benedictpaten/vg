@@ -2160,6 +2160,9 @@ void LinkageCollector::record(const SiteLocus& locus,
     e.end_node = ctx.end_node;
     e.ploidy = (uint8_t)cs.site_ploidy;
     e.nested = ctx.nested;
+    e.called_hom_ref = ctx.called_hom_ref;
+    e.read_depth = ctx.read_depth;
+    e.max_allele_diff = ctx.max_allele_diff;
     e.emitted = ctx.emitted;
     e.parent_record_key = ctx.parent_record_key;
     e.unpositioned = ctx.unpositioned;
@@ -2294,6 +2297,10 @@ bool LinkageCollector::rescore(size_t record_key,
     // `resolve_level` resets it from `called_*` before it decodes.
     e.called_i = (uint16_t)cs.ci;
     e.called_j = (uint16_t)cs.cj;
+    if (!rescored_since_resolve) {
+        ++rescore_rounds;
+        rescored_since_resolve = true;
+    }
     return true;
 }
 
@@ -2646,6 +2653,53 @@ void LinkageCollector::choose_genotypes(const vector<size_t>& indices, size_t le
         for (size_t g = 1; g < post.size(); ++g) {
             if (post[g] > post[best]) {
                 best = g;
+            }
+        }
+        const size_t called = e.called_genotype();
+        const bool post_rescore_ok =
+            (rescore_rounds >= 2 || params.min_override_gqn_initial <= -1.0);
+        double effective_min_gqn =
+            post_rescore_ok ? params.min_override_gqn : params.min_override_gqn_initial;
+        if (post_rescore_ok && e.max_allele_diff == 0
+            && params.snv_min_override_gqn > effective_min_gqn) {
+            effective_min_gqn = params.snv_min_override_gqn;
+        }
+        if (best != called && effective_min_gqn > -1.0
+            && e.read_depth >= 5 && e.max_allele_diff < 40
+            && e.achievable_gap > 0.0f) {
+            const double ll_best = entries.likelihood_at(e, best);
+            double ll_other = -numeric_limits<double>::infinity();
+            for (size_t g = 0; g < post.size(); ++g) {
+                if (g != best) {
+                    ll_other = max(ll_other, (double)entries.likelihood_at(e, g));
+                }
+            }
+            if (std::isfinite(ll_best) && std::isfinite(ll_other)) {
+                double gqn_new = (ll_best - ll_other) / (double)e.achievable_gap
+                                 * (double)e.explained_share;
+                gqn_new = max(-1.0, min(1.0, gqn_new));
+                if (gqn_new < effective_min_gqn) {
+                    best = called;
+                }
+            }
+        }
+        if (best != called && post_rescore_ok && params.het_alt_gl_guard_nats > 0.0
+            && e.ploidy == 2 && e.called_i == e.called_j) {
+            bool check_guard = (e.read_depth > 0 && e.read_depth < 5
+                                && e.max_allele_diff < 40 && e.called_hom_ref);
+            if (!check_guard && e.num_alleles >= 3 && e.read_depth >= 5) {
+                size_t bi = 0;
+                size_t bj = 0;
+                genotype_alleles(best, bi, bj);
+                check_guard = (bi != bj && (e.called_i == bi || e.called_i == bj));
+            }
+            if (check_guard) {
+                const double ll_called = entries.likelihood_at(e, called);
+                const double ll_best = entries.likelihood_at(e, best);
+                if (std::isfinite(ll_called) && std::isfinite(ll_best)
+                    && ll_called - ll_best > params.het_alt_gl_guard_nats) {
+                    best = called;
+                }
             }
         }
         d.final_genotype[t] = best;
@@ -3012,6 +3066,9 @@ size_t LinkageCollector::resolve_level(size_t level, bool last, vector<PhaseCall
     if (!chain_lines.empty()) {
 #pragma omp critical (cerr)
         std::cerr << chain_lines << std::flush;
+    }
+    if (level == 0) {
+        rescored_since_resolve = false;
     }
     report_level(level, grouped_sites, grouped_groups);
 

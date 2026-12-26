@@ -316,6 +316,9 @@ public:
     /// Set the selected gRef fragments that `route_flat` makes parents for, which must outlive
     /// the writer's use, or none.
     void set_route_fragments(const RouteFragments* fragments) { route_fragments = fragments; }
+    /// Enable or disable dropping degenerate flat SV records (DP <= 1 or >= 50% N ALT).
+    void set_drop_degenerate_sv(bool enable) { drop_degenerate_sv = enable; }
+    bool drops_degenerate_sv() const { return drop_degenerate_sv; }
 
     /// Return whether gRef fragments are selected, so that records can have routes.
     bool has_route_fragments() const {
@@ -428,9 +431,14 @@ private:
      * each of `anchors`, which follow one another in both, and between two anchors is an
      * alignment of least cost of the bases between them within `flat_aligner`'s cells. Bases
      * between two anchors that do not fit those cells are one deletion and one insertion.
+     *
+     * With `relax_short`, touching same-diagonal anchors are coalesced and only blocks of at
+     * least 500 bases are enforced unconditionally; shorter repeat fragments are aligned through
+     * globally when the span fits `flat_aligner`, falling back to splitting at the longest block.
      */
     vector<AlignmentRun> align_anchored(const string& reference, const string& sequence,
-                                        const vector<FlatAnchor>& anchors) const;
+                                        const vector<FlatAnchor>& anchors,
+                                        bool relax_short = false) const;
 
     /**
      * Cut the records of `flat` from `bare`, the site record without its alleles, placed at the
@@ -466,6 +474,9 @@ private:
     mutable std::condition_variable flat_wide_ended;
     /// The selected gRef fragments, if any.
     const RouteFragments* route_fragments = nullptr;
+    /// When true (enabled on HiFi), `write_flat` drops SV records (|ALT - REF| >= 50 bp) backed
+    /// by at most one read (DP <= 1) or carrying an SV ALT allele that is at least 50% N bases.
+    bool drop_degenerate_sv = false;
     /// What the writer has done with flat records, for the report.
     mutable FlatCounters flat_counters;
 };

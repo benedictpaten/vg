@@ -1469,6 +1469,6 @@ done > rcn.json
 vg view -JaG rcn.json > rcn.gam
 vg call rcn.gbz --gam rcn.gam -t 1 -s samp --read-consensus 2>/dev/null > rcn.implied.vcf
 vg call rcn.gbz --read-likelihood --gam rcn.gam -t 1 -s samp --read-consensus 2>/dev/null > rcn.explicit.vcf
-is "$(cmp -s rcn.implied.vcf rcn.explicit.vcf && grep -vc '^#' rcn.explicit.vcf)" "2" \
+is "$(cmp -s rcn.implied.vcf rcn.explicit.vcf && grep -vc '^#' rcn.explicit.vcf)" "3" \
    "call: --read-consensus gives the same calls with and without --read-likelihood"
 rm -f rcn.gfa rcn.gbz rcn.json rcn.gam rcn.implied.vcf rcn.explicit.vcf

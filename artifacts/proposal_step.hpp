@@ -5,6 +5,7 @@
  * The step of the read-likelihood caller that puts the alleles a proposer builds into the calls.
  */
 
+#include <cstdint>
 #include <functional>
 #include <iostream>
 #include <optional>
@@ -170,6 +171,35 @@ public:
     /// genotyped. Writing a GAF with the reads moved onto the rebuilt alleles (`--gaf-out`) needs
     /// them, and nothing else reads them then. They are kept unless this says otherwise.
     void set_keep_realigned(bool keep) { keep_realigned = keep; }
+
+    /// Set the genotype of `site` to `genotype`, one allele per strand, and pin its score to it
+    /// (`ReadLikelihoodCallInfo::pinned`): the score keeps that genotype alone, at the likelihood
+    /// the reads gave it, so that the linkage model chooses it. Leave the site as it is where it
+    /// has no read-likelihood score or `genotype` is not of its ploidy.
+    static void pin_genotype(StagedSite& site, vector<int> genotype);
+
+    /// Return whether a merged multi-site run loses more than `max_loss_fraction` of its spanning
+    /// reads relative to the minimum spanning read count of its member sites (whole-vs-pieces
+    /// protection ported from `proposal.mojo`). Returns false when the run has fewer than two
+    /// members, `merged` or any member lacks a read-likelihood score, or the minimum member
+    /// spanning read count is below `min_member_reads`.
+    static bool loses_spanning_reads(const vector<StagedSite*>& sites, const SiteRun& run,
+                                     const StagedSite& merged, uint32_t min_member_reads = 10,
+                                     double max_loss_fraction = 0.40);
+
+    /// Return whether `build_site` should still construct and re-genotype a site when no new
+    /// traversal was added to `across`. Widened runs are always built; a multi-site HiFi run
+    /// (`hifi_hp_model`) is also built when a proposal matches an existing allele (such as REF)
+    /// that differs from what a strand was called as.
+    static bool should_build_without_new_walk(bool assembled, const SiteRun& run,
+                                              bool proposal_changes_called, bool hifi_hp_model);
+
+    /// Expand `absorbed_parents` through `staged_sites.children_of()` into `absorbed` using each
+    /// child's current `record_key`, so children replaced in place during the same commit pass
+    /// are removed instead of orphaned with a dangling `parent_record_key`.
+    static void expand_absorbed_parents(StagedSiteTable& staged_sites,
+                                        const unordered_set<size_t>& absorbed_parents,
+                                        unordered_set<size_t>& absorbed);
 
 private:
     /// Make the one site that `proposed.run`, of `sites`, becomes, with what each strand is

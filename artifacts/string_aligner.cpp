@@ -1,5 +1,9 @@
+#include <cstring>
 #include <algorithm>
 #include <limits>
+#if defined(__SSE4_1__)
+#include <smmintrin.h>
+#endif
 
 #include "string_aligner.hpp"
 
@@ -73,73 +77,209 @@ struct CellRow {
     size_t lo = 1;
     size_t hi = 0;
 
-    /// Make a row for a matrix of `m` + 1 columns, holding no cell.
-    explicit CellRow(size_t m)
-        : match(m + 2, g_no_cost), deletion(m + 2, g_no_cost), long_deletion(m + 2, g_no_cost) {}
+    /// Ensure the row can hold a matrix of `m` + 1 columns, clearing any stale cells from a
+    /// prior row so every cell outside `[lo, hi]` holds `g_no_cost`.
+    void prepare(size_t m, bool need_long_gaps) {
+        const size_t need = m + 2;
+        if (match.size() < need) {
+            match.assign(need, g_no_cost);
+            deletion.assign(need, g_no_cost);
+            if (need_long_gaps) {
+                long_deletion.assign(need, g_no_cost);
+            }
+            lo = 1;
+            hi = 0;
+            return;
+        }
+        if (need_long_gaps && long_deletion.size() < need) {
+            long_deletion.assign(need, g_no_cost);
+        }
+        if (lo <= hi) {
+            const size_t clear_hi = std::min(hi + 1, match.size() - 1);
+            for (size_t idx = lo + 1; idx <= clear_hi; ++idx) {
+                match[idx] = g_no_cost;
+                deletion[idx] = g_no_cost;
+            }
+            if (need_long_gaps && !long_deletion.empty()) {
+                const size_t lhi = std::min(hi + 1, long_deletion.size() - 1);
+                for (size_t idx = lo + 1; idx <= lhi; ++idx) {
+                    long_deletion[idx] = g_no_cost;
+                }
+            }
+            lo = 1;
+            hi = 0;
+        }
+    }
 };
+
+/// Reusable per-thread DP buffers for banded and guided alignments.
+struct AlignScratch {
+    CellRow above;
+    CellRow here;
+    vector<uint8_t> trace;
+
+    void prepare(size_t m, bool need_long_gaps) {
+        above.prepare(m, need_long_gaps);
+        here.prepare(m, need_long_gaps);
+    }
+};
+
+AlignScratch& thread_align_scratch() {
+    thread_local AlignScratch scratch;
+    return scratch;
+}
 
 /**
  * Fill the cells of row `i` from column `lo` to `hi` of the alignment of `a` to `b` into `here`,
  * from the row above, `above`, and write their trace bytes to `trace`, at `trace[j - trace_lo]`
  * for column `j`, if it is not null.
  *
- * A cell's match state comes from the cell above and to the left, then an insertion, a long
- * insertion, a deletion and a long deletion, each taken only where it is cheaper. The cells that
- * depend only on the row above are filled first, in a loop the compiler can vectorise, and the
- * insertions, which come from the cell to the left, then from left to right.
+ * A cell's match state comes from the cell above and to the left, then an insertion, (a long
+ * insertion,) a deletion (and a long deletion), each taken only where it is cheaper. The cells
+ * that depend only on the row above are filled first, in a loop the compiler can vectorise, and
+ * the insertions, which come from the cell to the left, then from left to right.
  */
+template<bool LongGaps, bool WithTrace>
 void fill_row(const char* a, const char* b, size_t i, size_t lo, size_t hi,
               const StringAlignerParams& params, const CellRow& above, CellRow& here,
               uint8_t* trace, int64_t trace_lo) {
-    // Clear what `here` held two rows ago.
-    for (size_t j = here.lo; j <= here.hi; ++j) {
-        here.match[j + 1] = g_no_cost;
-        here.deletion[j + 1] = g_no_cost;
-        here.long_deletion[j + 1] = g_no_cost;
+    // Clear only the non-overlapping wings that `here` held two rows ago; [lo, hi] is
+    // unconditionally overwritten below.
+    if (here.lo <= here.hi) {
+        const size_t left_end = std::min(here.hi + 1, lo);
+        for (size_t j = here.lo; j < left_end; ++j) {
+            here.match[j + 1] = g_no_cost;
+            here.deletion[j + 1] = g_no_cost;
+            if constexpr (LongGaps) {
+                here.long_deletion[j + 1] = g_no_cost;
+            }
+        }
+        const size_t right_beg = std::max(here.lo, hi + 1);
+        for (size_t j = right_beg; j <= here.hi; ++j) {
+            here.match[j + 1] = g_no_cost;
+            here.deletion[j + 1] = g_no_cost;
+            if constexpr (LongGaps) {
+                here.long_deletion[j + 1] = g_no_cost;
+            }
+        }
     }
     here.lo = lo;
     here.hi = hi;
     const int32_t open = params.gap_open + params.gap_extend;
     const int32_t extend = params.gap_extend;
-    const int32_t long_open = params.long_gap_open + params.long_gap_extend;
-    const int32_t long_extend = params.long_gap_extend;
+    const int32_t long_open = LongGaps ? params.long_gap_open + params.long_gap_extend : 0;
+    const int32_t long_extend = LongGaps ? params.long_gap_extend : 0;
     const int32_t mismatch = params.mismatch;
     const char base = i > 0 ? a[i - 1] : 0;
     int32_t* match = here.match.data() + 1;
     int32_t* deletion = here.deletion.data() + 1;
-    int32_t* long_deletion = here.long_deletion.data() + 1;
+    int32_t* long_deletion = LongGaps ? here.long_deletion.data() + 1 : nullptr;
     const int32_t* match_up = above.match.data() + 1;
     const int32_t* deletion_up = above.deletion.data() + 1;
-    const int32_t* long_deletion_up = above.long_deletion.data() + 1;
+    const int32_t* long_deletion_up = LongGaps ? above.long_deletion.data() + 1 : nullptr;
     // From the row above: the deletions and the diagonal, which `match` holds for now. Column 0
     // has no base of `b` before it.
     const size_t from = std::max<size_t>(lo, 1);
     if (lo == 0) {
         match[0] = i == 0 ? 0 : g_no_cost;
     }
+    uint8_t* traced = WithTrace ? (trace + ((int64_t)lo - trace_lo)) : nullptr;
+#if defined(__SSE4_1__)
+    const __m128i v_no_cost = _mm_set1_epi32(g_no_cost);
+    const __m128i v_mismatch = _mm_set1_epi32(mismatch);
+    const __m128i v_base = _mm_set1_epi8(base);
+    size_t j_diag = from;
+    for (; j_diag + 3 <= hi; j_diag += 4) {
+        int raw4;
+        std::memcpy(&raw4, b + j_diag - 1, sizeof(raw4));
+        const __m128i v_b = _mm_cvtsi32_si128(raw4);
+        const __m128i eq8 = _mm_cmpeq_epi8(v_b, v_base);
+        const __m128i eq32 = _mm_cvtepi8_epi32(eq8);
+        const __m128i pen = _mm_andnot_si128(eq32, v_mismatch);
+        const __m128i up = _mm_loadu_si128(reinterpret_cast<const __m128i*>(match_up + j_diag - 1));
+        const __m128i res = _mm_min_epi32(v_no_cost, _mm_add_epi32(up, pen));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(match + j_diag), res);
+    }
+    for (; j_diag <= hi; ++j_diag) {
+        match[j_diag] = std::min(g_no_cost, match_up[j_diag - 1] + (base == b[j_diag - 1] ? 0 : mismatch));
+    }
+    const __m128i v_open = _mm_set1_epi32(open);
+    const __m128i v_extend = _mm_set1_epi32(extend);
+    size_t j_del = lo;
+    for (; j_del + 3 <= hi; j_del += 4) {
+        const __m128i m_up = _mm_loadu_si128(reinterpret_cast<const __m128i*>(match_up + j_del));
+        const __m128i d_up = _mm_loadu_si128(reinterpret_cast<const __m128i*>(deletion_up + j_del));
+        const __m128i opened = _mm_add_epi32(m_up, v_open);
+        const __m128i extended = _mm_add_epi32(d_up, v_extend);
+        const __m128i res = _mm_min_epi32(v_no_cost, _mm_min_epi32(opened, extended));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(deletion + j_del), res);
+        if constexpr (WithTrace) {
+            const int mask = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(opened, extended)));
+            traced[j_del - lo] = (mask & 1) ? g_deletion_extended : 0;
+            traced[j_del - lo + 1] = (mask & 2) ? g_deletion_extended : 0;
+            traced[j_del - lo + 2] = (mask & 4) ? g_deletion_extended : 0;
+            traced[j_del - lo + 3] = (mask & 8) ? g_deletion_extended : 0;
+        }
+    }
+    for (; j_del <= hi; ++j_del) {
+        const int32_t opened = match_up[j_del] + open;
+        const int32_t extended = deletion_up[j_del] + extend;
+        deletion[j_del] = std::min(g_no_cost, std::min(opened, extended));
+        if constexpr (WithTrace) {
+            traced[j_del - lo] = extended < opened ? g_deletion_extended : 0;
+        }
+    }
+    if constexpr (LongGaps) {
+        const __m128i v_long_open = _mm_set1_epi32(long_open);
+        const __m128i v_long_extend = _mm_set1_epi32(long_extend);
+        size_t j_ldel = lo;
+        for (; j_ldel + 3 <= hi; j_ldel += 4) {
+            const __m128i m_up = _mm_loadu_si128(reinterpret_cast<const __m128i*>(match_up + j_ldel));
+            const __m128i ld_up = _mm_loadu_si128(reinterpret_cast<const __m128i*>(long_deletion_up + j_ldel));
+            const __m128i opened = _mm_add_epi32(m_up, v_long_open);
+            const __m128i extended = _mm_add_epi32(ld_up, v_long_extend);
+            const __m128i res = _mm_min_epi32(v_no_cost, _mm_min_epi32(opened, extended));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(long_deletion + j_ldel), res);
+            if constexpr (WithTrace) {
+                const int mask = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(opened, extended)));
+                traced[j_ldel - lo] |= (mask & 1) ? g_long_deletion_extended : 0;
+                traced[j_ldel - lo + 1] |= (mask & 2) ? g_long_deletion_extended : 0;
+                traced[j_ldel - lo + 2] |= (mask & 4) ? g_long_deletion_extended : 0;
+                traced[j_ldel - lo + 3] |= (mask & 8) ? g_long_deletion_extended : 0;
+            }
+        }
+        for (; j_ldel <= hi; ++j_ldel) {
+            const int32_t opened = match_up[j_ldel] + long_open;
+            const int32_t extended = long_deletion_up[j_ldel] + long_extend;
+            long_deletion[j_ldel] = std::min(g_no_cost, std::min(opened, extended));
+            if constexpr (WithTrace) {
+                traced[j_ldel - lo] |= extended < opened ? g_long_deletion_extended : 0;
+            }
+        }
+    }
+#else
     for (size_t j = from; j <= hi; ++j) {
         match[j] = std::min(g_no_cost, match_up[j - 1] + (base == b[j - 1] ? 0 : mismatch));
     }
-    // The trace bytes start with whether each deletion extends one.
-    uint8_t* traced = trace != nullptr ? trace + ((int64_t)lo - trace_lo) : nullptr;
     for (size_t j = lo; j <= hi; ++j) {
         const int32_t opened = match_up[j] + open;
         const int32_t extended = deletion_up[j] + extend;
         deletion[j] = std::min(g_no_cost, std::min(opened, extended));
-        if (traced != nullptr) {
+        if constexpr (WithTrace) {
             traced[j - lo] = extended < opened ? g_deletion_extended : 0;
         }
     }
-    if (params.long_gaps) {
+    if constexpr (LongGaps) {
         for (size_t j = lo; j <= hi; ++j) {
             const int32_t opened = match_up[j] + long_open;
             const int32_t extended = long_deletion_up[j] + long_extend;
             long_deletion[j] = std::min(g_no_cost, std::min(opened, extended));
-            if (traced != nullptr) {
+            if constexpr (WithTrace) {
                 traced[j - lo] |= extended < opened ? g_long_deletion_extended : 0;
             }
         }
     }
+#endif
     // From the left: the insertions, the choice of source, and the trace.
     int32_t match_left = g_no_cost;
     int32_t insertion = g_no_cost;
@@ -149,7 +289,7 @@ void fill_row(const char* a, const char* b, size_t i, size_t lo, size_t hi,
         const GapStep ins = gap_step(match_left, insertion, params.gap_open, params.gap_extend);
         insertion = ins.cost;
         bits |= ins.extended ? g_insertion_extended : 0;
-        if (params.long_gaps) {
+        if constexpr (LongGaps) {
             const GapStep long_ins = gap_step(match_left, long_insertion, params.long_gap_open,
                                               params.long_gap_extend);
             long_insertion = long_ins.cost;
@@ -161,17 +301,21 @@ void fill_row(const char* a, const char* b, size_t i, size_t lo, size_t hi,
             best = insertion;
             source = FromInsertion;
         }
-        if (long_insertion < best) {
-            best = long_insertion;
-            source = FromLongInsertion;
+        if constexpr (LongGaps) {
+            if (long_insertion < best) {
+                best = long_insertion;
+                source = FromLongInsertion;
+            }
         }
         if (deletion[j] < best) {
             best = deletion[j];
             source = FromDeletion;
         }
-        if (long_deletion[j] < best) {
-            best = long_deletion[j];
-            source = FromLongDeletion;
+        if constexpr (LongGaps) {
+            if (long_deletion[j] < best) {
+                best = long_deletion[j];
+                source = FromLongDeletion;
+            }
         }
         match[j] = best;
         match_left = best;
@@ -181,34 +325,48 @@ void fill_row(const char* a, const char* b, size_t i, size_t lo, size_t hi,
     }
 }
 
+template<bool LongGaps>
+int32_t fill_band_impl(const char* a, size_t n, const char* b, size_t m, int64_t low, int64_t high,
+                       const StringAlignerParams& params, AlignScratch& scratch, bool keep_trace) {
+    const size_t width = (size_t)(high - low + 1);
+    if (keep_trace) {
+        scratch.trace.resize((n + 1) * width);
+    }
+    scratch.prepare(m, LongGaps);
+    CellRow& above = scratch.above;
+    CellRow& here = scratch.here;
+    for (size_t i = 0; i <= n; ++i) {
+        // The cells of the row that lie in the band and in the matrix.
+        const int64_t row_lo = (int64_t)i + low;
+        const auto lo = (size_t)std::max<int64_t>(0, row_lo);
+        const auto hi = (size_t)std::min<int64_t>((int64_t)m, (int64_t)i + high);
+        if (keep_trace) {
+            fill_row<LongGaps, true>(a, b, i, lo, hi, params, above, here,
+                                     scratch.trace.data() + i * width, row_lo);
+        } else {
+            fill_row<LongGaps, false>(a, b, i, lo, hi, params, above, here,
+                                      nullptr, row_lo);
+        }
+        std::swap(above, here);
+    }
+    return above.match[m + 1];
+}
+
 /**
  * Fill the band of diagonals `low` to `high` of the alignment of `a` to `b`.
  *
  * The diagonal of a cell is the number of bases of `b` before it minus the number of bases of
  * `a`. The band holds diagonal 0 and the diagonal of the last cell.
  *
- * @param trace If not null, set to one byte for each cell of each row of the band, which
- * `trace_back` reads.
+ * @param keep_trace If true, writes one byte for each cell of each row into `scratch.trace`,
+ * which `trace_back` reads.
  * @return The cost of the best alignment in the band.
  */
 int32_t fill_band(const char* a, size_t n, const char* b, size_t m, int64_t low, int64_t high,
-                  const StringAlignerParams& params, vector<uint8_t>* trace) {
-    const size_t width = (size_t)(high - low + 1);
-    if (trace != nullptr) {
-        trace->assign((n + 1) * width, 0);
-    }
-    CellRow above(m);
-    CellRow here(m);
-    for (size_t i = 0; i <= n; ++i) {
-        // The cells of the row that lie in the band and in the matrix.
-        const int64_t row_lo = (int64_t)i + low;
-        const auto lo = (size_t)std::max<int64_t>(0, row_lo);
-        const auto hi = (size_t)std::min<int64_t>((int64_t)m, (int64_t)i + high);
-        fill_row(a, b, i, lo, hi, params, above, here,
-                 trace != nullptr ? trace->data() + i * width : nullptr, row_lo);
-        std::swap(above, here);
-    }
-    return above.match[m + 1];
+                  const StringAlignerParams& params, AlignScratch& scratch, bool keep_trace) {
+    return params.long_gaps
+               ? fill_band_impl<true>(a, n, b, m, low, high, params, scratch, keep_trace)
+               : fill_band_impl<false>(a, n, b, m, low, high, params, scratch, keep_trace);
 }
 
 /// Trace the best alignment whose cells were traced in `trace` back from the last cell, where
@@ -389,20 +547,28 @@ optional<StringAlignment> align_wavefront(const string& first, const string& sec
         return std::nullopt;
     }
     const cigar_t& cigar = *aligner->cigar;
-    for (int i = cigar.begin_offset; i < cigar.end_offset; ++i) {
-        const char op = cigar.operations[i];
-        add_run(alignment.runs,
-                op == 'M' ? AlignmentOp::Match
-                          : op == 'X' ? AlignmentOp::Mismatch
-                                      : op == 'I' ? AlignmentOp::Insertion
-                                                  : AlignmentOp::Deletion,
-                1);
-    }
-    for (const AlignmentRun& run : alignment.runs) {
-        if (run.op == AlignmentOp::Mismatch) {
-            alignment.cost += (int64_t)params.mismatch * (int64_t)run.length;
-        } else if (run.op != AlignmentOp::Match) {
-            alignment.cost += params.gap_cost(run.length);
+    const int begin = cigar.begin_offset;
+    const int end = cigar.end_offset;
+    if (begin < end) {
+        alignment.runs.reserve(std::min<size_t>((size_t)(end - begin), 32));
+        for (int i = begin; i < end;) {
+            const char ch = cigar.operations[i];
+            int j = i + 1;
+            while (j < end && cigar.operations[j] == ch) {
+                ++j;
+            }
+            const auto run_len = (size_t)(j - i);
+            const AlignmentOp op = ch == 'M' ? AlignmentOp::Match
+                                             : ch == 'X' ? AlignmentOp::Mismatch
+                                                         : ch == 'I' ? AlignmentOp::Insertion
+                                                                     : AlignmentOp::Deletion;
+            alignment.runs.push_back(AlignmentRun{op, run_len});
+            if (op == AlignmentOp::Mismatch) {
+                alignment.cost += (int64_t)params.mismatch * (int64_t)run_len;
+            } else if (op != AlignmentOp::Match) {
+                alignment.cost += params.gap_cost(run_len);
+            }
+            i = j;
         }
     }
     return alignment;
@@ -452,7 +618,7 @@ optional<StringAlignment> align_global(const string& first, const string& second
 
     const char* a = first.data() + prefix;
     const char* b = second.data() + prefix;
-    vector<uint8_t> trace;
+    AlignScratch& scratch = thread_align_scratch();
     // The least cost of any alignment, once a band wide enough to show it has been filled.
     optional<int64_t> least;
     int64_t narrower_cost = -1;
@@ -461,7 +627,7 @@ optional<StringAlignment> align_global(const string& first, const string& second
         if (band.cells(n) > params.max_cells) {
             return std::nullopt;
         }
-        const int64_t cost = fill_band(a, n, b, m, band.low, band.high, params, &trace);
+        const int64_t cost = fill_band(a, n, b, m, band.low, band.high, params, scratch, true);
         if (!least && cost > cost_outside(band, n, m, params) && cost == narrower_cost) {
             // Doubling the band found nothing cheaper, so this is likely the least cost. Fill,
             // without tracing, the narrowest band that an alignment of this cost cannot leave.
@@ -481,10 +647,10 @@ optional<StringAlignment> align_global(const string& first, const string& second
             if (proof.cells(n) > params.max_work) {
                 return std::nullopt;
             }
-            least = fill_band(a, n, b, m, proof.low, proof.high, params, nullptr);
+            least = fill_band(a, n, b, m, proof.low, proof.high, params, scratch, false);
         }
         if (cost <= cost_outside(band, n, m, params) || (least && cost == *least)) {
-            const vector<AlignmentRun> middle = trace_back(trace, a, n, b, m, band.low,
+            const vector<AlignmentRun> middle = trace_back(scratch.trace, a, n, b, m, band.low,
                                                            band.high);
             for (size_t r = middle.size(); r-- > 0;) {
                 add_run(result.runs, middle[r].op, middle[r].length);
@@ -563,18 +729,29 @@ optional<StringAlignment> align_guided(const string& first, const string& second
     }
     const char* a = first.data() + prefix;
     const char* b = second.data() + prefix;
-    vector<uint8_t> trace(start[n + 1]);
-    CellRow above(m);
-    CellRow here(m);
-    for (size_t i = 0; i <= n; ++i) {
-        fill_row(a, b, i, lo[i], hi[i], params, above, here, trace.data() + start[i],
-                 (int64_t)lo[i]);
-        std::swap(above, here);
+    AlignScratch& scratch = thread_align_scratch();
+    scratch.trace.resize(start[n + 1]);
+    scratch.prepare(m, params.long_gaps);
+    CellRow& above = scratch.above;
+    CellRow& here = scratch.here;
+    if (params.long_gaps) {
+        for (size_t i = 0; i <= n; ++i) {
+            fill_row<true, true>(a, b, i, lo[i], hi[i], params, above, here,
+                           scratch.trace.data() + start[i], (int64_t)lo[i]);
+            std::swap(above, here);
+        }
+    } else {
+        for (size_t i = 0; i <= n; ++i) {
+            fill_row<false, true>(a, b, i, lo[i], hi[i], params, above, here,
+                            scratch.trace.data() + start[i], (int64_t)lo[i]);
+            std::swap(above, here);
+        }
     }
     result.cost = above.match[m + 1];
-    const vector<AlignmentRun> runs = trace_cells(trace, a, n, b, m, [&](size_t i, size_t j) {
-        return start[i] + (j - lo[i]);
-    });
+    const vector<AlignmentRun> runs =
+        trace_cells(scratch.trace, a, n, b, m, [&](size_t i, size_t j) {
+            return start[i] + (j - lo[i]);
+        });
     for (size_t r = runs.size(); r-- > 0;) {
         add_run(result.runs, runs[r].op, runs[r].length);
     }

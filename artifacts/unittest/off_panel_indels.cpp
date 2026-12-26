@@ -15,6 +15,9 @@
 
 #include "../../src/unittest/catch.hpp"
 #include "../../src/alignment.hpp"
+#include <cstdio>
+#include <fstream>
+#include "../hp_likelihood.hpp"
 #include "../limit_counts.hpp"
 #include "../off_panel.hpp"
 #include "../site_values.hpp"
@@ -431,5 +434,342 @@ TEST_CASE("The sample's coverage lowers the call bar's fragment floors to what i
     }
 }
 
+TEST_CASE("Foreign-copy Poisson/binomial counts and depth-anomaly gate", "[off_panel]") {
+    SECTION("Tail helpers agree on small and log-space regimes") {
+        REQUIRE(poisson_upper_tail(0, 10.0) == 1.0);
+        REQUIRE(poisson_upper_tail(80, 25.0) < kForeignCopyAlpha);
+        REQUIRE(poisson_upper_tail(25, 25.0) > 0.4);
+        REQUIRE(poisson_upper_tail(800, 750.0) < 0.05);
+        REQUIRE(poisson_upper_tail(700, 750.0) > 0.9);
+
+        REQUIRE(binomial_upper_tail(0, 10, 0.5) == 1.0);
+        REQUIRE(binomial_upper_tail(11, 10, 0.5) == 0.0);
+        REQUIRE(1.0 - binomial_upper_tail(21, 100, 0.5) < kForeignCopyAlpha);
+        REQUIRE(1.0 - binomial_upper_tail(45, 100, 0.5) > 0.1);
+        // Large n log-space path: n * log(0.5) < -700 (n > 1010)
+        REQUIRE(binomial_upper_tail(550, 1200, 0.5) > 0.99);
+        REQUIRE(binomial_upper_tail(650, 1200, 0.5) < 0.01);
+    }
+
+    SECTION("is_foreign_copy_counts matches union_gates.mojo semantics") {
+        // Two real haplotypes plus a foreign copy (median=50 -> single hap=25).
+        REQUIRE(is_foreign_copy_counts(80, 20, 50.0));
+        // Balanced diploid het is not a foreign copy.
+        REQUIRE(!is_foreign_copy_counts(26, 24, 50.0));
+        // Zero/negative median never triggers.
+        REQUIRE(!is_foreign_copy_counts(80, 20, 0.0));
+    }
+
+    SECTION("EditCallBar::fails_foreign_copy_depth_gate preserves high-AF and normal-depth sites") {
+        EditCallBar bar;
+        // Elevated DR and low AF foreign-copy pileup -> suppressed.
+        REQUIRE(bar.fails_foreign_copy_depth_gate(2.0, 80, 20, 50.0));
+        // True high-AF het in the same collapsed region -> preserved.
+        REQUIRE(!bar.fails_foreign_copy_depth_gate(2.0, 50, 50, 50.0));
+        // True hom ALT in collapsed region -> preserved.
+        REQUIRE(!bar.fails_foreign_copy_depth_gate(2.0, 5, 95, 50.0));
+        // Normal-depth skewed site -> preserved.
+        REQUIRE(!bar.fails_foreign_copy_depth_gate(1.1, 44, 11, 50.0));
+        // Disabled gate (0.0) -> preserved.
+        bar.collapsed_depth_ratio = 0.0;
+        REQUIRE(!bar.fails_foreign_copy_depth_gate(2.0, 80, 20, 50.0));
+    }
+}
+
+
+TEST_CASE("HP-model off-panel discovery rescues stutter-diluted +1bp HPs without ONT changes",
+          "[off_panel]") {
+    // Write a minimal shasta2 CSV matching HiFi Revio T homopolymer rates around n=27,28.
+    const string csv_path = "/tmp/vg_test_off_panel_hp_model.csv";
+    {
+        ofstream out(csv_path);
+        out << "base,strand,left,right,n,m,count,probability,logProbabilityDb\n";
+        for (int strand : {0, 1}) {
+            out << "T," << strand << ",*,*,27,26,348,0.348,-4.58\n";
+            out << "T," << strand << ",*,*,27,27,433,0.433,-3.63\n";
+            out << "T," << strand << ",*,*,27,28,128,0.128,-8.93\n";
+            out << "T," << strand << ",*,*,28,26,67,0.067,-11.74\n";
+            out << "T," << strand << ",*,*,28,27,304,0.304,-5.17\n";
+            out << "T," << strand << ",*,*,28,28,405,0.405,-3.93\n";
+        }
+    }
+    string err;
+    shared_ptr<const HomopolymerModel> model = HomopolymerModel::load(csv_path, err);
+    std::remove(csv_path.c_str());
+    REQUIRE(model != nullptr);
+    REQUIRE(err.empty());
+
+    // Pure HP indel predicate rejects STRs, SNVs, and runs < 2.
+    EditCandidate ins_hp;
+    ins_hp.node = 1;
+    ins_hp.offset = 0;
+    ins_hp.kind = 'I';
+    ins_hp.sequence = "T";
+    ins_hp.homopolymer = 27;
+    REQUIRE(is_pure_hp_indel(ins_hp));
+
+    EditCandidate str_cand = ins_hp;
+    str_cand.sequence = "CA";
+    REQUIRE(!is_pure_hp_indel(str_cand));
+
+    EditCandidate snv_cand = ins_hp;
+    snv_cand.kind = 'S';
+    REQUIRE(!is_pure_hp_indel(snv_cand));
+
+    // Diluted +1bp het on 27bp T run: alt=14, ref=27, other=32 -> fraction = 14/73 = 0.192 < 0.20.
+    ins_hp.alt_fragments = 14;
+    ins_hp.ref_fragments = 27;
+    ins_hp.other_fragments = 32;
+    REQUIRE(ins_hp.fraction() < 0.20);
+    const double llr_het = hp_indel_llr(ins_hp, *model);
+    REQUIRE(llr_het > 5.0);
+
+    EditCallBar bar;
+    bar.indel_min_alt_fragments = 4;
+    bar.indel_min_fraction = 0.20;
+    bar.indel_max_homopolymer = 0;
+    // Without hp_model (ONT / default), the diluted candidate is rejected.
+    REQUIRE(!bar.admits(ins_hp));
+
+    // With hp_model enabled (HiFi), the strongly supported +1bp het is admitted.
+    bar.hp_model = model.get();
+    bar.hp_min_llr = 3.0;
+    REQUIRE(bar.admits(ins_hp));
+
+    // Typical hom-ref noise (9 alt, 32 ref, 32 other) has low LLR and is NOT rescued.
+    EditCandidate noise_hp = ins_hp;
+    noise_hp.alt_fragments = 9;
+    noise_hp.ref_fragments = 32;
+    noise_hp.other_fragments = 32;
+    REQUIRE(hp_indel_llr(noise_hp, *model) < 3.0);
+    REQUIRE(!bar.admits(noise_hp));
+
+    // count_edits also rescues the stutter-diluted +1bp HP when params.bar->hp_model is set,
+    // and leaves it dropped when hp_model is nullptr.
+    bdsg::HashGraph g;
+    const string t27(27, 'T');
+    const string full = "ACGA" + t27 + "CGTA";
+    g.create_handle(full, 1);
+    vector<Alignment> reads;
+    auto make_read = [&](const string& name, int delta) {
+        Alignment aln;
+        aln.set_name(name);
+        aln.set_mapping_quality(60);
+        Mapping* m = aln.mutable_path()->add_mapping();
+        m->mutable_position()->set_node_id(1);
+        m->mutable_position()->set_offset(0);
+        if (delta == 0) {
+            Edit* e = m->add_edit();
+            e->set_from_length(full.size());
+            e->set_to_length(full.size());
+            aln.set_sequence(full);
+        } else if (delta > 0) {
+            Edit* e1 = m->add_edit();
+            e1->set_from_length(4);
+            e1->set_to_length(4);
+            Edit* e2 = m->add_edit();
+            e2->set_from_length(0);
+            e2->set_to_length(delta);
+            e2->set_sequence(string(delta, 'T'));
+            Edit* e3 = m->add_edit();
+            e3->set_from_length(full.size() - 4);
+            e3->set_to_length(full.size() - 4);
+            aln.set_sequence(full.substr(0, 4) + string(delta, 'T') + full.substr(4));
+        } else {
+            const int d = -delta;
+            Edit* e1 = m->add_edit();
+            e1->set_from_length(4);
+            e1->set_to_length(4);
+            Edit* e2 = m->add_edit();
+            e2->set_from_length(d);
+            e2->set_to_length(0);
+            Edit* e3 = m->add_edit();
+            e3->set_from_length(full.size() - 4 - d);
+            e3->set_to_length(full.size() - 4 - d);
+            aln.set_sequence(full.substr(0, 4) + full.substr(4 + d));
+        }
+        return aln;
+    };
+    int rid = 0;
+    for (int i = 0; i < 14; ++i) reads.push_back(make_read("alt" + to_string(rid++), 1));
+    for (int i = 0; i < 27; ++i) reads.push_back(make_read("ref" + to_string(rid++), 0));
+    for (int i = 0; i < 32; ++i) reads.push_back(make_read("oth" + to_string(rid++), -1));
+
+    auto each_read = [&](const function<void(const Alignment&)>& visit) {
+        for (const Alignment& a : reads) visit(a);
+    };
+    EditCountParams params;
+    params.min_fraction = 0.20;
+    EditCallBar no_hp_bar = bar;
+    no_hp_bar.hp_model = nullptr;
+    params.bar = &no_hp_bar;
+    // Without hp_model, the +1bp indel (14/73 = 0.192 < 0.20) is dropped.
+    const auto without_hp = count_edits(g, each_read, [](nid_t) { return true; }, params);
+    REQUIRE(std::ranges::none_of(without_hp, [](const EditCandidate& c) {
+        return c.kind == 'I' && c.sequence == "T";
+    }));
+    // With hp_model, the +1bp indel is rescued with full counts.
+    params.bar = &bar;
+    const auto with_hp = count_edits(g, each_read, [](nid_t) { return true; }, params);
+    auto it = std::ranges::find_if(with_hp, [](const EditCandidate& c) {
+        return c.kind == 'I' && c.sequence == "T";
+    });
+    REQUIRE(it != with_hp.end());
+    REQUIRE(it->alt_fragments == 14);
+    REQUIRE(it->ref_fragments == 27);
+    REQUIRE(it->other_fragments == 32);
+    REQUIRE(it->homopolymer == 27);
+}
+
+}
+
+TEST_CASE("Large off-panel insertions with poly-A length jitter cluster when gated",
+          "[off_panel]") {
+    bdsg::HashGraph graph;
+    string ref_seq = string(20, 'A') + "CGTTACGGCTAGCTAGCTAGCTAG" + string(40, 'T');
+    handle_t n = graph.create_handle(ref_seq);
+    nid_t nid = graph.get_id(n);
+
+    // 10 reads carrying ~60bp insertions at the same anchor with slight length/sequence jitter
+    // (analogous to an L1HS poly-A tail like chr20:44647188). No exact sequence reaches 3 reads.
+    const string core(50, 'G');
+    vector<string> inserted_variants = {
+        core + "AAAAAA",
+        core + "AAAAAA",
+        core + "AAAAAAA",
+        core + "AAAAAAA",
+        core + "AAAAAAAA",
+        core + "AAAAAAAAA",
+        core + "AAAAAAAAAA",
+        core + "ACAAAA",
+        core + "AGAAAA",
+        core + "ATAAAA",
+    };
+    vector<Alignment> reads;
+    for (size_t i = 0; i < inserted_variants.size(); ++i) {
+        Alignment aln;
+        aln.set_name("ins_read_" + std::to_string(i));
+        aln.set_mapping_quality(60);
+        Path* p = aln.mutable_path();
+        Mapping* m = p->add_mapping();
+        m->mutable_position()->set_node_id(nid);
+        m->mutable_position()->set_offset(0);
+        Edit* e1 = m->add_edit();
+        e1->set_from_length(25);
+        e1->set_to_length(25);
+        Edit* e2 = m->add_edit();
+        e2->set_from_length(0);
+        e2->set_to_length(inserted_variants[i].size());
+        e2->set_sequence(inserted_variants[i]);
+        Edit* e3 = m->add_edit();
+        e3->set_from_length(ref_seq.size() - 25);
+        e3->set_to_length(ref_seq.size() - 25);
+        aln.set_sequence(ref_seq.substr(0, 25) + inserted_variants[i] + ref_seq.substr(25));
+        reads.push_back(std::move(aln));
+    }
+
+    auto for_each = [&](const function<void(const Alignment&)>& fn) {
+        for (const Alignment& r : reads) {
+            fn(r);
+        }
+    };
+
+    SECTION("Disabled by default leaves fragmented large insertions uncounted") {
+        EditCountParams params;
+        params.max_indel_length = 1000;
+        params.cluster_large_indels = false;
+        auto kept = count_edits(graph, for_each, [](nid_t) { return true; }, params);
+        size_t large_ins = 0;
+        for (const auto& c : kept) {
+            if (c.kind == 'I' && c.sequence.size() >= 50) {
+                ++large_ins;
+            }
+        }
+        REQUIRE(large_ins == 0);
+    }
+
+    SECTION("Enabled clusters jittered large insertions into one modal candidate") {
+        EditCountParams params;
+        params.max_indel_length = 1000;
+        params.cluster_large_indels = true;
+        auto kept = count_edits(graph, for_each, [](nid_t) { return true; }, params);
+        const EditCandidate* found = nullptr;
+        for (const auto& c : kept) {
+            if (c.kind == 'I' && c.sequence.size() >= 50) {
+                found = &c;
+                break;
+            }
+        }
+        REQUIRE(found != nullptr);
+        REQUIRE(found->alt_fragments == 10);
+        REQUIRE(found->ref_fragments == 0);
+        REQUIRE(found->sequence == "A" + core + "AAAAA");
+    }
+}
+
+
+TEST_CASE("EditCallBar HiFi low-depth SNV rescue preserves ONT and normal-depth gating",
+          "[off_panel]") {
+    EditCallBar bar;
+    EditCandidate low_snv;
+    low_snv.node = 1;
+    low_snv.offset = 0;
+    low_snv.kind = 'S';
+    low_snv.ref = 'A';
+    low_snv.alt = 'G';
+    low_snv.alt_fragments = 5;
+    low_snv.ref_fragments = 4;  // 5/9 = 0.556 (chr20:40820914 pattern)
+
+    // Without hp_model (ONT), fixed floor of 7 still applies.
+    REQUIRE_FALSE(bar.admits(low_snv));
+
+    HomopolymerModel dummy_hp;
+    bar.hp_model = &dummy_hp;
+    // With hp_model but without HiFi flag (indel_min_qual == 0), ONT bar (<= 16, >= 0.40) applies.
+    REQUIRE(bar.admits(low_snv));
+
+    EditCandidate low_af = low_snv;
+    low_af.alt_fragments = 4;
+    low_af.ref_fragments = 7;  // 4/11 = 0.364
+    REQUIRE_FALSE(bar.admits(low_af));
+
+    EditCandidate norm_depth = low_snv;
+    norm_depth.alt_fragments = 6;
+    norm_depth.ref_fragments = 11;  // covering = 17, frac = 0.353
+    REQUIRE_FALSE(bar.admits(norm_depth));
+
+    // Low-depth SNV with alt < 4 is still rejected.
+    EditCandidate too_few = low_snv;
+    too_few.alt_fragments = 3;
+    too_few.ref_fragments = 2;  // 3/5 = 0.60
+    REQUIRE_FALSE(bar.admits(too_few));
+
+    // With indel_min_qual > 0 but without HiFi SNV rescue flag (ONT with --hp-model),
+    // the stricter ONT bar (<= 16, >= 0.40) still applies.
+    bar.indel_min_qual = 15.0;
+    REQUIRE_FALSE(bar.admits(low_af));
+    REQUIRE_FALSE(bar.admits(norm_depth));
+
+    // With explicit HiFi SNV rescue flag, covering <= 20 and frac >= 0.28 are admitted.
+    bar.hifi_low_depth_snv_rescue = true;
+    REQUIRE(bar.admits(low_af));
+    REQUIRE(bar.admits(norm_depth));
+
+    EditCandidate edge_ok = low_snv;
+    edge_ok.alt_fragments = 4;
+    edge_ok.ref_fragments = 10;  // 4/14 = 0.286 (chr20:65502259 pattern)
+    REQUIRE(bar.admits(edge_ok));
+
+    EditCandidate hifi_low_af = low_snv;
+    hifi_low_af.alt_fragments = 4;
+    hifi_low_af.ref_fragments = 11;  // 4/15 = 0.267 < 0.28
+    REQUIRE_FALSE(bar.admits(hifi_low_af));
+
+    EditCandidate hifi_deep = low_snv;
+    hifi_deep.alt_fragments = 6;
+    hifi_deep.ref_fragments = 15;  // covering = 21 > 20
+    REQUIRE_FALSE(bar.admits(hifi_deep));
+
+    REQUIRE_FALSE(bar.admits(too_few));
 }
 }

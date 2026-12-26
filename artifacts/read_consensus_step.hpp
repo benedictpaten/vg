@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "allele_proposal.hpp"
@@ -47,6 +48,8 @@ struct ReadConsensusOptions {
     /// snarls only, treating Pass-1 run members as barriers so flanking snarls do not bloat or
     /// split primary runs.
     double run_min_gain = 9.0;
+    /// Minimum mapping quality for spanning reads used by consensus (0 keeps all reads).
+    int min_mapq = 0;
     /// How a strand's consensus is built, and how it is aligned to the walk the strand is
     /// called as to become an allele.
     ReadConsensusParams consensus;
@@ -77,6 +80,10 @@ struct ReadConsensusOptions {
     /// and any nodes between those, and the most that lie between two seeds of a run that
     /// follow each other, in those nodes and in the sites between that are no seeds.
     static constexpr size_t run_max_junction = 1000;
+    /// The most bases between the outer bounds of a multi-snarl run built by `find_runs`,
+    /// capped at the scorer's `sequence_allele_max_bases`. Single snarls longer than this
+    /// (up to `sequence_allele_max_bases`) are still tested on their own.
+    size_t run_max_bases = 16000;
 };
 
 /// What the read-consensus step did, for its report.
@@ -94,6 +101,12 @@ struct ReadConsensusCounts {
     /// Spanning reads left out of a strand's consensus for having more bases between the bounds
     /// than the scorer aligns.
     LimitCount long_reads;
+    /// Consensus strands accepted on a repeat-extended window whose edit extended past the
+    /// original snarl bounds into the linear tail (fell back to unextended window).
+    size_t deep_tail_edits = 0;
+    /// Pure homopolymer snarls whose genotype was set to alleles they already had, because
+    /// those spell the run lengths the reads chose (`homopolymer_alleles_of_lengths`).
+    size_t homopolymer_genotypes = 0;
 };
 
 /**
@@ -215,6 +228,19 @@ public:
     bool spanned(const Parts& parts, const AlleleSplicer& splicer, const StagedSite& site);
 
     /// Makes the site of a run's proposals, while this thread holds the reads fetched for them.
+    /// Return the IDs of the outer bound nodes a widened run has in place of its first member's
+    /// start bound and its last member's end bound: none on a side that is not widened.
+    static vector<nid_t> widened_outer_bounds(const HandleGraph& graph, const SiteRun& run);
+
+    /// Detect a leading exact, 1-bp-interrupted (period >= 2 with >= 10 bp continuation), or
+    /// compound tandem repeat at the start of `s`. Returns `{period, run_len}`.
+    static std::pair<size_t, size_t> detect_leading_repeat_span(const string& s,
+                                                                bool* used_offset = nullptr);
+
+    /// Return whether an unphased het consensus cluster with `cluster_reads` out of
+    /// `total_reads` spanning reads falls below the min-AF floor (total >= 12 and AF < 15%).
+    static bool suppress_unphased_het_cluster(size_t cluster_reads, size_t total_reads);
+
     using BuildSite = function<void(SiteProposals&)>;
 
     /// What the step knows of one site on its own.
@@ -281,6 +307,9 @@ private:
     /// Fill `edit_sites_on` from the staged edit sites.
     void index_edit_sites(const Parts& parts);
 
+    /// Fill `snarl_bounds` with boundary node IDs of all staged non-edit sites.
+    void index_snarl_bounds(const Parts& parts);
+
     /// Return the work, in the order it is taken: each run of `tested`, and each site of
     /// `snarls` in none (`run_of`) that can disagree on its own.
     vector<Work> order_work(const Parts& parts, const vector<StagedSite*>& snarls,
@@ -301,10 +330,11 @@ private:
 
     /// Test `run` (`examine_run`) and, where it is treated, put its proposals in `proposed` and
     /// call `build` on them, from the reads fetched once, which this thread holds until it is
-    /// done.
+    /// done. Without `widen`, the run keeps its own outer bounds.
     RunFinding treat_run(const Parts& parts, const AlleleSplicer& splicer,
                          const vector<StagedSite*>& snarls, const Run& run,
-                         optional<SiteProposals>& proposed, const BuildSite& build) const;
+                         optional<SiteProposals>& proposed, const BuildSite& build,
+                         bool widen = true) const;
 
     /// Return the proposals of `run`, which `found` says is treated: each consensus, as the walk
     /// its strand takes across the run with changes to its steps.
@@ -315,9 +345,28 @@ private:
     /// Fetch the reads that span `run`, build the consensus of each strand's, and score the
     /// reads against it and against the strand's called sequence across the run. The run is
     /// treated for a consensus that is to become an allele: of the snarl, for a run of one, and
-    /// of the one site that a run of several becomes.
+    /// of the one site that a run of several becomes. With `widen`, the run's outer bounds may
+    /// move out along a linear chain to take in a repeat, and `effective_run_out` then has them.
     RunFinding examine_run(const Parts& parts, const AlleleSplicer& splicer,
-                           const vector<StagedSite*>& snarls, const Run& run) const;
+                           const vector<StagedSite*>& snarls, const Run& run,
+                           Run* effective_run_out = nullptr, bool widen = true) const;
+
+    /// Direct pure-homopolymer likelihood consensus for `run`. Returns true when handled.
+    bool try_direct_hp_consensus(const Parts& parts, const AlleleSplicer& splicer,
+                                 const vector<StagedSite*>& snarls, const Run& run,
+                                 const string (&called)[2], const bool (&crosses)[2],
+                                 handle_t orig_start, handle_t orig_end,
+                                 size_t& read_count, RunFinding& found) const;
+
+    /// Diploid plegma consensus (phased or unphased clustered) with collapsed-het fallback,
+    /// uneven-split rejection, and candidate scoring for `run`.
+    void run_plegma_diploid_consensus(const Parts& parts, const vector<StagedSite*>& snarls,
+                                      const Run& run, const Run& effective_run,
+                                      handle_t orig_start, handle_t orig_end,
+                                      handle_t win_start, handle_t win_end,
+                                      const bool (&crosses)[2], const string (&win_called)[2],
+                                      vector<AlleleLikelihoodCalculator::SpanningRead>& reads,
+                                      RunFinding& found) const;
 
     /// Return the reads that span `run` from its first bound to its last.
     vector<AlleleLikelihoodCalculator::SpanningRead> fetch_spanning(
@@ -326,7 +375,7 @@ private:
     /// Return the strand of each of `reads`, or -1 where the read strand table gives none.
     vector<int> strands_of(const Parts& parts, const vector<StagedSite*>& snarls, const Run& run,
                            const vector<AlleleLikelihoodCalculator::SpanningRead>& reads,
-                           const bool (&crosses)[2]) const;
+                           const bool (&crosses)[2], bool* phased_ok = nullptr) const;
 
     /// Build the consensus of the reads `strand_of` puts on `strand`, with `called` as its
     /// backbone, and note in `found` whether it differs from `called` and whether it is to
@@ -335,6 +384,15 @@ private:
                      const vector<AlleleLikelihoodCalculator::SpanningRead>& reads,
                      const vector<int>& strand_of, int strand, const string& called,
                      const string& before, const string& after, RunFinding& found) const;
+
+    /// Score the net nat gain of `candidate` over `called` across `bases`/`is_reverse`
+    /// (using the HP model when active, else `sequence_nats`), clamped to `[-clamp, clamp]`
+    /// per read.
+    double score_candidate_gain(const AlleleLikelihoodCalculator& calculator,
+                                const vector<string>& bases, const vector<bool>& is_reverse,
+                                const string& called, const string& candidate,
+                                const string& before, const string& after,
+                                bool* is_hp_out = nullptr) const;
 
     /// Drop each consensus in `found` that an allele of `site` spells.
     void drop_spelled(const Parts& parts, const StagedSite& site, RunFinding& found) const;
@@ -359,6 +417,8 @@ private:
     ReadConsensusCounts counted;
     /// The staged edit sites inside each node, by node ID, while the step runs.
     unordered_map<nid_t, vector<const StagedSite*>> edit_sites_on;
+    /// Boundary node IDs of all staged non-edit sites, while the step runs or selects.
+    unordered_set<nid_t> snarl_bounds;
     /// The most bases between the bounds, and the most alignments at one snarl, that the
     /// calculator takes at a snarl with a sequence allele
     /// (`AlleleLikelihoodCalculator::sequence_allele_limits`), while the step runs.

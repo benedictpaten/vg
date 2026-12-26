@@ -148,4 +148,128 @@ double ReadStrandTable::read_strand_log_odds(size_t record_key, std::string_view
     return reoriented_log_odds(y, correlations.agreement(RunKey {phase_set, site_run}, strand.run));
 }
 
+ReadStrandTable::ExcludedSites ReadStrandTable::prepare_excluded_sites(
+    const vector<size_t>& record_keys) const {
+    ExcludedSites ex;
+    const bool use_hash = record_keys.size() > 8;
+    unordered_set<size_t> seen;
+    if (use_hash) {
+        seen.reserve(record_keys.size() * 2 + 1);
+    }
+    ex.record_keys.reserve(record_keys.size());
+    ex.site_own.reserve(record_keys.size());
+    ex.site_run.reserve(record_keys.size());
+    for (const size_t rk : record_keys) {
+        if (use_hash) {
+            if (!seen.insert(rk).second) {
+                continue;
+            }
+        } else if (std::ranges::find(ex.record_keys, rk) != ex.record_keys.end()) {
+            continue;
+        }
+        const auto ps = lambda_phase_set.find(rk);
+        if (ps != lambda_phase_set.end() && ps->second != NO_PHASE_SET) {
+            if (ex.phase_set == NO_PHASE_SET) {
+                ex.phase_set = ps->second;
+            } else if (ex.phase_set != ps->second) {
+                ex.multi_phase_set = true;
+            }
+        }
+        const auto site = lambda_site.find(rk);
+        const size_t sr = site != lambda_site.end() ? site->second->run : NO_RUN;
+        if (sr != NO_RUN) {
+            if (ex.frame_run == NO_RUN) {
+                ex.frame_run = sr;
+            } else if (ex.frame_run != sr) {
+                ex.multi_run = true;
+            }
+        }
+        unordered_map<uint64_t, double> own;
+        if (!lambda.empty() && calibration.temper > 0.0 && site != lambda_site.end()) {
+            site_own_log_odds(*site->second, phase_flips.contains(rk), own);
+        }
+        ex.record_keys.push_back(rk);
+        ex.site_own.push_back(std::move(own));
+        ex.site_run.push_back(sr);
+    }
+    return ex;
+}
+
+double ReadStrandTable::read_strand_log_odds_excluding(
+    const ExcludedSites& excluded, std::string_view read_name) const {
+    if (lambda.empty() || calibration.temper <= 0.0) {
+        return 0.0;
+    }
+    const auto key = (uint64_t)std::hash<std::string_view>{}(read_name);
+    const auto found = lambda.find(key);
+    if (found == lambda.end()) {
+        return 0.0;
+    }
+    if (excluded.multi_phase_set || !read_strand_usable(found->second, excluded.phase_set)) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    const ReadLambda& rl = found->second;
+    size_t sites = rl.sites;
+    double rem_lambda = rl.lambda;
+    std::array<ReadLambda::RunPart, 2> rem_parts = rl.run_parts;
+    for (size_t i = 0; i < excluded.record_keys.size(); ++i) {
+        const auto& own = excluded.site_own[i];
+        const auto mine = own.find(key);
+        if (mine == own.end()) {
+            continue;
+        }
+        const double l = mine->second;
+        rem_lambda -= l;
+        if (sites > 0) {
+            --sites;
+        }
+        const size_t sr = excluded.site_run[i];
+        if (sr != NO_RUN && !rl.many_runs) {
+            for (ReadLambda::RunPart& part : rem_parts) {
+                if (part.run == sr) {
+                    if (part.sites > 0) {
+                        --part.sites;
+                    }
+                    part.lambda -= l;
+                    break;
+                }
+            }
+        }
+    }
+    if (sites == 0) {
+        return 0.0;
+    }
+    if (excluded.frame_run == NO_RUN) {
+        return calibration.log_odds(rem_lambda);
+    }
+    if (rl.many_runs) {
+        return 0.0;
+    }
+    ReadStrand strand;
+    strand.run.phase_set = rl.phase_set;
+    size_t kept = 0;
+    for (const ReadLambda::RunPart& part : rem_parts) {
+        if (part.sites == 0) {
+            continue;
+        }
+        ++kept;
+        const size_t kept_run = strand.run.run;
+        if (kept_run == NO_RUN || part.run == excluded.frame_run
+            || (kept_run != excluded.frame_run
+                && std::fabs(part.lambda) > std::fabs(strand.log_odds))) {
+            strand.log_odds = part.lambda;
+            strand.run.run = part.run;
+        }
+    }
+    if (kept < 2) {
+        strand.log_odds = rem_lambda;
+    }
+    const double y = calibration.log_odds(strand.log_odds);
+    if (strand.run.run == NO_RUN || strand.run.run == excluded.frame_run) {
+        return y;
+    }
+    return reoriented_log_odds(
+        y, correlations.agreement(RunKey {excluded.phase_set, excluded.frame_run}, strand.run));
+}
+
 }

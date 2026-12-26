@@ -147,6 +147,27 @@ public:
         /// allele its reads could plausibly call, plus the haplotypes its window starts or ends
         /// from and any pin names; its pair states are the ordered pairs of those.
         size_t haplotypes = 40;
+
+        /// Minimum recomputed GQN required for the linkage model to override the direct call.
+        /// Sites with read_depth < 5 or max_allele_diff >= 40 are exempt. Values <= -1.0 disable
+        /// the guard.
+        double min_override_gqn = -1.0;
+
+        /// Minimum recomputed GQN required before `rescore()` has been called; values <= -1.0
+        /// fall back to `min_override_gqn`. Keeps the pre-consensus phasing stable when
+        /// tightening `min_override_gqn` on the post-consensus pass.
+        double min_override_gqn_initial = -1.0;
+
+        /// Minimum log-likelihood margin (nats) favoring a homozygous direct call over a
+        /// heterozygous linkage override at multiallelic diploid sites (num_alleles >= 3,
+        /// read_depth >= 5) to block the override even when max_allele_diff >= 40. 0 disables.
+        double het_alt_gl_guard_nats = 0.0;
+
+        /// Minimum recomputed GQN required for the linkage model to override the direct call at
+        /// equal-length sites (max_allele_diff == 0, i.e., SNV/MNV) when read_depth >= 5.
+        /// Values <= -1.0 disable this guard. Allows blocking extreme read-defying SNV overrides
+        /// (e.g., GQN < -0.5) on ONT without restricting indel overrides.
+        double snv_min_override_gqn = -1.0;
     };
 
     /// One site's input to the model.
@@ -506,6 +527,15 @@ public:
         /// Whether the site's chain has one copy, so that exactly one of the parent's alleles
         /// crosses it.
         bool nested = false;
+        /// Whether the direct call is homozygous reference (all called traversals equal
+        /// ref_allele). Fits in the padding before read_depth.
+        bool called_hom_ref = false;
+        /// Number of reads in the site's likelihood matrix, clamped to uint16_t.
+        /// Fits in the padding before parent_record_key.
+        uint16_t read_depth = 0;
+        /// Length difference between longest and shortest candidate alleles (bp), clamped to
+        /// uint16_t. Fits in the padding before parent_record_key.
+        uint16_t max_allele_diff = 0;
         /// For a nested site, the record key of its parent site.
         size_t parent_record_key = 0;
         /// The crossing set (`SiteContext::parent_crossing`), as `crossing_words` words of
@@ -788,6 +818,13 @@ public:
         /// The site's frequency exponent, such as `Params::hp_prior` at a run-length site, or
         /// negative for the model's `freq_prior`.
         double freq_prior = -1.0;
+        /// The number of reads in the site's likelihood matrix, clamped to uint16_t.
+        uint16_t read_depth = 0;
+        /// The length difference between the longest and shortest candidate alleles (bp), clamped
+        /// to uint16_t.
+        uint16_t max_allele_diff = 0;
+        /// Whether the direct call is homozygous reference.
+        bool called_hom_ref = false;
     };
 
     /**
@@ -1048,6 +1085,11 @@ private:
     /// they can run on several threads at once. Every other method uses it without the lock, so it
     /// must not run while any other method does.
     EntryTable entries;
+
+    /// Number of re-scoring rounds completed before the current `resolve_level(0, ...)` pass.
+    size_t rescore_rounds = 0;
+    /// True once `rescore()` has been called since the last `resolve_level(0, ...)`.
+    bool rescored_since_resolve = false;
 
     /// The quality of each live site whose genotype the model changed when its level was last
     /// resolved, by record key.

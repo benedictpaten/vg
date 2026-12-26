@@ -12,7 +12,7 @@ PATH=../bin:$PATH # for vg
 
 # Never index a FORMAT sub-field by position; find it by name in column 9 first.
 
-plan tests 343
+plan tests 346
 
 ## Read-level genotyping (--read-likelihood)
 # Uses the same HGSVC fixture: the GAM is already present, so no new test data.
@@ -2619,3 +2619,26 @@ vg pack -x unary.vg -g unary.gam -o unary.pack
 is "$(vg call unary.vg -r unary.snarls --read-likelihood --gam unary.gam -k unary.pack -s S 2>&1 >/dev/null | grep -c "vg snarls -A integrated")" 1 "call: --read-likelihood explains how to find snarls it can call when given a unary snarl"
 
 rm -f unary.gfa unary.vg unary.snarls unary.gam unary.pack
+
+# --hp-model loads a shasta2 CSV model for read-likelihood scoring and propagates to plegma.
+printf 'H\tVN:Z:1.0\nS\t1\tG\nS\t2\tAAA\nS\t3\tAAAA\nS\t4\tC\nL\t1\t+\t2\t+\t0M\nL\t1\t+\t3\t+\t0M\nL\t2\t+\t4\t+\t0M\nL\t3\t+\t4\t+\t0M\nP\tref\t1+,2+,4+\t*\nW\th1\t0\tchr1\t0\t5\t>1>2>4\nW\th2\t0\tchr1\t0\t6\t>1>3>4\n' > hpm.gfa
+vg convert -g hpm.gfa -p > hpm.vg
+vg gbwt -G hpm.gfa --gbz-format -g hpm.gbz 2>/dev/null
+vg snarls -A integrated hpm.vg > hpm.snarls
+: > hpm.gam
+vg pack -x hpm.vg -g hpm.gam -o hpm.pack
+python3 -c '
+print("base,strand,left,right,n,m,count,probability,logProbabilityDb")
+for b in "ACGT":
+    for s in (0, 1):
+        for n in range(2, 6):
+            for m in range(0, 7):
+                p, db = (0.9, -0.45757) if m == n else (0.0166, -17.79)
+                print(f"{b},{s},*,*,{n},{m},100,{p},{db}")
+' > hpm.csv
+is "$(vg call hpm.vg -r hpm.snarls --read-likelihood --hp-model no_such_model.csv --gam hpm.gam -k hpm.pack -s S 2>&1 >/dev/null | grep -c 'failed to open homopolymer model')" 1 "call: --hp-model fails cleanly when file is missing"
+vg call hpm.vg -r hpm.snarls --read-likelihood --hp-model hpm.csv --gam hpm.gam -k hpm.pack -s S > hpm.vcf 2>/dev/null
+is $? 0 "call: --hp-model accepts a valid shasta2 CSV model"
+vg call hpm.gbz --read-likelihood --preset hifi --phased --read-consensus --hp-model hpm.csv --gam hpm.gam -s S > hpm.cons.vcf 2>/dev/null
+is $? 0 "call: --hp-model works with --preset hifi --read-consensus"
+rm -f hpm.gfa hpm.vg hpm.gbz hpm.snarls hpm.gam hpm.pack hpm.csv hpm.vcf hpm.cons.vcf

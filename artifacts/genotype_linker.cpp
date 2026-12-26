@@ -61,6 +61,26 @@ bool GenotypeLinker::file(StagedSite& site, bool nested) const {
         return false;
     }
     const NestingPlacement& placement = site.placement;
+    uint16_t max_allele_diff = 0;
+    if (!site.alleles.walks.empty()) {
+        size_t min_len = numeric_limits<size_t>::max();
+        size_t max_len = 0;
+        for (size_t a = 0; a < site.alleles.walks.size(); ++a) {
+            const size_t len = site.alleles.length(*reader.graph, a);
+            min_len = min(min_len, len);
+            max_len = max(max_len, len);
+        }
+        if (max_len > min_len) {
+            const size_t diff = max_len - min_len;
+            max_allele_diff = (uint16_t)min(diff, (size_t)numeric_limits<uint16_t>::max());
+        }
+    }
+    const uint16_t read_depth = (uint16_t)min(site.score->n_reads,
+                                              (size_t)numeric_limits<uint16_t>::max());
+    const bool called_hom_ref =
+        site.alleles.ref_allele >= 0
+        && std::ranges::all_of(genotype,
+                               [&](int a) { return a == site.alleles.ref_allele; });
     // The written alleles are chosen when the record is built, and `set_allele_map` supplies the
     // allele map then.
     static const vector<int> no_allele_map;
@@ -86,6 +106,9 @@ bool GenotypeLinker::file(StagedSite& site, bool nested) const {
             .chain_key = placement.chain_key,
             .freq_prior =
                 freq_prior(site.alleles),
+            .read_depth = read_depth,
+            .max_allele_diff = max_allele_diff,
+            .called_hom_ref = called_hom_ref,
         });
     return true;
 }

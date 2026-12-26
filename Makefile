@@ -330,9 +330,9 @@ endif
 # to link a local build (with capi/plegma.h and build/libplegma.a from plegma's
 # `pixi run build-static`).
 plegma ?= $(if $(filter Linux-x86_64,$(shell uname -s)-$(shell uname -m)),on,off)
-PLEGMA_VERSION ?= v0.5.0-vg1
-PLEGMA_TARBALL ?= plegma-0.5.0-vg1-linux-x86_64-v3.tar.gz
-PLEGMA_SHA256 ?= a46a5b81762ad95323185290bb01ba7f08e3f45ddf07ec796e1ea942aaea01da
+PLEGMA_VERSION ?= v0.5.0-vg3
+PLEGMA_TARBALL ?= plegma-0.5.0-vg3-linux-x86_64-v3.tar.gz
+PLEGMA_SHA256 ?= f94793dd5558c950bd13ca5527bf77475cbe8171c99fa100ed83662506f940d2
 PLEGMA_URL ?= https://github.com/kokyriakidis/plegma/releases/download/$(PLEGMA_VERSION)/$(PLEGMA_TARBALL)
 PLEGMA_AUTO_FETCH := 0
 ifeq ($(plegma),on)

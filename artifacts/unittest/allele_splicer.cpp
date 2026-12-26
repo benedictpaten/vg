@@ -455,6 +455,22 @@ TEST_CASE("AlleleSplicer makes an edit that overlaps only an edit that was skipp
                                                 inserted));
         REQUIRE(inserted[0].size() == 8);
     }
+    SECTION("colliding 1-bp SNV and homopolymer deletion across a 1-bp node both apply") {
+        StepSequences run_steps{"G", "C", "CCCCC"};
+        // Deletion has smaller key, SNV has larger key (order must not matter).
+        REQUIRE(AlleleSplicer::apply_step_edits({{1, 0, 1, "", 1}, {1, 0, 1, "A", 2}}, run_steps));
+        REQUIRE(run_steps == StepSequences{"G", "A", "CCCC"});
+    }
+    SECTION("colliding 1-bp SNV and homopolymer deletion within one step both apply") {
+        StepSequences one_step{"GCCCCCC"};
+        REQUIRE(AlleleSplicer::apply_step_edits({{0, 1, 1, "A", 1}, {0, 1, 1, "", 2}}, one_step));
+        REQUIRE(one_step == StepSequences{"GACCCC"});
+    }
+    SECTION("colliding 1-bp SNV and deletion outside a homopolymer keeps SNV only") {
+        StepSequences non_hp{"GCT"};
+        REQUIRE(AlleleSplicer::apply_step_edits({{0, 1, 1, "", 1}, {0, 1, 1, "A", 2}}, non_hp));
+        REQUIRE(non_hp == StepSequences{"GAT"});
+    }
 }
 
 }

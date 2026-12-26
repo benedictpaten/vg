@@ -24,6 +24,13 @@
 #include <vector>
 
 namespace vg {
+namespace multipass {
+bool edit_covered_by_merged(const HandleGraph& graph, const PhaseTable& phases,
+                            const StagedSite& edit, const StagedSite& merged);
+}
+}
+
+namespace vg {
 namespace unittest {
 
 using namespace vg::multipass;
@@ -185,6 +192,297 @@ TEST_CASE("Dispatch leaves out a site with no phase, and keeps the order of the 
           "[proposal_step]") {
     DispatchSites sites(string(">4>7"));
     REQUIRE(sites.dispatched({5, 9, 3, 2, 7, 1, 0, 4, 8, 6}) == expected_order(string(">4>7")));
+}
+
+TEST_CASE("A widened run has outer bounds only on the sides it is widened on",
+          "[proposal_step][read_consensus]") {
+    bdsg::HashGraph graph;
+    std::vector<handle_t> nodes;
+    for (int i = 0; i < 6; ++i) {
+        nodes.push_back(graph.create_handle("ACGT"));
+    }
+    SiteRun run;
+    run.members = {0};
+    // A run that is not widened has its member's own bounds.
+    REQUIRE(ReadConsensusStep::widened_outer_bounds(graph, run).empty());
+    // Widened to the left, from the new outer start bound through the member's start bound.
+    run.left_nodes = {nodes[0], nodes[1], nodes[2]};
+    REQUIRE(ReadConsensusStep::widened_outer_bounds(graph, run)
+            == std::vector<nid_t>({graph.get_id(nodes[0])}));
+    // Widened to the right too, from the member's end bound through the new outer end bound.
+    run.right_nodes = {nodes[3], nodes[4], nodes[5]};
+    REQUIRE(ReadConsensusStep::widened_outer_bounds(graph, run)
+            == std::vector<nid_t>({graph.get_id(nodes[0]), graph.get_id(nodes[5])}));
+}
+
+TEST_CASE("Pinning a genotype leaves the site's score that genotype alone", "[proposal_step]") {
+    StagedSite site;
+    site.ploidy = 2;
+    site.genotype = {0, 1};
+    auto typed = std::make_unique<SiteScore>();
+    typed->genotype_lls = {{{0, 0}, -3.0}, {{0, 1}, -1.0}, {{1, 2}, -7.0}};
+    typed->alt_ploidy_best = {0};
+    site.set_score(std::move(typed));
+
+    // The strands keep their order in the site's genotype; the score is keyed by the sorted one,
+    // at the likelihood the reads gave it.
+    ProposalStep::pin_genotype(site, {2, 1});
+    REQUIRE(site.genotype == std::vector<int>({2, 1}));
+    REQUIRE(site.score->pinned);
+    REQUIRE(site.score->genotype_lls.size() == 1);
+    REQUIRE(site.score->genotype_lls.begin()->first == std::vector<int>({1, 2}));
+    REQUIRE(site.score->genotype_lls.begin()->second == -7.0);
+    REQUIRE(site.score->alt_ploidy_best.empty());
+
+    // A genotype the reads did not score is kept at no likelihood.
+    ProposalStep::pin_genotype(site, {2, 2});
+    REQUIRE(site.genotype == std::vector<int>({2, 2}));
+    REQUIRE(site.score->genotype_lls.begin()->first == std::vector<int>({2, 2}));
+    REQUIRE(site.score->genotype_lls.begin()->second == 0.0);
+
+    // A genotype of another ploidy, or a site without a read-likelihood score, is left as it is.
+    ProposalStep::pin_genotype(site, {1});
+    REQUIRE(site.genotype == std::vector<int>({2, 2}));
+    StagedSite unscored;
+    unscored.genotype = {0, 1};
+    ProposalStep::pin_genotype(unscored, {1, 1});
+    REQUIRE(unscored.genotype == std::vector<int>({0, 1}));
+}
+
+TEST_CASE("A multi-site merge losing over 40% of member spanning reads is rejected",
+          "[proposal_step]") {
+    auto make_site = [](uint32_t span_reads) {
+        StagedSite site;
+        auto score = std::make_unique<SiteScore>();
+        score->spans.reads = span_reads;
+        site.set_score(std::move(score));
+        return site;
+    };
+
+    StagedSite a = make_site(40);
+    StagedSite b = make_site(50);
+    std::vector<StagedSite*> sites{&a, &b};
+
+    SiteRun run;
+    run.members = {0, 1};
+
+    // Merging that retains 60% of the minimum member spanning reads (24 / 40) is kept.
+    StagedSite kept = make_site(24);
+    REQUIRE_FALSE(ProposalStep::loses_spanning_reads(sites, run, kept));
+
+    // Merging that drops below 60% of the minimum member spanning reads (23 / 40) is rejected.
+    StagedSite dropped = make_site(23);
+    REQUIRE(ProposalStep::loses_spanning_reads(sites, run, dropped));
+
+    // A single-member run is never rejected.
+    SiteRun single;
+    single.members = {0};
+    REQUIRE_FALSE(ProposalStep::loses_spanning_reads(sites, single, dropped));
+
+    // Low-depth members (< 10 spanning reads) are never rejected.
+    StagedSite low_a = make_site(9);
+    StagedSite low_b = make_site(20);
+    std::vector<StagedSite*> low_sites{&low_a, &low_b};
+    StagedSite low_merged = make_site(1);
+    REQUIRE_FALSE(ProposalStep::loses_spanning_reads(low_sites, run, low_merged));
+
+    // Missing scores on the merged site or any member leave the merge alone.
+    StagedSite unscored;
+    REQUIRE_FALSE(ProposalStep::loses_spanning_reads(sites, run, unscored));
+    std::vector<StagedSite*> partial_sites{&a, &unscored};
+    REQUIRE_FALSE(ProposalStep::loses_spanning_reads(partial_sites, run, dropped));
+}
+
+
+TEST_CASE("A multi-site HiFi run recovering an existing allele distinct from a strand call is built",
+          "[proposal_step]") {
+    SiteRun single;
+    single.members = {0};
+
+    SiteRun multi;
+    multi.members = {0, 1};
+
+    SiteRun widened;
+    widened.members = {0};
+    widened.left_nodes.resize(2);
+
+    // Widened runs are always built, even without a new walk.
+    REQUIRE(ProposalStep::should_build_without_new_walk(false, widened, false, false));
+    REQUIRE(ProposalStep::should_build_without_new_walk(true, widened, false, false));
+
+    // A multi-site HiFi run whose proposal matches an existing allele (e.g. REF) distinct from
+    // what a strand was called as must be built and re-genotyped so the recovered allele can win.
+    REQUIRE(ProposalStep::should_build_without_new_walk(false, multi, true, true));
+
+    // Unchanged calls, single-site runs, assembly runs, and non-HiFi (ONT) runs keep prior gating.
+    REQUIRE_FALSE(ProposalStep::should_build_without_new_walk(false, multi, false, true));
+    REQUIRE_FALSE(ProposalStep::should_build_without_new_walk(false, single, true, true));
+    REQUIRE_FALSE(ProposalStep::should_build_without_new_walk(true, multi, true, true));
+    REQUIRE_FALSE(ProposalStep::should_build_without_new_walk(false, multi, true, false));
+}
+
+TEST_CASE("Called edits on widened run extensions are preserved when uncovered by the merged site",
+          "[proposal_step]") {
+    bdsg::HashGraph graph;
+    const string n1_seq(200, 'A');
+    const handle_t h0 = graph.create_handle("CCCCGGGG", 1);
+    const handle_t h1 = graph.create_handle(n1_seq, 2);
+    const handle_t h2 = graph.create_handle("TTTT", 3);
+    const handle_t h3 = graph.create_handle("ACGTACGT", 4);
+    graph.create_edge(h0, h1);
+    graph.create_edge(h1, h2);
+    graph.create_edge(h2, h3);
+
+    PhaseTable phases;
+    phases.freeze_for_render(true);
+
+    auto make_edit = [&](const string& id, handle_t step, size_t at, size_t removed,
+                         const string& added, const vector<int>& gt) {
+        StagedSite s;
+        s.id = id;
+        s.record_key = record_key_of(id);
+        s.genotype = gt;
+        s.ploidy = 2;
+        s.alleles.ref_allele = 0;
+        s.alleles.walks = {{step}, {step}};
+        s.alleles.edits.resize(2);
+        s.alleles.edits[1].push_back(AlleleEdit{.step = 0, .at = at, .removed = removed,
+                                                .added = added});
+        return s;
+    };
+
+    // Merged read-consensus run spanning h0 -> h1 -> h2 -> h3 with a single SNV on h0 only.
+    StagedSite merged;
+    merged.id = ">1>4";
+    merged.record_key = record_key_of(merged.id);
+    merged.genotype = {0, 1};
+    merged.ploidy = 2;
+    merged.alleles.ref_allele = 0;
+    merged.alleles.walks = {{h0, h1, h2, h3}, {h0, h1, h2, h3}};
+    merged.alleles.edits.resize(2);
+    merged.alleles.edits[1].push_back(AlleleEdit{.step = 0, .at = 2, .removed = 1, .added = "T"});
+
+    // 1. Uncalled edit on h1 is absorbed.
+    const StagedSite uncalled = make_edit("op2.164.IT.ref", h1, 164, 0, "T", {0, 0});
+    REQUIRE(edit_covered_by_merged(graph, phases, uncalled, merged));
+
+    // 2. Called 1bp insertion on h1 far from any edit in merged (like 53528051 A->AT) is preserved.
+    const StagedSite called_uncovered = make_edit("op2.164.IT", h1, 164, 0, "T", {0, 1});
+    REQUIRE_FALSE(edit_covered_by_merged(graph, phases, called_uncovered, merged));
+
+    // 3. Called edit directly overlapping merged edit on h0 is absorbed.
+    const StagedSite called_overlap = make_edit("op1.2.ST", h0, 2, 1, "T", {0, 1});
+    REQUIRE(edit_covered_by_merged(graph, phases, called_overlap, merged));
+
+    // 4. Called edit shifted onto an adjacent node (within 16 bp, identical change) is absorbed.
+    merged.alleles.edits[1].push_back(AlleleEdit{.step = 2, .at = 0, .removed = 1, .added = "A"});
+    const StagedSite shifted_neighbor = make_edit("op2.199.SA", h1, 199, 1, "A", {0, 1});
+    REQUIRE(edit_covered_by_merged(graph, phases, shifted_neighbor, merged));
+
+    // 5. Called insertion shifted inside a repeat on the same node (same delta, <=32 bp) is absorbed.
+    merged.alleles.edits[1].push_back(AlleleEdit{.step = 1, .at = 10, .removed = 0, .added = "A"});
+    const StagedSite shifted_indel = make_edit("op2.22.IA", h1, 22, 0, "A", {0, 1});
+    REQUIRE(edit_covered_by_merged(graph, phases, shifted_indel, merged));
+
+    // 6. Distinct edit far from the same-node indel is still preserved.
+    const StagedSite far_snv = make_edit("op2.180.SG", h1, 180, 1, "G", {0, 1});
+    REQUIRE_FALSE(edit_covered_by_merged(graph, phases, far_snv, merged));
+
+    // 7. Called edit on a reverse-orientation step matching forward merged edit is absorbed.
+    const StagedSite rev_overlap = make_edit("op1.rev.SA", graph.flip(h0), 5, 1, "A", {0, 1});
+    REQUIRE(edit_covered_by_merged(graph, phases, rev_overlap, merged));
+
+    // 8. Called edit on a node omitted from every called allele of merged is absorbed.
+    StagedSite del_merged;
+    del_merged.id = ">1>4.del";
+    del_merged.record_key = record_key_of(del_merged.id);
+    del_merged.genotype = {1, 1};
+    del_merged.ploidy = 2;
+    del_merged.alleles.ref_allele = 0;
+    del_merged.alleles.walks = {{h0, h1, h2, h3}, {h0, h3}};
+    del_merged.alleles.edits.resize(2);
+    REQUIRE(edit_covered_by_merged(graph, phases, called_uncovered, del_merged));
+
+    // 9. Called edit when merged carries a walkless sequence allele is absorbed.
+    StagedSite seq_merged;
+    seq_merged.id = ">1>4.seq";
+    seq_merged.record_key = record_key_of(seq_merged.id);
+    seq_merged.genotype = {0, 1};
+    seq_merged.ploidy = 2;
+    seq_merged.alleles.ref_allele = 0;
+    seq_merged.alleles.walks = {{h0, h1, h2, h3}, {}};
+    seq_merged.alleles.edits.resize(2);
+    REQUIRE(edit_covered_by_merged(graph, phases, called_uncovered, seq_merged));
+
+    // 10. edits_between records edits on right_nodes[..n-2] without blocking the merge.
+    SiteRun run;
+    run.members = {0};
+    run.right_nodes = {h1, h2};
+    unordered_map<nid_t, vector<const StagedSite*>> edits_on;
+    edits_on[graph.get_id(h1)].push_back(&called_uncovered);
+    vector<size_t> found;
+    REQUIRE_FALSE(edits_between(graph, phases, edits_on, run, found));
+    REQUIRE(found == vector<size_t>({called_uncovered.record_key}));
+}
+
+
+TEST_CASE("Absorbed single-site parents remove children whose record_key changed in the same commit pass",
+          "[proposal_step]") {
+    StagedSiteTable staged; staged.start(1);
+    StagedSite parent;
+    parent.id = ">10>20";
+    parent.record_key = record_key_of(parent.id);
+    const size_t old_parent_key = parent.record_key;
+    staged.add_top_level(std::move(parent));
+
+    StagedSite child;
+    child.id = ">12>18";
+    child.record_key = record_key_of(child.id);
+    const size_t old_child_key = child.record_key;
+    child.placement.level = 1;
+    child.placement.parent_record_key = old_parent_key;
+    staged.add_nested(std::move(child));
+
+    StagedSite grandchild;
+    grandchild.id = ">14>16";
+    grandchild.record_key = record_key_of(grandchild.id);
+    const size_t old_grand_key = grandchild.record_key;
+    grandchild.placement.level = 2;
+    grandchild.placement.parent_record_key = old_child_key;
+    staged.add_nested(std::move(grandchild));
+
+    staged.gather_nested();
+    REQUIRE(staged.children_of(old_parent_key) != nullptr);
+
+    // Record the parent before in-place replacements run in commit().
+    unordered_set<size_t> absorbed_parents{old_parent_key, old_child_key};
+    unordered_set<size_t> absorbed;
+
+    // Simulate both parent (extended single-site run) and child (merged nested run) being replaced
+    // in place with new record keys while child keeps parent_record_key == old_parent_key.
+    const size_t new_parent_key = record_key_of(">9>21");
+    staged.queue(0)[0].id = ">9>21";
+    staged.queue(0)[0].record_key = new_parent_key;
+
+    const size_t new_child_key = record_key_of(">11>19");
+    staged.nested()[0].id = ">11>19";
+    staged.nested()[0].record_key = new_child_key;
+
+    // Deferred expansion reads the child's new record_key instead of the stale old_child_key.
+    ProposalStep::expand_absorbed_parents(staged, absorbed_parents, absorbed);
+    REQUIRE(absorbed.contains(new_child_key));
+    REQUIRE_FALSE(absorbed.contains(old_child_key));
+
+    unordered_set<size_t> removed;
+    staged.remove_with_nested(absorbed, [&](const StagedSite& gone) {
+        removed.insert(gone.record_key);
+    });
+    REQUIRE(removed.contains(new_child_key));
+    REQUIRE(removed.contains(old_grand_key));
+    REQUIRE_FALSE(removed.contains(new_parent_key));
+    REQUIRE(staged.queue(0).size() == 1);
+    REQUIRE(staged.queue(0)[0].record_key == new_parent_key);
+    REQUIRE(staged.nested().empty());
 }
 
 }

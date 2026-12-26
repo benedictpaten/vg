@@ -146,6 +146,12 @@ bool merge_similar_alleles(const PathPositionHandleGraph& graph,
 /// that many bases.
 void flatten_common_allele_ends(vcflib::Variant& variant, bool backward, size_t len_override);
 
+/// Left-align `variant` against the reference path `ref_path_name` in `graph` (as `bcftools norm`
+/// does). If `ref_path_name` is empty, `variant.sequenceName` is used. Returns true if the record
+/// was changed. Records with non-DNA alleles (such as "*" or symbolic alleles) are left alone.
+bool left_align_variant(const PathPositionHandleGraph& graph, vcflib::Variant& variant,
+                        const string& ref_path_name = "");
+
 /// A called site, as `SiteEmitter` writes it.
 struct CalledSite;
 
