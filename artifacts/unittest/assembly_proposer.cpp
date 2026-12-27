@@ -1207,6 +1207,37 @@ TEST_CASE("By the flank partition each stretch of a contig serves the one site o
     }
 }
 
+TEST_CASE("The reads realigned at a site are all those with a record on its nodes",
+          "[assembly_proposer]") {
+    // The site has the nodes 2 and 3, of which the strands' walks take 2 only. Node 1 is near it.
+    InMemorySiteReadSource source;
+    auto add = [&](const string& name, const vector<nid_t>& nodes) {
+        Alignment aln;
+        aln.set_name(name);
+        aln.set_sequence(string(nodes.size() * 10, 'A'));
+        aln.set_mapping_quality(60);
+        for (const nid_t node : nodes) {
+            Mapping* mapping = aln.mutable_path()->add_mapping();
+            mapping->mutable_position()->set_node_id(node);
+            Edit* edit = mapping->add_edit();
+            edit->set_from_length(10);
+            edit->set_to_length(10);
+        }
+        source.add(aln);
+    };
+    add("on_walk", {1, 2});
+    add("off_walk", {3});
+    add("near_only", {1});
+    add("split", {3});
+    add("split", {1});
+    add("elsewhere", {9});
+    multiset<string> names;
+    for (const Alignment& record : records_near(source, {2, 3}, {1, 2})) {
+        names.insert(record.name());
+    }
+    REQUIRE(names == multiset<string>{"off_walk", "on_walk", "split", "split"});
+}
+
 TEST_CASE("Units are pooled where their reads' secondary records link them both ways, near each other",
           "[assembly_proposer][pool_links]") {
     // Units of 1,000 reads, on one path unless said otherwise, 1 Mb apart.

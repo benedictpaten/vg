@@ -2902,6 +2902,28 @@ ReadAssembler::Contigs AssemblyProposer::assemble(const Assembly& assembly, cons
         assembly_genome_size(assembly.bases, coverage, assembly.copies), stop);
 }
 
+vector<Alignment> records_near(const SiteReadSource& source, const unordered_set<nid_t>& on_site,
+                               unordered_set<nid_t> near) {
+    // A read can lie on nodes of the site that no strand's walk takes: it is scored there too.
+    near.insert(on_site.begin(), on_site.end());
+    vector<Alignment> records;
+    unordered_set<string> on_site_reads;
+    source.for_each_read_uncounted(id_ranges(near), [&](const SiteRead& read) {
+        const Alignment& aln = *read.aln;
+        for (const Mapping& mapping : aln.path().mapping()) {
+            if (on_site.contains(mapping.position().node_id())) {
+                on_site_reads.insert(aln.name());
+                break;
+            }
+        }
+        records.push_back(aln);
+    });
+    std::erase_if(records, [&](const Alignment& aln) {
+        return !on_site_reads.contains(aln.name());
+    });
+    return records;
+}
+
 vector<Alignment> AssemblyProposer::region_of(const Parts& parts,
                                               const vector<const StagedSite*>& scored,
                                               const array<optional<Window>, 2>& windows) const {
@@ -2924,26 +2946,7 @@ vector<Alignment> AssemblyProposer::region_of(const Parts& parts,
             near.insert(window->near.begin(), window->near.end());
         }
     }
-    // A read can lie on nodes of the site that no strand's walk takes: it is scored there too.
-    near.insert(on_site.begin(), on_site.end());
-    const vector<pair<nid_t, nid_t>> ranges = id_ranges(near);
-    // Every record near the site of each read with a record on the site's nodes.
-    vector<Alignment> near_records;
-    unordered_set<string> on_site_reads;
-    parts.read_source->for_each_read_uncounted(ranges, [&](const SiteRead& read) {
-        const Alignment& aln = *read.aln;
-        for (const Mapping& mapping : aln.path().mapping()) {
-            if (on_site.contains(mapping.position().node_id())) {
-                on_site_reads.insert(aln.name());
-                break;
-            }
-        }
-        near_records.push_back(aln);
-    });
-    std::erase_if(near_records, [&](const Alignment& aln) {
-        return !on_site_reads.contains(aln.name());
-    });
-    return near_records;
+    return records_near(*parts.read_source, on_site, std::move(near));
 }
 
 /// Return the bases a strand's walk across a site with step bases `steps` is called as between

@@ -608,6 +608,11 @@ map<string, ContigUse> contig_uses(const ScaffoldResult& result,
 /// that takes fewer of its bases, the later one on a tie.
 vector<vector<string>> contigs_given_elsewhere(const vector<map<string, ContigUse>>& uses);
 
+/// Return the records of `source` on the nodes `on_site` or `near` of each read that has a record
+/// on the nodes `on_site`, those of a site the reads are scored at.
+vector<Alignment> records_near(const SiteReadSource& source, const unordered_set<nid_t>& on_site,
+                               unordered_set<nid_t> near);
+
 /// Return whether `placed` changes the walk by an insertion or deletion of
 /// `LARGE_INDEL_MIN_LENGTH` bases or more.
 bool has_large_change(const Placement& placed);
@@ -721,7 +726,7 @@ void walk_on(const PathPositionHandleGraph& graph, const AlleleSplicer& splicer,
  * ## The region's reads
  *
  * The reads with a record on the site's nodes, which are the reads scored there, are aligned,
- * each with its records on the nodes either strand's walk takes within
+ * each with its records on those nodes and on the nodes either strand's walk takes within
  * `realign_flank` bases of the site, with giraffe, as another run of
  * this program, to each kept allele with that many bases of the strand on either side
  * (`realign_reads`), so that each read can be scored against a new allele by an alignment to it
