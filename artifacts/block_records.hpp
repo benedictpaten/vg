@@ -13,6 +13,7 @@
 
 #include "../src/handle.hpp"
 #include "../src/snarls.hpp"
+#include "../src/sorted_vcf_writer.hpp"
 #include "region_marks.hpp"
 #include "string_aligner.hpp"
 #include "vcf_genotype_likelihoods.hpp"
@@ -132,6 +133,10 @@ struct FlatStrand {
     vector<FlatDifference> differences;
     /// The strand's walk along the run, if it is known.
     SpelledWalk walk;
+
+    /// Return how far the differences before offset `offset` of the reference move the bases there
+    /// along the strand.
+    int64_t shift_before(size_t offset) const;
 };
 
 /**
@@ -325,6 +330,9 @@ public:
         return route_fragments != nullptr && !route_fragments->fragments.empty();
     }
 
+    /// Add to `output` the header lines of the fields only flat records have.
+    void add_header_lines(SortedVCFWriter& output) const;
+
     /**
      * Make the differences of `run` that hold variation nested in a selected gRef fragment
      * parents, in place.
@@ -352,16 +360,16 @@ public:
      * Align each strand of a run of sites to the run's reference `reference`.
      *
      * `strands` gives the sequence of each strand of the run, in the order of the phase. Each
-     * strand is aligned by itself, at the least cost inside the region that its corners in
-     * `guides` and its anchors guide, widened by `FLAT_GUIDE_MARGIN` (see `align_guided`): the
-     * anchors that `anchors` returns, where it is given, from the strand's index and sequence and
-     * the reference, guide it through the first base of each anchor and the base after its last.
-     * A strand with neither is aligned at the least cost (see `align_global`). Its gaps are then moved as far left as they go without leaving
-     * the first base of the run. An alignment that does not fit the aligner's cells is made again
-     * with up to `flat_wide_cells`, at most `FLAT_WIDE_AT_ONCE` such alignments at a time, since
-     * the aligner keeps a byte for each cell. Where that does not fit either and `anchors` is
-     * given, the strand is aligned between its anchors (see `align_anchored`). With `anchored`,
-     * it is aligned between them straight away.
+     * strand is aligned by itself, at the least cost inside the region that its corners in `guides`
+     * and its anchors guide, widened by `FLAT_GUIDE_MARGIN` (see `align_guided`): the anchors that
+     * `anchors` returns, where it is given, from the strand's index and sequence and the reference,
+     * guide it through the first base of each anchor and the base after its last. A strand with
+     * neither is aligned at the least cost (see `align_global`). Its gaps are then moved as far
+     * left as they go without leaving the first base of the run. An alignment that does not fit the
+     * aligner's cells is made again with up to `flat_wide_cells`, at most `FLAT_WIDE_AT_ONCE` such
+     * alignments at a time, since the aligner keeps a byte for each cell. Where that does not fit
+     * either and `anchors` is given, the strand is aligned between its anchors (see
+     * `align_anchored`). With `anchored`, it is aligned between them straight away.
      *
      * @param refused Set to why, where nothing is returned.
      * @return Nothing if the aligner reaches its limit, or if a difference that needs the
@@ -451,16 +459,8 @@ private:
                   vector<vcflib::Variant>& built, vector<size_t>& cut_of,
                   const StrandFill* fill) const;
 
-    /// The costs and limits of the aligner that `align_flat` uses. A mismatch costs 40, and a gap
-    /// of L bases the lesser of 78 + 7L and 162 + 3L. Those are the scores minimap2 aligns two
-    /// assemblies of one species with (asm5: match 1, mismatch -19, gaps -39 - 3L and -81 - L),
-    /// as the costs of an alignment from end to end in which a match costs nothing, doubled so
-    /// that they are whole numbers.
-    StringAlignerParams flat_aligner{.mismatch = 40,
-                                     .gap_open = 78,
-                                     .gap_extend = 7,
-                                     .long_gap_open = 162,
-                                     .long_gap_extend = 3};
+    /// The costs and limits of the aligner that `align_flat` uses.
+    StringAlignerParams flat_aligner = ASSEMBLY_COSTS;
     /// The most cells of a band that `align_flat` traces for an alignment that does not fit
     /// those of `flat_aligner`. A site with a deletion of 10,000 of its 14,000 reference bases
     /// needs 140 million cells.

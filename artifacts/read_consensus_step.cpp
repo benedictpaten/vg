@@ -5,11 +5,12 @@
 #include <tuple>
 #include <array>
 
+#include "hp_likelihood.hpp"
 #include "pgphase_noisy.hpp"
 #include "plegma_consensus.hpp"
 #include "proposal_step.hpp"
 #include "read_consensus_step.hpp"
-#include "hp_likelihood.hpp"
+#include "site_run.hpp"
 #include "site_values.hpp"
 
 namespace vg::multipass {
@@ -1480,7 +1481,6 @@ optional<string> apply_keep_hp(const string& sequence, const string& backbone,
 vector<AlleleLikelihoodCalculator::SpanningRead> ReadConsensusStep::fetch_spanning(
         const Parts& parts, const vector<StagedSite*>& snarls, const Run& run) const {
     const HandleGraph& graph = *parts.graph;
-    const size_t count = run.members.size();
     // The reads that span the run are those that span a snarl with the run's two outer bounds.
     // Its walks say which way the run reads each node: they are the members' walks, joined.
     CandidateAlleles across;
@@ -1489,18 +1489,9 @@ vector<AlleleLikelihoodCalculator::SpanningRead> ReadConsensusStep::fetch_spanni
         most_walks = std::max(most_walks, snarls[i]->alleles.walks.size());
     }
     for (size_t w = 0; w < most_walks; ++w) {
-        Traversal walk;
-        for (size_t m = 0; m < count; ++m) {
-            const vector<Traversal>& walks = snarls[run.members[m]]->alleles.walks;
-            const Traversal& part = walks[std::min(w, walks.size() - 1)];
-            if (m == 0) {
-                walk = part;
-                continue;
-            }
-            walk.insert(walk.end(), run.junctions[m - 1].begin() + 1, run.junctions[m - 1].end());
-            walk.insert(walk.end(), part.begin() + 1, part.end());
-        }
-        across.walks.push_back(std::move(walk));
+        across.walks.push_back(*join_walks(snarls, run, [w](const StagedSite& member) {
+            return optional<int>((int)std::min(w, member.alleles.walks.size() - 1));
+        }));
     }
     const handle_t start = parts.sites->get_site_start(snarls[run.members.front()]->net);
     const handle_t end = parts.sites->get_site_end(snarls[run.members.back()]->net);
@@ -2354,7 +2345,7 @@ void ReadConsensusStep::run_plegma_diploid_consensus(
             && cand[0] && cand[1] && *cand[0] == win_called[0] && *cand[1] == win_called[1]
             && win_called[0].size() != win_called[1].size()
             && found.strands[0].reads >= 10 && found.strands[1].reads >= 10) {
-            if (const LinkageCollector::PhaseCall* phase =
+            if (const PhaseCall* phase =
                     parts.phase_table->rendered(first_site.record_key);
                 phase != nullptr && phase->ploidy == 2
                 && phase->trav_first != phase->trav_second
@@ -2377,7 +2368,7 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
     // the junctions between them.
     string called[2];
     bool crosses[2] = {true, true};
-    ProposalStep::spell_called(parts, splicer, snarls, run, called, crosses);
+    spell_called(parts, splicer, snarls, run, called, crosses);
     if (!crosses[0] && !crosses[1]) {
         return found;
     }
@@ -2644,12 +2635,7 @@ size_t ReadConsensusStep::scored_alleles(const Parts& parts, const vector<Staged
         return optional<int>(std::max(member.alleles.ref_allele, 0));
     });
     if (base && !base->empty()) {
-        string bases;
-        for (const handle_t& node : *base) {
-            bases += graph.get_sequence(node);
-        }
-        if (const optional<string> interior = bases_between(bases, graph.get_length(base->front()),
-                                                            graph.get_length(base->back()))) {
+        if (const optional<string> interior = walk_interior(graph, *base)) {
             add(*interior);
         }
     }
@@ -2776,11 +2762,12 @@ vector<SiteProposals> ReadConsensusStep::treat_all(const Parts& parts,
     };
     // The work is in the order of its node IDs, so the work whose reads one fetch brings follows
     // one another. A source that fetches reads a window at a time fetches a window on one thread
-    // while every thread that asks for it waits. Handed out one at a time in order, the work
-    // would leave every thread waiting for the same window, one window after another. So it is
-    // handed out a window at a time: one thread takes the first work of a window, which fetches
-    // the window, and the rest of the window's work then goes to any thread. As many windows are
-    // fetched at once as there are threads. What is found is filed by its index, as before.
+    // while every thread that asks for it waits. Handed out one at a time in order, the work would
+    // leave every thread waiting for the same window, one window after another. So it is handed out
+    // a window at a time: one thread takes the first work of a window, which fetches the window,
+    // and the rest of the window's work then goes to any thread. As many windows are fetched at
+    // once as there are threads. What is found is filed by its index, so the order of the work does
+    // not reach the output.
     vector<size_t> starts;
     for (size_t w = 0; w < work.size(); ++w) {
         if (w == 0 || (parts.read_source != nullptr

@@ -9,6 +9,7 @@
 #include "../phase_table.hpp"
 #include "../read_likelihood_caller.hpp"
 #include "../staged_site.hpp"
+#include "../in_memory_read_source.hpp"
 #include "support/positioned_nested_graph.hpp"
 
 #include <map>
@@ -59,7 +60,7 @@ struct NestedChains {
     /// Phase the site `key` with the alleles `first` and `second`, or `first` alone if `second` is
     /// negative.
     void choose(size_t key, int first, int second) {
-        PhaseTable::PhaseCall call;
+        PhaseCall call;
         call.record_key = key;
         call.contig = "ref";
         call.trav_first = first;
@@ -69,7 +70,7 @@ struct NestedChains {
     }
 
 private:
-    StagedSite site(size_t key, nid_t start, nid_t end, const vector<vector<nid_t>>& walks) {
+    StagedSite site(size_t key, nid_t start, nid_t end, const vector<vector<nid_t>>& walks) const {
         StagedSite made;
         made.id = "site" + std::to_string(key);
         made.record_key = key;
@@ -126,7 +127,7 @@ TEST_CASE("A nested chain follows the genotype the linkage model moves its paren
     REQUIRE(chains.at(INNER).ploidy == 1);
     REQUIRE(!chains.at(INNER).dropped);
     // If this failed, the phase would name two strands at a chain with one.
-    const PhaseTable::PhaseCall& middle =
+    const PhaseCall& middle =
         chains.phases.calls()[chains.phases.index().at(MIDDLE)];
     REQUIRE(middle.ploidy == 1);
     REQUIRE(middle.nested_strand >= 0);
@@ -156,6 +157,26 @@ TEST_CASE("The linkage model is given only read-likelihood calls of one or two k
     top.score->genotype_lls = {{{0}, 0.0}, {{1}, -5.0}};
     REQUIRE(chains.linker.file(top));
     REQUIRE(model.has_entry(TOP));
+}
+
+TEST_CASE("A site filed again takes the place of its old entry in the linkage model",
+          "[genotype_linker]") {
+    NestedChains chains;
+    StagedSite& top = chains.at(TOP);
+    // Without a linkage model there is nothing to take out.
+    REQUIRE(!chains.linker.remove(TOP));
+
+    LinkageCollector model(LinkageModel::Params{}, 4);
+    const PanelLookup panel;
+    chains.linker.configure(&model, &panel);
+    REQUIRE(chains.linker.file(top));
+    // If this failed, the model would link one site twice.
+    chains.linker.refile(TOP, top);
+    REQUIRE(model.has_entry(TOP));
+    REQUIRE(model.num_duplicate_live_keys() == 0);
+    REQUIRE(chains.linker.remove(TOP));
+    REQUIRE(!model.has_entry(TOP));
+    REQUIRE(!chains.linker.remove(TOP));
 }
 
 TEST_CASE("A nested chain is given the copies its parent's chosen pair carries",

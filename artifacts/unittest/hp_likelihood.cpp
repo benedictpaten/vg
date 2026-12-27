@@ -14,6 +14,7 @@
 
 #include "../allele_likelihood.hpp"
 #include "../hp_likelihood.hpp"
+#include "../in_memory_read_source.hpp"
 #include "../site_read_source.hpp"
 #include "../site_values.hpp"
 #include "../../src/alignment.hpp"

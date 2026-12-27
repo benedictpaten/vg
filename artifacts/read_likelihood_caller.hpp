@@ -16,7 +16,8 @@
 #include <vector>
 
 #include "allele_likelihood.hpp"
-#include "linkage_model.hpp"
+#include "allele_read_likelihoods.hpp"
+#include "linkage_collector.hpp"
 #include "../src/snarl_caller.hpp"
 
 namespace vg {

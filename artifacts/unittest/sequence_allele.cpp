@@ -11,12 +11,15 @@
 #include <bdsg/hash_graph.hpp>
 
 #include "../allele_likelihood.hpp"
+#include "../allele_read_likelihoods.hpp"
 #include "../../src/alignment_scorer.hpp"
 #include "../child_crossing_finder.hpp"
 #include "../limit_counts.hpp"
-#include "../linkage_model.hpp"
+#include "../linkage_collector.hpp"
 #include "../../src/unittest/catch.hpp"
+#include "../in_memory_read_source.hpp"
 #include "../site_read_source.hpp"
+#include "../windowed_read_source.hpp"
 #include "../site_values.hpp"
 #include "support/snarl_fixtures.hpp"
 #include "support/staged_nested_sites.hpp"
@@ -107,7 +110,7 @@ Alignment turned(const HandleGraph& graph, const Alignment& read) {
 /// Score `reads` at the snarl of `site` with `alleles`. Row r of the result is `reads[r]`.
 AlleleReadLikelihoods score(const TwoBranchSite& site, const CandidateAlleles& alleles,
                             const vector<Alignment>& reads,
-                            AlleleLikelihoodParams params = AlleleLikelihoodParams()) {
+                            const AlleleLikelihoodParams& params = AlleleLikelihoodParams()) {
     InMemorySiteReadSource source;
     for (size_t i = 0; i < reads.size(); ++i) {
         Alignment named = reads[i];

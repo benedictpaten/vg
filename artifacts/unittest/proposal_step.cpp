@@ -9,6 +9,7 @@
 #include "../edit_snarl_decomposition_overlay.hpp"
 #include "../phase_table.hpp"
 #include "../proposal_step.hpp"
+#include "../site_run.hpp"
 #include "../read_consensus_step.hpp"
 #include "../staged_site.hpp"
 #include "../vcf_record.hpp"
@@ -96,7 +97,7 @@ struct DispatchSites {
             if (unphased && *unphased == spec.id) {
                 continue;
             }
-            PhaseTable::PhaseCall call;
+            PhaseCall call;
             call.record_key = record_key_of(spec.id);
             call.contig = "ref";
             call.trav_first = 0;

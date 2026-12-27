@@ -9,8 +9,8 @@
  * (`SiteChildren`). An allele of a site is a `Traversal`, a walk of handles from the start bound of
  * the site to its end bound.
  *
- * Namespace vg holds how edit sites and sequence alleles are made. Namespace vg::multipass holds the caller's own types,
- * and the functions that read them from a decomposition.
+ * Namespace vg holds how edit sites and sequence alleles are made. Namespace vg::multipass holds
+ * the caller's own types, and the functions that read them from a decomposition.
  */
 
 #include <functional>
@@ -75,6 +75,10 @@ EditSite edit_site(const HandleGraph& graph, const Traversal& steps, uint32_t of
  */
 optional<size_t> add_sequence_allele(const HandleGraph& graph, CandidateAlleles& alleles,
                                      const string& interior);
+
+/// Return the bases that `walk`, of two or more steps, spells between its first step and its last,
+/// and add the first base of each step in all the bases it spells to `starts`, given empty.
+string spell_interior(const HandleGraph& graph, const Traversal& walk, vector<size_t>& starts);
 
 /**
  * Get the changes to the steps of a walk that make it spell `interior` between its first step and

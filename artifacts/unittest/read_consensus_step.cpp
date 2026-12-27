@@ -10,11 +10,12 @@
 #include "../../src/alignment_scorer.hpp"
 #include "../allele_likelihood.hpp"
 #include "../../src/integrated_snarl_finder.hpp"
-#include "../linkage_model.hpp"
+#include "../linkage_collector.hpp"
+#include "../linkage_hmm.hpp"
 #include "../multipass_caller.hpp"
 #include "../plegma_consensus.hpp"
 #include "../read_likelihood_caller.hpp"
-#include "../site_read_source.hpp"
+#include "../in_memory_read_source.hpp"
 #include "../../src/traversal_support.hpp"
 #include "../../src/sorted_vcf_writer.hpp"
 #include "../../src/utility.hpp"
@@ -135,9 +136,9 @@ Called call_graph(const function<void(bdsg::HashGraph&)>& make,
     const bool consensus = options.enabled;
     bdsg::HashGraph graph;
     make(graph);
-    for (size_t h = 0; h < PANEL.size(); ++h) {
+    for (size_t h = 0; h < panel.size(); ++h) {
         path_handle_t handle = graph.create_path_handle(h == 0 ? "ref" : "h" + std::to_string(h));
-        for (nid_t n : PANEL[h]) {
+        for (nid_t n : panel[h]) {
             graph.append_step(handle, graph.get_handle(n));
         }
     }
@@ -149,12 +150,12 @@ Called call_graph(const function<void(bdsg::HashGraph&)>& make,
     // haplotype h.
     gbwt::vector_type text;
     vector<size_t> haplotype_of_sequence;
-    for (size_t h = 0; h < PANEL.size(); ++h) {
-        for (nid_t id : PANEL[h]) {
+    for (size_t h = 0; h < panel.size(); ++h) {
+        for (nid_t id : panel[h]) {
             text.push_back(gbwt::Node::encode(id, false));
         }
         text.push_back(gbwt::ENDMARKER);
-        for (auto it = PANEL[h].rbegin(); it != PANEL[h].rend(); ++it) {
+        for (auto it = panel[h].rbegin(); it != panel[h].rend(); ++it) {
             text.push_back(gbwt::Node::encode(*it, true));
         }
         text.push_back(gbwt::ENDMARKER);
@@ -195,7 +196,7 @@ Called call_graph(const function<void(bdsg::HashGraph&)>& make,
     MultiPassCaller caller(positioned, genotyper, pair.distance_index, output, "sample",
                            traversal_finder, ReferencePathTable({"ref"}, {0}, {2}), false,
                            make_pair((size_t)0, numeric_limits<size_t>::max()));
-    LinkageCollector collector(LinkageModel::Params(), PANEL.size());
+    LinkageCollector collector(LinkageModel::Params(), panel.size());
     MultiPassCaller::Settings settings;
     settings.linkage = &collector;
     settings.gbwt = &index;
@@ -226,15 +227,15 @@ Called call_graph(const function<void(bdsg::HashGraph&)>& make,
     std::streambuf* errors = cerr.rdbuf(reports.rdbuf());
     caller.call(GraphCaller::RecurseOnFail, []() {});
     cerr.rdbuf(errors);
-    stringstream vcf;
+    stringstream written;
     output.set_contigs({{"ref", positioned.get_path_length(positioned.get_path_handle("ref"))}});
-    output.write_variants(vcf);
+    output.write_variants(written);
 
     Called called;
     called.counts = caller.read_consensus_counts();
     called.committed = caller.read_consensus_commit_counts();
     called.report = reports.str();
-    for (string line; getline(vcf, line);) {
+    for (string line; getline(written, line);) {
         if (!line.empty() && line[0] != '#') {
             called.records.push_back(line);
         } else {

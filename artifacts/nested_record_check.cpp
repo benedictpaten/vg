@@ -1,8 +1,11 @@
 #include "nested_record_check.hpp"
 #include "block_records.hpp"
+#include "vcf_record.hpp"
+#include "../src/site_emitter.hpp"
 #include "../src/utility.hpp"
 
 #include <algorithm>
+#include <iostream>
 #include <map>
 #include <numeric>
 #include <unordered_map>
@@ -19,11 +22,11 @@ optional<WrittenLine> parse_written_line(const string& text) {
         line.gt = fields[9].substr(0, fields[9].find(':'));
     }
     if (fields.size() >= 8) {
-        const string& info = fields[7];
-        const size_t at = info.starts_with("RT=") ? 0 : info.find(";RT=");
+        const string& info_field = fields[7];
+        const size_t at = info_field.starts_with("RT=") ? 0 : info_field.find(";RT=");
         if (at != string::npos) {
             const size_t from = at == 0 ? 3 : at + 4;
-            line.routes = split_delims(info.substr(from, info.find(';', from) - from), ",");
+            line.routes = split_delims(info_field.substr(from, info_field.find(';', from) - from), ",");
         }
     }
     return line;
@@ -137,7 +140,7 @@ vector<string> NestedRecordCheck::check(size_t& unphased) const {
     // Each parent, put back as a line for each strand with an ALT, and the lines on fragments
     // that the parents apply, left out.
     RouteExpander expander(this->lines);
-    vector<WrittenLine> lines;
+    vector<WrittenLine> to_apply;
     vector<vector<WrittenLine>> expanded(this->lines.size());
     for (size_t l = 0; l < this->lines.size(); ++l) {
         const WrittenLine& line = this->lines[l];
@@ -169,9 +172,9 @@ vector<string> NestedRecordCheck::check(size_t& unphased) const {
             continue;
         }
         if (this->lines[l].routes.empty()) {
-            lines.push_back(this->lines[l]);
+            to_apply.push_back(this->lines[l]);
         } else {
-            std::ranges::move(expanded[l], std::back_inserter(lines));
+            std::ranges::move(expanded[l], std::back_inserter(to_apply));
         }
     }
     unphased = 0;
@@ -194,25 +197,25 @@ vector<string> NestedRecordCheck::check(size_t& unphased) const {
     };
     // Each line's region, in order: its edit site's, or else the site that starts last at or
     // before it.
-    vector<size_t> order(lines.size());
+    vector<size_t> order(to_apply.size());
     std::iota(order.begin(), order.end(), 0);
-    std::ranges::sort(order, {}, [&](size_t l) { return pair(lines[l].contig, lines[l].position); });
-    vector<size_t> region_of(lines.size(), all.size());
+    std::ranges::sort(order, {}, [&](size_t l) { return pair(to_apply[l].contig, to_apply[l].position); });
+    vector<size_t> region_of(to_apply.size(), all.size());
     vector<vector<size_t>> in_region(all.size());
     for (size_t l : order) {
-        auto edit = edit_of.find(lines[l].id);
+        auto edit = edit_of.find(to_apply[l].id);
         if (edit == edit_of.end()) {
             // A flat record of an edit site has the site's ID with its index appended.
-            edit = edit_of.find(block_site_name(lines[l].id));
+            edit = edit_of.find(block_site_name(to_apply[l].id));
         }
-        const auto after = std::upper_bound(all.begin(), all.begin() + sites_end, pair(lines[l].contig, lines[l].position),
+        const auto after = std::upper_bound(all.begin(), all.begin() + sites_end, pair(to_apply[l].contig, to_apply[l].position),
                                             [&](const auto& place, const StrandRegion& r) { return place < by_place(r); });
         if (edit != edit_of.end()) {
             region_of[l] = edit->second;
-        } else if (after != all.begin() && (after - 1)->contig == lines[l].contig) {
+        } else if (after != all.begin() && (after - 1)->contig == to_apply[l].contig) {
             region_of[l] = after - 1 - all.begin();
         } else {
-            failures.push_back(lines[l].contig + ":" + std::to_string(lines[l].position) + ": a line in no region");
+            failures.push_back(to_apply[l].contig + ":" + std::to_string(to_apply[l].position) + ": a line in no region");
             continue;
         }
         in_region[region_of[l]].push_back(l);
@@ -221,11 +224,11 @@ vector<string> NestedRecordCheck::check(size_t& unphased) const {
     for (int strand = 0; strand < 2; ++strand) {
         vector<size_t> changing;
         std::ranges::copy_if(order, std::back_inserter(changing), [&](size_t l) {
-            return region_of[l] < all.size() && allele_on(lines[l], strand, all[region_of[l]].strands[1] ? 2 : 1) > 0;
+            return region_of[l] < all.size() && allele_on(to_apply[l], strand, all[region_of[l]].strands[1] ? 2 : 1) > 0;
         });
         for (size_t k = 1, last = 0; k < changing.size(); ++k) {
-            const WrittenLine& before = lines[changing[last]];
-            const WrittenLine& line = lines[changing[k]];
+            const WrittenLine& before = to_apply[changing[last]];
+            const WrittenLine& line = to_apply[changing[k]];
             if (before.contig == line.contig && line.position < before.position + (int64_t)before.alleles[0].size()) {
                 const string why = "lines at " + std::to_string(before.position) + " and " + std::to_string(line.position) + " change one base";
                 fail(region_of[changing[last]], strand, why);
@@ -248,7 +251,7 @@ vector<string> NestedRecordCheck::check(size_t& unphased) const {
             string spelled;
             size_t next = 0;
             for (size_t l : in_region[r]) {
-                const WrittenLine& line = lines[l];
+                const WrittenLine& line = to_apply[l];
                 const int allele = allele_on(line, strand, region.strands[1] ? 2 : 1);
                 const auto at = (size_t)(line.position - region.position);
                 const string& ref = line.alleles[0];
@@ -274,6 +277,48 @@ vector<string> NestedRecordCheck::check(size_t& unphased) const {
         }
     }
     return failures;
+}
+
+void NestedRecordCheck::add_site(const PathPositionHandleGraph& graph,
+                                 const EditSnarlDecompositionOverlay& sites,
+                                 const AlleleSplicer& splicer, const StagedSite& site) {
+    // The site is placed as its record is, for its contig and position.
+    SiteRecord placed{};
+    place_record(graph,
+                 CalledSite{sites.get_site_start(site.net), sites.get_site_end(site.net),
+                            site.reference.path_name, site.reference.offset, site.genotype, 0, 0, 0},
+                 nullptr, placed);
+    StrandRegion region{site.id, placed.variant.sequenceName, placed.variant.position,
+                        {}, {}};
+    if (site.flat) {
+        const FlatRun& run = *site.flat->run;
+        region.ref = run.reference;
+        for (size_t strand = 0; strand < 2; ++strand) {
+            if (strand < run.strands.size() && run.phase_set >= 0) {
+                region.strands[strand] = run.strands[strand].sequence;
+            }
+        }
+    } else {
+        region.ref = site.alleles.sequence(graph, site.alleles.ref_allele);
+        region.strands = {splicer.strand_sequence(site, 0), splicer.strand_sequence(site, 1)};
+    }
+    (sites.is_edit(site.net) ? edit_sites : regions)
+        .push_back(std::move(region));
+}
+
+void NestedRecordCheck::check_output(const SortedVCFWriter& output) {
+    output.for_each_line([&](const string& text) {
+        if (optional<WrittenLine> line = parse_written_line(text)) {
+            lines.push_back(std::move(*line));
+        }
+    });
+    size_t unphased = 0;
+    const vector<string> failures = check(unphased);
+    cerr << "[vg call] nested check: " << lines.size() << " lines, " << failures.size() << " FAILED; "
+         << unphased << " regions with no phase not checked" << endl;
+    for (const string& failure : failures) {
+        cerr << "[vg call] nested check FAILED: " << failure << endl;
+    }
 }
 
 }

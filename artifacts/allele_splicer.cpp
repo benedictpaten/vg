@@ -35,7 +35,7 @@ void AlleleSplicer::index_before_hand_off(StagedSiteTable& staged_sites) {
     if (!phase_table.has_rendered()) {
         return;
     }
-    staged_sites.for_each([&](StagedSite& site) {
+    staged_sites.for_each([&](const StagedSite& site) {
         if (site.placement.parent_record_key != 0 && !site.dropped) {
             children[site.placement.parent_record_key].push_back(&site);
         }
@@ -66,7 +66,7 @@ bool AlleleSplicer::splice(const StagedSite& site, SplicedAlleles& out) const {
     if (children.empty() || !children.count(site.record_key)) {
         return false;
     }
-    const LinkageCollector::PhaseCall* phase = phase_table.rendered(site.record_key);
+    const PhaseCall* phase = phase_table.rendered(site.record_key);
     if (phase == nullptr) {
         return false;
     }
@@ -102,7 +102,7 @@ bool AlleleSplicer::splice(const StagedSite& site, SplicedAlleles& out) const {
 }
 
 optional<int> AlleleSplicer::strand_traversal(const StagedSite& site, int strand) const {
-    const LinkageCollector::PhaseCall* phase = phase_table.rendered(site.record_key);
+    const PhaseCall* phase = phase_table.rendered(site.record_key);
     if (phase == nullptr || strand < 0 || strand > 1) {
         return std::nullopt;
     }
@@ -276,7 +276,7 @@ bool AlleleSplicer::chosen_replacement(const StagedSite& child, int strand, bool
     if (reference) {
         child_trav = child.alleles.ref_allele;
     } else {
-        const LinkageCollector::PhaseCall* phase = phase_table.rendered(child.record_key);
+        const PhaseCall* phase = phase_table.rendered(child.record_key);
         if (phase == nullptr) {
             return false;
         }
