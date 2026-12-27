@@ -344,6 +344,9 @@ void resolve_read_likelihood_settings(ReadLikelihoodCaller& rl, CallOptions& opt
             if (!opts.is_explicit("hp-prior-run")) {
                 opts.linkage.hp_prior_run = 15;
             }
+            if (!opts.is_explicit("off-panel-bar")) {
+                opts.off_panel_bar.min_fraction = 0.20;
+            }
         }
     }
     if (opts.read_consensus.enabled && opts.show_progress) {
