@@ -16,8 +16,7 @@
  * to flank, each path is that contig.
  *
  * The best pair of paths is given wherever each strand has one, with how dear its dearest step is and
- * how close its closest rival. The two may be one path, which then has to account alone for what was
- * assembled.
+ * how close its closest rival. The two may be one path, where that costs less than another pair.
  */
 
 #include <array>
@@ -117,7 +116,9 @@ struct UnitPaths {
     double unused = 0.0;
     /// Whether both strands take the same path, as at a homozygous site.
     bool one_path = false;
-    /// Why there are no alleles, or empty where there are: `nopath` where a strand has no path.
+    /// Why there are no alleles, or empty where there are: `nopath` where a strand has no path,
+    /// or `one-path` where the strands have only one between them, so that nothing says whether the
+    /// site is homozygous or the graph lacks the other strand's.
     string declined;
 };
 

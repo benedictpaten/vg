@@ -819,6 +819,9 @@ UnitPaths UnitTracer::run() {
         best.alleles[strand] = spell(*path[strand], strand);
     }
     best.one_path = path[0]->start->piece == path[1]->start->piece && path[0]->steps == path[1]->steps;
+    if (best.one_path && std::isinf(best.margin)) {
+        best.declined = "one-path";
+    }
     return best;
 }
 

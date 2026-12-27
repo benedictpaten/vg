@@ -220,13 +220,9 @@ TEST_CASE("The alleles of a unit are the best pair of paths through its pieces",
         REQUIRE(trace({{"b", strands[0].substr(0, 70'000)}}).declined == "nopath");
         REQUIRE(trace({}).declined == "nopath");
     }
-    SECTION("One path serves both strands where nothing else is assembled") {
-        const UnitPaths paths = trace({{"a", strands[0]}});
-        REQUIRE(paths.declined.empty());
-        REQUIRE(paths.one_path);
-        REQUIRE(paths.alleles[0]->bases == alleles[0]);
-        REQUIRE(paths.alleles[1]->bases == alleles[0]);
-        // And not where a second haplotype is, though both strands' flanks are nearer the first.
+    SECTION("One path is declined where there is no other") {
+        REQUIRE(trace({{"a", strands[0]}}).declined == "one-path");
+        // Where a second haplotype is, each strand has its own, though both strands' flanks are nearer the first.
         const string second = flanks_before[0] + alleles[1] + flanks_after[0];
         REQUIRE(!trace({{"a", strands[0]}, {"b", second}}).one_path);
     }
