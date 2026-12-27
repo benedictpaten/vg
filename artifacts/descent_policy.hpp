@@ -51,9 +51,6 @@ struct DescentCounters {
  * A top-level site has the default placement.
  */
 struct NestingPlacement {
-    /// Whether exactly one of the parent's called alleles crosses this chain (see
-    /// `LinkageCollector::SiteContext::nested`).
-    bool one_copy = false;
     /// The record key of the parent.
     size_t parent_record_key = 0;
     /// The level of the site among the nested chains, 0 for a top-level site.
@@ -125,8 +122,6 @@ public:
     struct Placed {
         /// The child, as its net handle in the overlay of sites.
         net_handle_t site;
-        /// The chain the child belongs to.
-        ChildChain chain;
         /// The ploidy to genotype it at.
         ///
         /// It is the number of the parent's called alleles that cross it, or the parent's ploidy

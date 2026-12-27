@@ -115,7 +115,7 @@ struct DispatchSites {
         made.net = find_snarl(*overlay, graph, spec.start, spec.end);
         made.genotype = {0, 1};
         made.ploidy = 2;
-        made.set_score(make_unique<SiteScore>());
+        made.score = make_unique<SiteScore>();
         made.alleles.walks = {{graph.get_handle(spec.start), graph.get_handle(spec.end)}};
         made.placement.level = spec.nested ? 1 : 0;
         if (spec.nested) {
@@ -222,7 +222,7 @@ TEST_CASE("Pinning a genotype leaves the site's score that genotype alone", "[pr
     auto typed = std::make_unique<SiteScore>();
     typed->genotype_lls = {{{0, 0}, -3.0}, {{0, 1}, -1.0}, {{1, 2}, -7.0}};
     typed->alt_ploidy_best = {0};
-    site.set_score(std::move(typed));
+    site.score = std::move(typed);
 
     // The strands keep their order in the site's genotype; the score is keyed by the sorted one,
     // at the likelihood the reads gave it.
@@ -255,7 +255,7 @@ TEST_CASE("A multi-site merge losing over 40% of member spanning reads is reject
         StagedSite site;
         auto score = std::make_unique<SiteScore>();
         score->spans.reads = span_reads;
-        site.set_score(std::move(score));
+        site.score = std::move(score);
         return site;
     };
 

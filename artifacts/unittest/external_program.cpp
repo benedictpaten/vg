@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <thread>
@@ -90,6 +91,23 @@ TEST_CASE("A program runs in its directory, with its output in files", "[externa
     temp_file::remove(directory);
 }
 
+TEST_CASE("A program given by a relative path is found from this process's directory",
+          "[external_program]") {
+    const string directory = temp_file::create_directory();
+    {
+        ofstream script(directory + "/tool");
+        script << "#!/bin/sh\necho ran\n";
+    }
+    std::filesystem::permissions(directory + "/tool", std::filesystem::perms::owner_all);
+    const string relative = std::filesystem::relative(directory).string() + "/tool";
+    REQUIRE(relative.front() != '/');
+    ExternalProgram program{.arguments = {relative}, .directory = directory, .stdout_file = "out"};
+    const ExternalProgramResult result = run_program(program);
+    REQUIRE(result.error == "");
+    REQUIRE(contents(directory + "/out") == "ran\n");
+    temp_file::remove(directory);
+}
+
 TEST_CASE("Arguments reach a program as they are, with no shell", "[external_program]") {
     const string directory = temp_file::create_directory();
     ExternalProgram program{.arguments = {"echo", "two words", "$HOME", "*"},
@@ -106,6 +124,14 @@ TEST_CASE("A failing or missing program gives an error that names it", "[externa
         const ExternalProgramResult result = run_program(program);
         REQUIRE(!result.ok());
         REQUIRE(result.error.find("sh: exited with status 3") == 0);
+    }
+    SECTION("The end of what a failing program wrote to its standard error") {
+        ExternalProgram program{.arguments = {"sh", "-c", "seq 1 30 >&2; echo out of memory >&2; exit 3"},
+                                .directory = directory};
+        const ExternalProgramResult result = run_program(program);
+        REQUIRE(result.error.find("\n    22\n") != string::npos);
+        REQUIRE(result.error.find("\n    21\n") == string::npos);
+        REQUIRE(result.error.ends_with("\n    30\n    out of memory"));
     }
     SECTION("A program that is not on PATH") {
         ExternalProgram program{.arguments = {"vg-no-such-program-here"}, .directory = directory};

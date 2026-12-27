@@ -168,7 +168,7 @@ public:
         /// Under the linkage model: see `set_emit_phasing` and `set_mosaic_out`.
         bool emit_phasing = false;
         MosaicParams mosaic;
-        /// The output graph, GAF and FASTA, which need the linkage model and an exact mosaic.
+        /// The output graph, GAF and FASTA, which need the linkage model and a mosaic.
         GraphOutParams graph_out;
         /// Whether to check the records against the called strands, and the output graph and
         /// GAF against the strands and the reads (`--check-output`).
@@ -216,6 +216,9 @@ public:
 
     /// Get what the read-consensus step did.
     const ReadConsensusCounts& read_consensus_counts() const { return read_consensus.counts(); }
+
+    /// Get what the assembly proposer did.
+    const AssemblyCounts& assembly_counts() const { return assembly.counts(); }
 
     /// Get what the commit of the read-consensus step's proposals did.
     const CommitCounts& read_consensus_commit_counts() const { return proposal_step.counts(); }
@@ -417,8 +420,7 @@ private:
         int write_blocks(const PathPositionHandleGraph& graph, const CalledSite& site,
                          const SiteRecord& record) override;
         void finish_record(const CalledSite& site, SiteRecord& record) override;
-        void on_site_done(const CalledSite& site, const map<int, int>& trav_to_allele,
-                          bool has_line) override;
+        void on_site_done(const CalledSite& site, bool has_line) override;
 
     private:
         MultiPassCaller& caller;

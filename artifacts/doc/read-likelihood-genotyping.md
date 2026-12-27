@@ -372,7 +372,8 @@ on each snarl that has a phase, at any level, and on each of its strands:
    [plegma](https://github.com/kokyriakidis/plegma) is enabled by default on Linux `x86_64`
    (auto-fetching prebuilt `libplegma.a`; pass `make plegma=off` to disable, or
    `PLEGMA_DIR=/path/to/plegma` for local/non-`x86_64` builds). In a vg built with plegma,
-   `--consensus-method` defaults to `plegma` (otherwise `vote`). With
+   `--consensus-method` defaults to `plegma`, and otherwise to `vote`, so the default depends on
+   how vg was built; `--progress` names the method in use on standard error. With
    `--consensus-method plegma`, the
    consensus is instead that of plegma's partial order alignment of the same reads and the called
    sequence, which counts as one read. `--consensus-hp-model FILE` gives plegma a shasta2-format
@@ -512,7 +513,7 @@ snarls in no treated run it tested on their own and how many strands were candid
 treated as runs of several and how many of those became one site, how many sites were made of a
 run, of one snarl or of several, and how many of them are called with such an allele, how many
 consensus alleles of those sites are a walk with changes and how many are given as bases, and
-how many snarls were over a limit of the scorer.
+how many snarls, and how many runs of several, were over a limit of the scorer.
 
 ### Alleles assembled from the reads (`--assemble-alleles`)
 
@@ -661,6 +662,10 @@ on the phase chain or was removed from it as incoherent. A junction no read link
 reported as such: the phase across it is not from reads. A summary line counts the junctions, those
 linked by reads and those with no read linking them. The report changes nothing.
 
+Where hifiasm or giraffe fails, the snarls it was run for are called without its alleles. vg
+reports the end of the program's standard error and where it keeps the program's files, a directory
+`vg-failed-XXXXXX` beside its temporary files, writes its output, and then exits with an error.
+
 For debugging, `--assemble-keep DIR` keeps each unit's hifiasm directory as `DIR/UNIT`, named
 after the unit's first snarl (with `--assemble-per-strand`, each strand's under it as `strand0` and
 `strand1`), with each snarl's strands' guides, before, at and after it, and, for a unit of
@@ -758,6 +763,8 @@ these cases:
 - When the reference paths include a [gRef fragment](#graph). A chain on a gRef fragment then gets
   records, with the fragment as their contig; with flat records, through a
   [parent](#records-on-gref-fragments).
+- With `--off-ref-nesting`, which turns their genotyping on by itself. A chain that is not on a
+  gRef fragment among the reference paths still gets no records.
 
 ### Choosing among alleles that differ inside child chains
 
@@ -1678,7 +1685,7 @@ also turns off a setting that a preset turned on.
 The table includes general `vg call` options: `--pack`, `--gbwt`, `--gbz`, `--max-snarl-edges`,
 the Ploidy row, `--cluster` and `--cluster-min-len`. Its other options are rejected on the
 pack-based path, that is without reads or `--read-likelihood`. The options
-that modify `--anchors-out` (`--no-off-ref-nesting` among them), `--mosaic-out`, `--graph-out` or
+that modify `--gaf-base` (`--gaf-base-binary` excepted), `--anchors-out` (`--no-off-ref-nesting` among them), `--mosaic-out`, `--graph-out` or
 `--gaf-out`, and `--regenotype` are also rejected when those are not in use. Other general options used on this page, such as
 `--genotype-snarls`, `--sample`, `--snarls`, `--ref-path`, `--path-prefix`, `--ref-sample`,
 `--all-snarls`, `--translation` and `--gbz-translation`, are described by `vg call --help`.
@@ -1687,10 +1694,10 @@ The read-likelihood path cannot be combined with `--bottom-up`, `--top-down`, `-
 
 | Part | Options |
 |---|---|
-| [Reads](read-likelihood-direct-genotyping.md#read-input) | `--gam`, `--gaf-reads`, `--gam-index`, `--gaf-index`, `--gaf-base`, `--gaf-base-binary`, `--read-window`, `--read-min-mapq` |
+| [Reads](read-likelihood-direct-genotyping.md#read-input) | `--gam`, `--gaf-reads`, `--gam-index`, `--gaf-index`, `--gaf-base`, `--gaf-base-binary`, `--gaf-base-args`, `--gaf-base-locking`, `--gaf-base-progress-dir`, `--gaf-base-query-log`, `--read-window`, `--read-min-mapq` |
 | [Sites](#read-likelihood-genotyping-vg-call---read-likelihood) | `--dist-name` |
 | [Candidate alleles](#candidate-alleles) | `--enumerate-support`, `--pack`, `--gbwt`, `--gbz`, `--max-snarl-edges` |
-| [Relative likelihood](read-likelihood-direct-genotyping.md#relative-likelihood) | `--gap-open`, `--gap-extend`, `--insertion-nats`, `--optimal-pairing`, `--no-optimal-pairing` |
+| [Relative likelihood](read-likelihood-direct-genotyping.md#relative-likelihood) | `--gap-open`, `--gap-extend`, `--insertion-nats`, `--optimal-pairing` |
 | [Mismapping](read-likelihood-direct-genotyping.md#mismapping-probability) | `--mismap-min`, `--mismap-max`, `--no-mismap-term` |
 | [Mixture weights](read-likelihood-direct-genotyping.md#mixture-weights) | `--flat-mixture` |
 | [Depth term](read-likelihood-direct-genotyping.md#depth-term) | `--depth-term`, `--depth-count-raw` |
@@ -1698,15 +1705,15 @@ The read-likelihood path cannot be combined with `--bottom-up`, `--top-down`, `-
 | [Alleles assembled from the reads](#alleles-assembled-from-the-reads---assemble-alleles) | `--assemble-alleles` |
 | [Marked stretches](#marked-stretches---marks-out) | `--marks-out` |
 | [Linkage](read-likelihood-linkage-model.md) | `--linkage-weight`, `--linkage-scale`, `--linkage-prior`, `--linkage-mutation`, `--linkage-haps`, `--hp-prior`, `--hp-prior-run`, `--sv-prior` |
-| [Nested sites](#nested-sites) | `--nested`, `--no-nested`, `--group-candidates`, `--no-group-candidates`, `--atomize-blocks`, `--no-atomize-blocks`, `--no-off-ref-nesting` |
+| [Nested sites](#nested-sites) | `--nested`, `--no-nested`, `--group-candidates`, `--no-group-candidates`, `--atomize-blocks`, `--no-atomize-blocks`, `--off-ref-nesting`, `--no-off-ref-nesting` |
 | [Ploidy](#ploidy) | `--ploidy`, `--ploidy-regex`, `--ploidy-bed`, `--ploidy-preset` |
 | [Phasing](#phasing) | `--phased`, `--no-phased`, `--read-phasing`, `--no-read-phasing`, `--phase-min-q`, `--phase-coherence`, `--phase-coh-rounds`, `--phase-break`, `--phase-relink`, `--phase-hang`, `--phase-prior`, `--phase-cap` |
-| [Re-genotyping](#re-genotyping-from-the-phase) | `--regenotype`, `--no-regenotype`, `--regeno-temper`, `--regeno-ceiling`, `--regeno-passes`, `--regeno-haploid`, `--no-regeno-haploid` |
+| [Re-genotyping](#re-genotyping-from-the-phase) | `--regenotype`, `--no-regenotype`, `--regeno-temper`, `--regeno-ceiling`, `--regeno-passes`, `--no-regeno-haploid` |
 | [Quality fields](#options-that-change-the-fields) | `--no-share-quality`, `--depth-quality`, `--min-confidence` |
 | [Allele merging](#options-that-change-the-fields) | `--cluster`, `--cluster-min-len` |
-| [Mosaic](#mosaic---mosaic-out) | `--mosaic-out`, `--mosaic-patch-gaps`, `--no-mosaic-patch-gaps`, `--no-mosaic-nested`, `--mosaic-break-unexplained` |
+| [Mosaic](#mosaic---mosaic-out) | `--mosaic-out`, `--no-mosaic-patch-gaps`, `--no-mosaic-nested`, `--mosaic-break-unexplained` |
 | [Output graph and GAF](#output-graph-and-gaf---graph-out---gaf-out) | `--graph-out`, `--gaf-out`, `--fasta-out`, `--graph-out-split`, `--graph-out-uncompressed`, `--check-output` |
-| [Anchors](#assembly-anchors---anchors-out) | `--anchors-out`, `--anchors-fill`, `--anchors-reads`, `--anchors-min-gqn`, `--anchors-min-q`, `--anchors-het-only`, `--anchors-leaf-only`, `--anchors-keep-off-call`, `--anchors-end-new`, `--anchors-phase-hets`, `--no-anchors-phase-hets`, `--anchors-hom-split`, `--split-min-q`, `--split-min-side` |
+| [Anchors](#assembly-anchors---anchors-out) | `--anchors-out`, `--anchors-fill`, `--anchors-reads`, `--anchors-min-gqn`, `--anchors-min-q`, `--anchors-het-only`, `--anchors-leaf-only`, `--anchors-keep-off-call`, `--anchors-end-new`, `--no-anchors-phase-hets`, `--anchors-hom-split`, `--split-min-q`, `--split-min-side` |
 | Presets | `--preset` |
 
 ### Fixed constants
@@ -1728,7 +1735,7 @@ holds it.
 | `max_yens_traversals` | `src/subcommand/call_main.cpp` | the most candidate alleles support enumeration keeps |
 | the difference limit in `LinkageModel::run_length_site` | `artifacts/linkage_model.cpp` | the largest homopolymer length difference to which `--hp-prior` applies |
 | `LinkageModel::SV_PRIOR_MIN_SPREAD` | `artifacts/linkage_model.hpp` | the smallest difference in length, 50 bp, between a site's longest and shortest candidate alleles at which `--sv-prior` applies |
-| the `int16_t` of `EntryTable::hap_arena` and `allele_arena`, and the `uint16_t` of `trav_arena` | `artifacts/linkage_model.hpp` | the most compact or VCF alleles (32,767) and candidate traversals (65,535) a site may have in the linkage model; past either the run stops (`narrow_field_error`) |
+| the `int16_t` of `EntryTable::hap_arena`, and the `uint16_t` of `trav_arena` | `artifacts/linkage_model.hpp` | the most compact alleles (32,767) and candidate traversals (65,535) a site may have in the linkage model; past either the run stops (`narrow_field_error`) |
 | the `min_length` argument of `set_depth_quality` | `artifacts/read_likelihood_caller.hpp` | the change in allele length at which `--depth-quality` applies |
 | the minimum counted reads in `read_phase_flips` | `artifacts/read_phasing.cpp` | the reads a site needs before low coherence can remove it from the phase chain |
 | `RegenotypeParams::fit_bins`, `fit_min_per_bin`, and the grid in `fit_calibration` | `artifacts/regenotype.hpp`, `artifacts/regenotype.cpp` | the bins, the fewest observations per bin, and the candidate values used to fit $\tau$ |

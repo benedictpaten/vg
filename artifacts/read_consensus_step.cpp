@@ -396,8 +396,7 @@ SiteProposals ReadConsensusStep::proposals_of(const Parts& parts, const AlleleSp
         if (!consensus) {
             continue;
         }
-        AlleleProposal proposal{.record_key = snarls[run.members.front()]->record_key,
-                                .strand = strand, .allele = *consensus};
+        AlleleProposal proposal{.strand = strand, .allele = *consensus};
         place_on_walk(*parts.graph, join_walks(snarls, run, [&](const StagedSite& member) {
                           return splicer.strand_traversal(member, strand);
                       }), options.consensus.aligner, proposal);
@@ -1583,7 +1582,7 @@ void ReadConsensusStep::test_strand(const Parts& parts,
         found.over_cap = true;
         return;
     }
-    if (clamp * (double)on.reads < options.min_gain) {
+    if (clamp * (double)bases.size() < options.min_gain) {
         return;
     }
     optional<string> consensus = read_consensus(bases, called, options.consensus, before, after,
@@ -2880,6 +2879,7 @@ vector<SiteProposals> ReadConsensusStep::treat_all(const Parts& parts,
     vector<SiteProposals> proposed;
     for (size_t r = 0; r < tested.size(); ++r) {
         counted.long_reads += found_run[r].long_reads;
+        counted.runs_over_cap += found_run[r].over_cap ? 1 : 0;
         counted.deep_tail_edits += (found_run[r].strands[0].deep_tail_edit ? 1 : 0)
                                    + (found_run[r].strands[1].deep_tail_edit ? 1 : 0);
         if (found_run[r].treats()) {
@@ -2996,8 +2996,6 @@ ReadConsensusStep::Selection ReadConsensusStep::select(const Parts& parts,
                                                       const vector<StagedSite*>& snarls) {
     set_limits(parts);
     index_snarl_bounds(parts);
-    AlleleLikelihoodCalculator& calculator = parts.genotyper->calculator();
-    calculator.set_counted_fetches(false);
     Selection selected;
     // What each site's span summary says of it on its own.
     selected.alone.resize(snarls.size());
@@ -3005,7 +3003,6 @@ ReadConsensusStep::Selection ReadConsensusStep::select(const Parts& parts,
     for (size_t i = 0; i < snarls.size(); ++i) {
         selected.alone[i] = measure(parts, splicer, *snarls[i]);
     }
-    calculator.set_counted_fetches(true);
 
     // The runs of several sites that are tested. Each site is in at most one.
     selected.tested = find_runs(parts, snarls, selected.alone);

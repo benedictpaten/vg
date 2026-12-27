@@ -5,6 +5,9 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
 
 #include <climits>
 #include <fcntl.h>
@@ -15,6 +18,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "../src/utility.hpp"
 #include "external_program.hpp"
 
 extern char** environ;
@@ -116,6 +120,25 @@ static ProgramEnd wait_for_end(pid_t child, int& status, const std::atomic<bool>
                                                                         : ProgramEnd::ended;
 }
 
+/// Return the last lines of the file at `path`, each on a line of its own after a line saying that
+/// they are the end of a program's standard error, or nothing where the file is empty.
+static string last_lines(const string& path) {
+    constexpr size_t LINES = 10;
+    ifstream in(path);
+    std::deque<string> lines;
+    for (string line; getline(in, line);) {
+        lines.push_back(line);
+        if (lines.size() > LINES) {
+            lines.pop_front();
+        }
+    }
+    string text = lines.empty() ? "" : "\nThe end of its standard error:";
+    for (const string& line : lines) {
+        text += "\n    " + line;
+    }
+    return text;
+}
+
 /// Return what went wrong with the program `name`, which ended with wait status `status` and wrote
 /// its standard error to `stderr_file`, or nothing where it exited with status 0.
 static string status_error(const string& name, int status, const string& stderr_file) {
@@ -136,10 +159,16 @@ ExternalProgramResult run_program(const ExternalProgram& program) {
     ExternalProgramResult result;
     const string name = program.arguments.empty() ? string("(no program)")
                                                   : program.arguments.front();
-    const optional<string> path = program.arguments.empty() ? std::nullopt
-                                                            : find_program(name);
+    optional<string> path = program.arguments.empty() ? std::nullopt : find_program(name);
     if (!path) {
         result.error = name + ": program not found";
+        return result;
+    }
+    // A relative path is from this process's directory, not the one the program runs in.
+    std::error_code unresolved;
+    path = std::filesystem::absolute(*path, unresolved).string();
+    if (unresolved) {
+        result.error = name + ": could not find its path: " + unresolved.message();
         return result;
     }
     if (program.stop != nullptr && program.stop->load()) {
@@ -152,8 +181,9 @@ ExternalProgramResult run_program(const ExternalProgram& program) {
         argv.push_back(const_cast<char*>(argument.c_str()));
     }
     argv.push_back(nullptr);
-    // The program runs in its directory, with its output in its files and no other descriptor of
-    // this process open.
+    // The program runs in its directory, with its output in its files. On a Mac it gets no other
+    // descriptor of this process but standard input. Elsewhere it inherits every descriptor that
+    // is not marked close-on-exec.
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
     if (!program.directory.empty()) {
@@ -213,7 +243,21 @@ ExternalProgramResult run_program(const ExternalProgram& program) {
         return result;
     }
     result.error = status_error(name, status, program.stderr_file);
+    if (!result.ok()) {
+        // An absolute `stderr_file` replaces the directory.
+        result.error += last_lines(std::filesystem::path(program.directory) / program.stderr_file);
+    }
     return result;
+}
+
+string keep_failed_run(const string& directory) {
+    string kept = temp_file::get_dir() + "/vg-failed-XXXXXX";
+    if (mkdtemp(kept.data()) == nullptr) {
+        return string("not kept: ") + strerror(errno);
+    }
+    std::error_code error;
+    std::filesystem::copy(directory, kept, std::filesystem::copy_options::recursive, error);
+    return error ? "not all kept in " + kept + ": " + error.message() : "kept in " + kept;
 }
 
 }

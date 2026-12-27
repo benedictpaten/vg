@@ -189,7 +189,7 @@ Called call_graph(const function<void(bdsg::HashGraph&)>& make,
     }
     GraphAlignedAlleleLikelihoodCalculator calculator(positioned, source, qual_scorer,
                                                       plain_scorer, scoring);
-    ReadLikelihoodSnarlCaller genotyper(positioned, calculator);
+    ReadLikelihoodSnarlCaller genotyper(calculator);
     PathTraversalFinder traversal_finder(positioned);
     SortedVCFWriter output("sample");
     MultiPassCaller caller(positioned, genotyper, pair.distance_index, output, "sample",
@@ -598,6 +598,14 @@ TEST_CASE("A run of snarls in a tandem repeat gains an expansion its reads place
         const string second = spelled_flat(reads[0].sequence(), called.records, 1);
         REQUIRE((first == reads[1].sequence() || second == reads[1].sequence()));
         REQUIRE((first == reads[0].sequence() || second == reads[0].sequence()));
+    }
+    SECTION("a run that needs more alignments than the scorer makes is not treated, and counted") {
+        scoring_max_alignments = 24;
+        const Called called = call_graph(make_repeat_phased, panel_phased, reads, options);
+        scoring_max_alignments = 0;
+        REQUIRE(called.committed.runs_treated == 0);
+        REQUIRE(called.counts.runs_over_cap == 1);
+        REQUIRE(called.counts.over_cap == 0);
     }
 }
 

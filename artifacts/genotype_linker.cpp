@@ -38,16 +38,16 @@ vector<int> GenotypeLinker::chosen_genotype(const StagedSite& rec) const {
 /// it moves the genotype.
 ///
 /// `genotyper` gives the GQ factor, since the share and depth discounts are its settings.
-static LinkageCollector::DirectQuality direct_quality_of(const ReadLikelihoodSnarlCaller* genotyper,
+static LinkageCollector::DirectQuality direct_quality_of(const ReadLikelihoodSnarlCaller& genotyper,
                                                          const SiteScore& score) {
     return LinkageCollector::DirectQuality{
         .explained_share = score.explained_share,
-        .gq_factor = genotyper != nullptr ? genotyper->gq_factor(score) : score.explained_share,
+        .gq_factor = genotyper.gq_factor(score),
         .achievable_gap = score.achievable_gap,
     };
 }
 
-bool GenotypeLinker::file(StagedSite& site, bool nested) const {
+bool GenotypeLinker::file(StagedSite& site) const {
     if (model == nullptr || site.score == nullptr) {
         return false;
     }
@@ -81,9 +81,6 @@ bool GenotypeLinker::file(StagedSite& site, bool nested) const {
         site.alleles.ref_allele >= 0
         && std::ranges::all_of(genotype,
                                [&](int a) { return a == site.alleles.ref_allele; });
-    // The written alleles are chosen when the record is built, and `set_allele_map` supplies the
-    // allele map then.
-    static const vector<int> no_allele_map;
     model->record(
         site.reference.locus(*reader.graph, *reader.sites, site.net), site.score->genotype_lls,
         site.panel_alleles(*lookup),
@@ -91,13 +88,12 @@ bool GenotypeLinker::file(StagedSite& site, bool nested) const {
             .called_i = genotype[0],
             .called_j = site_ploidy > 1 ? genotype[1] : genotype[0],
             .ploidy = site_ploidy,
-            .quality = direct_quality_of(reader.genotyper, *site.score),
+            .quality = direct_quality_of(*reader.genotyper, *site.score),
         },
-        no_allele_map, site.record_key,
+        site.record_key,
         LinkageCollector::SiteContext{
             .start_node = (int64_t)reader.graph->get_id(reader.sites->get_site_start(site.net)),
             .end_node = (int64_t)reader.graph->get_id(reader.sites->get_site_end(site.net)),
-            .nested = nested,
             .parent_record_key = placement.parent_record_key,
             .parent_crossing = placement.parent_crossing,
             .level = placement.level,
@@ -152,7 +148,7 @@ void GenotypeLinker::resync(StagedSiteTable& sites) const {
     size_t refused = 0;
     for (StagedSite* recp : records) {
         StagedSite& rec = *recp;
-        const SiteScore* score = rec.score;
+        const SiteScore* score = rec.score.get();
         if (score == nullptr || score->genotype_lls.empty()) {
             continue;
         }
@@ -303,7 +299,7 @@ void GenotypeLinker::revise_chain(
         if (had_entry) {
             model->retract(pr.record_key);
         }
-        file(pr, pr.ploidy == 1);
+        file(pr);
         if (had_entry && !model->has_entry(pr.record_key)) {
             // `record` files nothing for a site whose compact allele space it cannot describe.
             // The old entry stays retracted, and the record keeps its own call.
@@ -315,9 +311,6 @@ void GenotypeLinker::revise_chain(
     } else {
         ++counts.gained;
     }
-    // The chosen pair of this chain has changed, or the chain is new, so the crossing sets of
-    // its children are out of date.
-    recompute_child_crossings(sites, pr);
 }
 
 void GenotypeLinker::place_chain(
@@ -386,7 +379,7 @@ bool GenotypeLinker::adopt_ploidy(StagedSite& pr, int copies, PassCounts& counts
     if (copies == pr.ploidy) {
         return true;
     }
-    SiteScore* rl = pr.score;
+    SiteScore* rl = pr.score.get();
     if (rl == nullptr || rl->alt_ploidy_info == nullptr || rl->alt_ploidy_info->ploidy != copies
         || (int)rl->alt_ploidy_best.size() != copies) {
         // The direct pass scored no answer at that ploidy, because the chain offers too few
@@ -405,7 +398,7 @@ bool GenotypeLinker::adopt_ploidy(StagedSite& pr, int copies, PassCounts& counts
     vector<int> promoted_genotype = rl->alt_ploidy_best;
     const vector<int> demoted_genotype = pr.genotype;
     // `demoted` now owns what `rl` points to.
-    unique_ptr<SiteScore> demoted = pr.take_score();
+    unique_ptr<SiteScore> demoted = std::move(pr.score);
     unique_ptr<SiteScore> promoted = std::move(rl->alt_ploidy_info);
     // The answer at the other ploidy does not copy the evidence, which does not depend on
     // ploidy, so the evidence moves to whichever answer is in front.
@@ -415,26 +408,8 @@ bool GenotypeLinker::adopt_ploidy(StagedSite& pr, int copies, PassCounts& counts
     promoted->alt_ploidy_info = std::move(demoted);
     pr.genotype = std::move(promoted_genotype);
     pr.ploidy = copies;
-    pr.set_score(std::move(promoted));
+    pr.score = std::move(promoted);
     return true;
-}
-
-void GenotypeLinker::recompute_child_crossings(StagedSiteTable& sites,
-                                               const StagedSite& pr) const {
-    const vector<size_t>* kids = sites.children_of(pr.record_key);
-    if (kids == nullptr) {
-        return;
-    }
-    vector<ChildCrossingFinder> pr_walks;
-    pr_walks.reserve(pr.alleles.walks.size());
-    for (const Traversal& t : pr.alleles.walks) {
-        pr_walks.emplace_back(*reader.sites, *reader.graph, t);
-    }
-    vector<StagedSite>& pending = sites.nested();
-    for (size_t ci : *kids) {
-        StagedSite& child = pending[ci];
-        child.placement.parent_crossing = crossing_set(pr_walks, child.net);
-    }
 }
 
 size_t GenotypeLinker::drop_subtree(StagedSiteTable& sites, size_t root) {

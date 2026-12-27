@@ -8,6 +8,7 @@
 
 #include "multipass_caller.hpp"
 #include "symbolic_allele.hpp"
+#include "output_file.hpp"
 #include "../src/utility.hpp"
 
 namespace vg::multipass {
@@ -370,9 +371,7 @@ void MultiPassCaller::StagedSiteEmitter::finish_record(const CalledSite& site, S
     }
 }
 
-void MultiPassCaller::StagedSiteEmitter::on_site_done(const CalledSite& site,
-                                                      const map<int, int>& trav_to_allele,
-                                                      bool has_line) {
+void MultiPassCaller::StagedSiteEmitter::on_site_done(const CalledSite& site, bool has_line) {
     // The linkage model gets the site whether or not it has a line. A parent written as the
     // reference still has two alleles, which differ only inside its children, and the children
     // need them to know which strand carries the chain. In VCF allele numbering such a parent is
@@ -380,18 +379,10 @@ void MultiPassCaller::StagedSiteEmitter::on_site_done(const CalledSite& site,
     if (!caller.linker.enabled()) {
         return;
     }
-    // The site was recorded when it was genotyped. What remains is the traversal-to-VCF-allele
-    // map, which depends on the alleles the record chose, and whether a line was written. A
-    // site written as blocks gives an empty map, since each block numbers its own alleles, and
-    // the linkage model then gets an empty map too.
-    vector trav_to_allele_vec(trav_to_allele.empty() ? 0 : site.traversal_count, -1);
-    for (const auto& [trav, allele] : trav_to_allele) {
-        if (trav >= 0 && (size_t)trav < trav_to_allele_vec.size()) {
-            trav_to_allele_vec[trav] = allele;
-        }
+    // The site was recorded when it was genotyped. What remains is whether a line was written.
+    if (has_line) {
+        caller.linker.collector()->mark_emitted(caller.rendered_site(site).record_key);
     }
-    caller.linker.collector()->set_allele_map(caller.rendered_site(site).record_key,
-                                              trav_to_allele_vec, has_line);
 }
 
 const StagedSite& MultiPassCaller::rendered_site(const CalledSite& site) const {
@@ -1015,7 +1006,7 @@ RecordRenderer::WrittenAlleles MultiPassCaller::write_site(StagedSite& site,
     consensus_called = consensus_called && read_consensus.enabled();
     assembled_called = assembled_called && assembly.enabled();
     if (sites.is_edit(site.net) && off_panel_indel_min_qual > 0.0 && spelled.size() >= 2) {
-        const auto* score = dynamic_cast<const SiteScore*>(site.call_info.get());
+        const SiteScore* score = site.score.get();
         const string ref_seq = allele_sequence(graph, spelled[0], own_sequences(&steps, 0));
         bool has_indel = false;
         if (score != nullptr && !score->pinned) {
@@ -1070,8 +1061,8 @@ RecordRenderer::WrittenAlleles MultiPassCaller::write_site(StagedSite& site,
         [&](const vector<int>& allele_traversals, const vector<int>& vcf_genotype,
             vcflib::Variant& record) {
             written = {allele_traversals, vcf_genotype};
-            snarl_caller.write_vcf_fields(allele_traversals, vcf_genotype, site.call_info.get(),
-                                          sample_name, record);
+            snarl_caller.write_vcf_fields(allele_traversals, vcf_genotype, *site.score, sample_name,
+                                          record);
             if (sites.is_edit(site.net)) {
                 record.infoFlags["OP"] = true;
             }
@@ -1812,10 +1803,10 @@ void MultiPassCaller::finalise_linkage_outputs() {
                 written.push_back(pc);
             }
         }
-        // An exact mosaic also covers the genotyped sites with no record, since a strand's
+        // The mosaic also covers the genotyped sites with no record, since a strand's
         // haplotype can take another allele than the called one there too.
         mosaic_writer.unphased_records() = std::move(unphased_records);
-        mosaic_writer.write(written, panel_lookup, sample_name, &phase_table.calls(), &graph);
+        mosaic_writer.write(written, panel_lookup, sample_name, phase_table.calls(), graph);
         if (graph_out.enabled()) {
             write_graph_out();
         }
@@ -1850,8 +1841,8 @@ void MultiPassCaller::write_graph_out() {
             out.write_gfa(file, *panel_lookup.gbwt(), paths, sample_name + ".vgcall");
         });
         if (graph_out.split) {
-            ofstream table(graph_out.graph_path + ".translation");
-            out.write_translation(table);
+            write_maybe_compressed(graph_out.graph_path + ".translation", false,
+                                   [&](ostream& table) { out.write_translation(table); });
         }
     }
     if (!graph_out.fasta_path.empty()) {
@@ -2139,11 +2130,9 @@ void MultiPassCaller::write_marks() const {
         const vector<RegionMark>& unused = assembly.counts().unused;
         table.insert(table.end(), unused.begin(), unused.end());
     }
-    ofstream out(marks_path);
-    if (!out) {
-        throw std::runtime_error("cannot write the marks to " + marks_path);
-    }
+    ofstream out = open_output_file(marks_path);
     vg::multipass::write_marks(out, table);
+    close_output_file(out, marks_path);
 }
 
 void MultiPassCaller::set_nested_calling(bool on) {

@@ -219,7 +219,7 @@ void ProposalStep::build_site(const Parts& parts, const AlleleSplicer& splicer,
         // An assembled site of its own is a top-level site, and each strand is called as the
         // walk it takes across it, with the bases of its steps.
         for (int strand = 0; strand < 2; ++strand) {
-            AlleleProposal called{.record_key = first.record_key, .strand = strand};
+            AlleleProposal called{.strand = strand};
             StepSequences steps;
             called.walk.emplace();
             if (!splicer.strand_walk(first, strand, *called.walk, steps)
@@ -253,8 +253,7 @@ void ProposalStep::build_site(const Parts& parts, const AlleleSplicer& splicer,
     }
     for (int strand = 0; strand < 2 && !assembled; ++strand) {
         if (crosses[strand]) {
-            AlleleProposal called{.record_key = first.record_key, .strand = strand,
-                                  .allele = called_bases[strand]};
+            AlleleProposal called{.strand = strand, .allele = called_bases[strand]};
             place_on_walk(graph, join_walks(sites, run, [&](const StagedSite& member) {
                               return splicer.strand_traversal(member, strand);
                           }), aligner, called);
@@ -499,22 +498,6 @@ static vector<StagedSite*> consensus_sites(const vector<StagedSite*>& phased,
     return sites;
 }
 
-ProposalStep::Selection ProposalStep::select(const Parts& parts, const AlleleSplicer& splicer,
-                                             ReadConsensusStep& consensus,
-                                             AssemblyProposer& assembly,
-                                             const vector<StagedSite*>* consensus_sites,
-                                             const Dispatched* dispatched) {
-    Selection selected;
-    if (consensus_sites != nullptr) {
-        selected.consensus = consensus.select(parts, splicer, *consensus_sites);
-    }
-    if (dispatched != nullptr) {
-        selected.assembly = assembly.select(parts, splicer, dispatched->top_level,
-                                            dispatched->candidates);
-    }
-    return selected;
-}
-
 size_t ProposalStep::run(ReadConsensusStep& consensus, AssemblyProposer& assembly,
                          const Parts& parts) {
     counted = CommitCounts();
@@ -557,13 +540,13 @@ size_t ProposalStep::run(ReadConsensusStep& consensus, AssemblyProposer& assembl
             build_site(parts, splicer, dispatched.top_level, aligner, one, !assembly.realigns());
             let_go(one);
         };
-        Selection selected = select(parts, splicer, consensus, assembly, nullptr, &dispatched);
+        AssemblyProposer::Selection selected = assembly.select(
+            parts, splicer, dispatched.top_level, dispatched.candidates);
         // The units are finished on several threads at once, each making its sites, so the
         // fetches count nothing for the whole of the proposer's work. The proposer fetches through
         // the calculator only to make its sites.
         calculator.set_counted_fetches(false);
-        assembled = assembly.propose(parts, dispatched.candidates, std::move(selected.assembly),
-                                     build);
+        assembled = assembly.propose(parts, dispatched.candidates, std::move(selected), build);
         calculator.set_counted_fetches(true);
         std::erase_if(assembled, [](const SiteProposals& one) { return !one.site; });
     }
@@ -574,8 +557,8 @@ size_t ProposalStep::run(ReadConsensusStep& consensus, AssemblyProposer& assembl
     vector<SiteProposals> proposed;
     if (consensus.enabled()) {
         const StringAlignerParams& aligner = consensus.get_options().consensus.aligner;
-        const Selection selected = select(parts, splicer, consensus, assembly, &sites, nullptr);
-        proposed = consensus.propose(parts, splicer, sites, *selected.consensus,
+        const ReadConsensusStep::Selection selected = consensus.select(parts, splicer, sites);
+        proposed = consensus.propose(parts, splicer, sites, selected,
                                      [&](SiteProposals& run) {
             build_site(parts, splicer, sites, aligner, run);
         });
@@ -739,7 +722,8 @@ void ProposalStep::report(ostream& out, const ReadConsensusCounts& proposed) con
         << " of them called with a consensus allele; consensus alleles: " << counted.threaded
         << " as a walk with changes, " << counted.unspelled
         << " as bases where a strand has no walk across the site; left alone: " << proposed.over_cap
-        << " snarls over a limit of the scorer";
+        << " snarls and " << proposed.runs_over_cap
+        << " runs of several over a limit of the scorer";
     if (proposed.homopolymer_genotypes > 0) {
         out << "; homopolymer genotypes set: " << proposed.homopolymer_genotypes;
     }
@@ -965,8 +949,7 @@ size_t ProposalStep::commit(const Parts& parts, const vector<StagedSite*>& sites
         model->retract(site.record_key);
         site = std::move(*treated.site);
         (assembled ? changed_assembled : changed).push_back(site.record_key);
-        parts.linker->file(site, site.placement.level > 0 ? site.ploidy == 1
-                                                          : site.placement.one_copy);
+        parts.linker->file(site);
     }
 
     // Remove what the merged sites take the place of, which can be a site that gained an allele

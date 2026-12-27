@@ -37,15 +37,10 @@ static inline size_t position_gap(size_t prev, bool prev_unpositioned, bool prev
     return next > prev ? next - prev : 1;
 }
 
-/// Return the `position_gap` from site `prev` to the next site of its chain, once for each strand.
-///
-/// `transition_apply` takes a switch probability per strand, though the two gaps are always
-/// equal.
-static inline std::pair<size_t, size_t> site_gap(const LinkageModel::Site& prev,
-                                                const LinkageModel::Site& next) {
-    const size_t d = position_gap(prev.position, prev.unpositioned, prev.group_parent,
-                                  next.position, next.unpositioned);
-    return {d, d};
+/// Return the `position_gap` from site `prev` to the next site of its chain.
+static inline size_t site_gap(const LinkageModel::Site& prev, const LinkageModel::Site& next) {
+    return position_gap(prev.position, prev.unpositioned, prev.group_parent,
+                        next.position, next.unpositioned);
 }
 
 double LinkageModel::switch_probability(size_t gap) const {
@@ -281,13 +276,10 @@ static void unmark(const vector<uint32_t>& act, vector<int>& where) {
 /// would move to a haplotype `next` does not hold is dropped. `in` may be a forward message or,
 /// run backward, a backward message times the emission.
 static void kept_transition(const vector<double>& in, const vector<uint32_t>& prev,
-                            const vector<uint32_t>& next, size_t m, double rho_a, double rho_b,
+                            const vector<uint32_t>& next, size_t m, double rho,
                             vector<int>& where, vector<double>& out) {
-    // One switch probability per strand, since the strands switch independently.
-    const double stay_a = 1.0 - rho_a;
-    const double stay_b = 1.0 - rho_b;
-    const double jump_a = rho_a / (double)m;
-    const double jump_b = rho_b / (double)m;
+    const double stay = 1.0 - rho;
+    const double jump = rho / (double)m;
     const size_t p = prev.size();
     const size_t q = next.size();
     vector row(p, 0.0);
@@ -310,12 +302,10 @@ static void kept_transition(const vector<double>& in, const vector<uint32_t>& pr
             const int jb = where[next[j]];
             const double col_b = jb >= 0 ? col[(size_t)jb] : 0.0;
             const double kept = ia >= 0 && jb >= 0 ? in[(size_t)ia * p + (size_t)jb] : 0.0;
-            // When the two rhos differ, the row and column terms have different coefficients, so
-            // they are written separately.
-            out[i * q + j] = stay_a * stay_b * kept
-                             + stay_a * jump_b * row_a
-                             + jump_a * stay_b * col_b
-                             + jump_a * jump_b * total;
+            out[i * q + j] = stay * stay * kept
+                             + stay * jump * row_a
+                             + jump * stay * col_b
+                             + jump * jump * total;
         }
     }
     unmark(prev, where);
@@ -329,10 +319,10 @@ static vector<uint32_t> every_haplotype(size_t m) {
 }
 
 void transition_apply(const vector<double>& in, size_t m,
-                      double rho_a, double rho_b, vector<double>& out) {
+                      double rho, vector<double>& out) {
     const vector<uint32_t> all = every_haplotype(m);
     vector<int> where(m, -1);
-    kept_transition(in, all, all, m, rho_a, rho_b, where, out);
+    kept_transition(in, all, all, m, rho, where, out);
 }
 
 namespace {
@@ -767,7 +757,7 @@ static void choose_active(const LinkageModel& model, const vector<LinkageModel::
         for (size_t t = 0; t < n; ++t) {
             if (t > 0) {
                 const double rho = model.switch_probability(
-                    site_gap(sites[from + t - 1], sites[from + t]).first);
+                    site_gap(sites[from + t - 1], sites[from + t]));
                 double total = 0.0;
                 for (double x : a) {
                     total += x;
@@ -792,7 +782,7 @@ static void choose_active(const LinkageModel& model, const vector<LinkageModel::
                 break;
             }
             const double rho =
-                model.switch_probability(site_gap(sites[from + t - 1], sites[from + t]).first);
+                model.switch_probability(site_gap(sites[from + t - 1], sites[from + t]));
             double total = 0.0;
             for (size_t h = 0; h < m; ++h) {
                 beta[h] *= e[t][h];
@@ -971,7 +961,7 @@ static void pair_window_posteriors(const LinkageModel& model,
                                      const vector<LinkageModel::Site>& sites, size_t from,
                                      size_t to, size_t m, size_t k,
                                      vector<vector<double>>& out, const vector<double>* alpha_in,
-                                     const vector<double>* beta_in, size_t out_base) {
+                                     size_t out_base) {
     const size_t n = to - from;
     PairWindow w;
     w.table.resize(n);
@@ -985,7 +975,6 @@ static void pair_window_posteriors(const LinkageModel& model,
     if (pruned) {
         vector<vector<uint32_t>> forced(n);
         force_message_argmax(alpha_in, m, forced[0]);
-        force_message_argmax(beta_in, m, forced[n - 1]);
         const vector<double> single_in = single_strand_marginal(alpha_in, m);
         choose_active(model, sites, from, m, k, single_in.empty() ? nullptr : &single_in, forced,
                       w);
@@ -1015,12 +1004,10 @@ static void pair_window_posteriors(const LinkageModel& model,
         alpha[0] = std::move(a);
     }
     for (size_t t = 1; t < n; ++t) {
-        const auto [gap_a, gap_b] = site_gap(sites[from + t - 1], sites[from + t]);
-        const double rho_a = model.switch_probability(gap_a);
-        const double rho_b = model.switch_probability(gap_b);
+        const double rho =
+            model.switch_probability(site_gap(sites[from + t - 1], sites[from + t]));
         vector<double> moved;
-        kept_transition(alpha[t - 1], w.active[t - 1], w.active[t], m, rho_a, rho_b, where,
-                        moved);
+        kept_transition(alpha[t - 1], w.active[t - 1], w.active[t], m, rho, where, moved);
         for (size_t s = 0; s < moved.size(); ++s) {
             moved[s] *= w.emission[t][s];
         }
@@ -1028,16 +1015,7 @@ static void pair_window_posteriors(const LinkageModel& model,
         alpha[t] = std::move(moved);
     }
     // Backward, combined as we go.
-    const vector<uint32_t>& last = w.active[n - 1];
-    vector<double> beta(last.size() * last.size(), 1.0);
-    if (beta_in != nullptr && beta_in->size() == m * m) {
-        const size_t q = last.size();
-        for (size_t i = 0; i < q; ++i) {
-            for (size_t j = 0; j < q; ++j) {
-                beta[i * q + j] = (*beta_in)[(size_t)last[i] * m + last[j]];
-            }
-        }
-    }
+    vector<double> beta(w.active[n - 1].size() * w.active[n - 1].size(), 1.0);
     for (size_t t = n; t-- > 0;) {
         const LinkageModel::Site& site = sites[from + t];
         const double freq_prior = diploid_freq_prior(site, m, params);
@@ -1047,15 +1025,14 @@ static void pair_window_posteriors(const LinkageModel& model,
         if (t == 0) {
             break;
         }
-        const auto [gap_a, gap_b] = site_gap(sites[from + t - 1], sites[from + t]);
-        const double rho_a = model.switch_probability(gap_a);
-        const double rho_b = model.switch_probability(gap_b);
+        const double rho =
+            model.switch_probability(site_gap(sites[from + t - 1], sites[from + t]));
         vector<double> weighted(beta.size());
         for (size_t s = 0; s < beta.size(); ++s) {
             weighted[s] = beta[s] * w.emission[t][s];
         }
         vector<double> prev;
-        kept_transition(weighted, w.active[t], w.active[t - 1], m, rho_a, rho_b, where, prev);
+        kept_transition(weighted, w.active[t], w.active[t - 1], m, rho, where, prev);
         rescale(prev);
         beta = std::move(prev);
     }
@@ -1089,15 +1066,11 @@ static vector<LinkageModel::Phase> pair_viterbi(const LinkageModel& model,
         const vector<uint32_t>& next = w.active[t];
         const size_t p = prev.size();
         const size_t q = next.size();
-        const auto [gap_a, gap_b] = site_gap(sites[from + t - 1], sites[from + t]);
-        const double rho_a = model.switch_probability(gap_a);
-        const double rho_b = model.switch_probability(gap_b);
-        const double stay_a = 1.0 - rho_a + rho_a / (double)m;
-        const double stay_b = 1.0 - rho_b + rho_b / (double)m;
-        const double S_0 = stay_a > 0.0 ? log(stay_a) : NEG_INF;
-        const double S_1 = stay_b > 0.0 ? log(stay_b) : NEG_INF;
-        const double J_0 = rho_a > 0.0 ? log(rho_a / (double)m) : NEG_INF;
-        const double J_1 = rho_b > 0.0 ? log(rho_b / (double)m) : NEG_INF;
+        const double rho =
+            model.switch_probability(site_gap(sites[from + t - 1], sites[from + t]));
+        const double stay = 1.0 - rho + rho / (double)m;
+        const double ln_stay = stay > 0.0 ? log(stay) : NEG_INF;
+        const double ln_jump = rho > 0.0 ? log(rho / (double)m) : NEG_INF;
         vector<Top2> rows(p);
         vector<Top2> cols(p);
         for (size_t i = 0; i < p; ++i) {
@@ -1140,20 +1113,21 @@ static vector<LinkageModel::Phase> pair_viterbi(const LinkageModel& model,
                 };
                 const int ia = where[ap];
                 if (ia >= 0 && jb >= 0) {
-                    consider(delta[(size_t)ia * p + (size_t)jb], S_0, S_1, ap, bp);
+                    consider(delta[(size_t)ia * p + (size_t)jb], ln_stay, ln_stay, ap, bp);
                 }
                 if (ia >= 0) {
-                    consider(row_excl[(size_t)ia], S_0, J_1, ap, row_excl_arg[(size_t)ia]);
+                    consider(row_excl[(size_t)ia], ln_stay, ln_jump, ap,
+                             row_excl_arg[(size_t)ia]);
                 }
                 if (jb >= 0) {
                     const Top2& c = cols[(size_t)jb];
                     const bool col_hit = prev[c.arg] == ap;
-                    consider(col_hit ? c.second : c.best, J_0, S_1,
+                    consider(col_hit ? c.second : c.best, ln_jump, ln_stay,
                              prev[col_hit ? c.arg2 : c.arg], bp);
                 }
                 const bool both_hit = prev[both.arg] == ap;
                 const size_t moved = both_hit ? both.arg2 : both.arg;
-                consider(both_hit ? both.second : both.best, J_0, J_1, prev[moved],
+                consider(both_hit ? both.second : both.best, ln_jump, ln_jump, prev[moved],
                          row_excl_arg[moved]);
                 if (best > NEG_INF) {
                     next_delta[i * q + j] = best + log(e);
@@ -1284,13 +1258,12 @@ static void pair_window_phasing(const LinkageModel& model, const LinkageModel::P
 void LinkageModel::window_posteriors(const vector<Site>& sites, size_t from, size_t to,
                                      vector<vector<double>>& out,
                                      const vector<double>* alpha_in,
-                                     const vector<double>* beta_in,
                                      size_t out_base) const {
     if (to == from) {
         return;
     }
     pair_window_posteriors(*this, params, sites, from, to, panel_width(sites, from, to),
-                           params.haplotypes, out, alpha_in, beta_in, out_base);
+                           params.haplotypes, out, alpha_in, out_base);
 }
 
 /// Fill `out` with a per-site quantity over `n` sites, decoded in overlapping windows whose
@@ -1372,7 +1345,7 @@ vector<vector<double>> LinkageModel::posteriors(const vector<Site>& sites, size_
                            if (ploidy == 1) {
                                window_haploid_posteriors(sites, lo, hi, local, enter, lo);
                            } else {
-                               window_posteriors(sites, lo, hi, local, enter, nullptr, lo);
+                               window_posteriors(sites, lo, hi, local, enter, lo);
                            }
                        });
     return out;
@@ -1498,9 +1471,8 @@ static vector<vector<double>> single_forward(const LinkageModel& model,
     rescale(a);
     alpha[0] = a;
     for (size_t t = 1; t < n; ++t) {
-        // One strand, so one distance.
         const double rho =
-            model.switch_probability(site_gap(sites[from + t - 1], sites[from + t]).first);
+            model.switch_probability(site_gap(sites[from + t - 1], sites[from + t]));
         const double stay = 1.0 - rho;
         const double jump = rho / (double)m;
         double total = 0.0;
@@ -1523,7 +1495,7 @@ static vector<double> single_backward_step(const LinkageModel& model,
                                            const vector<LinkageModel::Site>& sites, size_t site,
                                            const vector<double>& beta,
                                            const vector<double>& emission, size_t m) {
-    const double rho = model.switch_probability(site_gap(sites[site - 1], sites[site]).first);
+    const double rho = model.switch_probability(site_gap(sites[site - 1], sites[site]));
     const double stay = 1.0 - rho;
     const double jump = rho / (double)m;
     vector<double> weighted(m);
@@ -1722,7 +1694,7 @@ static vector<size_t> single_viterbi(const LinkageModel& model,
     vector<vector<uint32_t>> back(n);
     for (size_t t = 1; t < n; ++t) {
         const double rho =
-            model.switch_probability(site_gap(sites[from + t - 1], sites[from + t]).first);
+            model.switch_probability(site_gap(sites[from + t - 1], sites[from + t]));
         delta = single_max_product_step(delta, rho, emissions[t], back[t]);
     }
 
@@ -1805,8 +1777,8 @@ uint32_t EntryTable::contig_id(const string& contig) {
 }
 
 void EntryTable::add(Entry e, const CompactSite& cs, const vector<int>& haplotype_traversal,
-                     const vector<int>& traversal_to_allele, const CrossingSet& crossing) {
-    append_site_data(e, cs, haplotype_traversal, traversal_to_allele);
+                     const CrossingSet& crossing) {
+    append_site_data(e, cs, haplotype_traversal);
     check_narrow(e, crossing_arena.size(), -1);
     e.crossing_offset = (uint32_t)crossing_arena.size();
     e.crossing_words = (uint32_t)crossing.words().size();
@@ -1861,17 +1833,10 @@ void EntryTable::check_narrow(const Entry& e, size_t offset, int trav, int allel
     }
 }
 
-void EntryTable::store_vcf_allele(const Entry& e, size_t at, int allele) {
-    check_narrow(e, 0, -1, allele);
-    allele_arena[at] = allele >= 0 ? (int16_t)allele : (int16_t)-1;
-}
-
 void EntryTable::append_site_data(Entry& e, const CompactSite& cs,
-                                  const vector<int>& haplotype_traversal,
-                                  const vector<int>& traversal_to_allele) {
+                                  const vector<int>& haplotype_traversal) {
     // The offsets stored are the slices' starts.
-    check_narrow(e, std::max({gl_arena.size(), hap_arena.size(), trav_arena.size(),
-                              allele_arena.size()}),
+    check_narrow(e, std::max({gl_arena.size(), hap_arena.size(), trav_arena.size()}),
                  -1, cs.space.empty() ? -1 : (int)cs.space.size() - 1);
     e.gl_offset = (uint32_t)gl_arena.size();
     for (float v : cs.gls) {
@@ -1884,14 +1849,9 @@ void EntryTable::append_site_data(Entry& e, const CompactSite& cs,
         hap_arena.push_back(a >= 0 ? (int16_t)a : (int16_t)-1);
     }
     e.trav_offset = (uint32_t)trav_arena.size();
-    e.allele_offset = (uint32_t)allele_arena.size();
     for (int trav : cs.space) {
-        trav_arena.push_back((uint16_t)trav);
-        const int allele =
-            (size_t)trav < traversal_to_allele.size() ? traversal_to_allele[trav] : -1;
         check_narrow(e, 0, trav);
-        allele_arena.push_back(-1);
-        store_vcf_allele(e, allele_arena.size() - 1, allele);
+        trav_arena.push_back((uint16_t)trav);
     }
     e.num_alleles = (uint16_t)cs.space.size();
 }
@@ -1914,26 +1874,10 @@ bool EntryTable::replace_site_data(Entry& e, const CompactSite& cs,
         std::ranges::copy(cs.gls, gl_arena.begin() + e.gl_offset);
     } else {
         // A slice of another width does not fit in place, so append new slices and leave the old
-        // ones unused. Every other entry's offsets stay valid. No allele map is known yet, and
-        // `set_vcf_alleles` supplies it when the record is written.
-        append_site_data(e, cs, haplotype_traversal, {});
+        // ones unused. Every other entry's offsets stay valid.
+        append_site_data(e, cs, haplotype_traversal);
     }
     return true;
-}
-
-void EntryTable::set_vcf_alleles(const Entry& e, const vector<int>& traversal_to_allele) {
-    // Rewrite the span `add` filled in place. The compact space has not changed, only what each
-    // of its alleles is called in the VCF.
-    for (size_t c = 0; c < e.num_alleles; ++c) {
-        const size_t at_trav = e.trav_offset + c;
-        const size_t at_allele = e.allele_offset + c;
-        if (at_trav >= trav_arena.size() || at_allele >= allele_arena.size()) {
-            break;
-        }
-        const size_t trav = trav_arena[at_trav];
-        const int allele = trav < traversal_to_allele.size() ? traversal_to_allele[trav] : -1;
-        store_vcf_allele(e, at_allele, allele);
-    }
 }
 
 bool EntryTable::retract(size_t record_key) {
@@ -1969,21 +1913,12 @@ int EntryTable::traversal_at(const Entry& e, size_t compact) const {
     return at < trav_arena.size() ? (int)trav_arena[at] : -1;
 }
 
-int EntryTable::vcf_allele_at(const Entry& e, size_t compact) const {
-    if (compact >= e.num_alleles) {
-        return -1;
-    }
-    const size_t at = e.allele_offset + compact;
-    return at < allele_arena.size() ? (int)allele_arena[at] : -1;
-}
-
 size_t EntryTable::bytes() const {
     // Every arena, and the key index, which costs two hash nodes per site.
     return entries.size() * sizeof(Entry)
            + gl_arena.size() * sizeof(float)
            + hap_arena.size() * sizeof(int16_t)
            + trav_arena.size() * sizeof(uint16_t)
-           + allele_arena.size() * sizeof(int16_t)
            + crossing_arena.size() * sizeof(uint64_t)
            + (first_by_key.size() + last_by_key.size())
                  * (sizeof(std::pair<const size_t, uint32_t>) + sizeof(void*));
@@ -2132,8 +2067,7 @@ bool LinkageModel::run_length_site(const vector<string>& alleles, size_t min_run
 void LinkageCollector::record(const SiteLocus& locus,
                               const map<vector<int>, double>& genotype_ln_likelihood,
                               const vector<int>& haplotype_traversal, const DirectCall& call,
-                              const vector<int>& traversal_to_allele, size_t record_key,
-                              const SiteContext& ctx) {
+                              size_t record_key, const SiteContext& ctx) {
     if (genotype_ln_likelihood.empty() || call.called_i < 0) {
         return;
     }
@@ -2159,7 +2093,6 @@ void LinkageCollector::record(const SiteLocus& locus,
     e.start_node = ctx.start_node;
     e.end_node = ctx.end_node;
     e.ploidy = (uint8_t)cs.site_ploidy;
-    e.nested = ctx.nested;
     e.called_hom_ref = ctx.called_hom_ref;
     e.read_depth = ctx.read_depth;
     e.max_allele_diff = ctx.max_allele_diff;
@@ -2169,7 +2102,7 @@ void LinkageCollector::record(const SiteLocus& locus,
     e.chain_key = ctx.chain_key;
     e.level = (uint8_t)(ctx.level > 255 ? 255 : ctx.level);
     e.freq_prior = (float)ctx.freq_prior;
-    entries.add(e, cs, haplotype_traversal, traversal_to_allele, ctx.parent_crossing);
+    entries.add(e, cs, haplotype_traversal, ctx.parent_crossing);
 }
 
 size_t LinkageCollector::num_sites_at(size_t level) const {
@@ -2243,21 +2176,11 @@ std::unordered_set<size_t> LinkageCollector::emitted_records() const {
     return emitted;
 }
 
-bool LinkageCollector::set_allele_map(size_t record_key,
-                                     const vector<int>& traversal_to_allele, bool emitted) {
+void LinkageCollector::mark_emitted(size_t record_key) {
     std::scoped_lock guard(mutex);
     if (const uint32_t found = entries.live_index(record_key); found != EntryTable::NO_ENTRY) {
-        Entry& e = entries[found];
-        // Only ever set `emitted`, never clear it. When every snarl is genotyped independently,
-        // nested ones included, a record can be rendered by more than one path, and an assignment
-        // would make the result depend on which thread took the mutex last.
-        if (emitted && !e.emitted) {
-            e.emitted = true;
-        }
-        entries.set_vcf_alleles(e, traversal_to_allele);
-        return true;
+        entries[found].emitted = true;
     }
-    return false;
 }
 
 bool LinkageCollector::has_entry(size_t record_key) const {
@@ -2315,25 +2238,6 @@ bool LinkageCollector::retract(size_t record_key) {
     }
     return true;
 }
-
-void LinkageCollector::finish_phase_call(PhaseCall& pc, const Entry& e, size_t c_first,
-                                         size_t c_second) const {
-    pc.trav_first = entries.traversal_at(e, c_first);
-    pc.trav_second = entries.traversal_at(e, c_second);
-    int v_first = entries.vcf_allele_at(e, c_first);
-    int v_second = entries.vcf_allele_at(e, c_second);
-    if (v_first < 0 || v_second < 0) {
-        // The allele map names no VCF allele for one of the pair, because it was not supplied yet
-        // or because the record wrote no ALT for that traversal. Write the called pair instead,
-        // whose order nothing determined.
-        v_first = entries.vcf_allele_at(e, e.called_i);
-        v_second = entries.vcf_allele_at(e, e.called_j);
-        pc.order_arbitrary = pc.order_arbitrary || (v_first != v_second);
-    }
-    pc.allele_first = v_first >= 0 ? (size_t)v_first : numeric_limits<size_t>::max();
-    pc.allele_second = v_second >= 0 ? (size_t)v_second : numeric_limits<size_t>::max();
-}
-
 
 int LinkageCollector::PinnedPhase::strand_carrying(int carrying) const {
     if (carrying < 0) {
@@ -2595,7 +2499,6 @@ vector<LinkageModel::Site> LinkageCollector::model_sites(
         s.position = e.position;
         s.unpositioned = e.unpositioned;
         s.num_alleles = e.num_alleles;
-        s.ploidy = e.ploidy;
         s.freq_prior = e.freq_prior;
         const size_t n_gt = e.ploidy == 1
                                 ? (size_t)e.num_alleles
@@ -2745,7 +2648,7 @@ LinkageCollector::ChainDecode LinkageCollector::decode_chain(
     if (chain_ploidy == 1) {
         posteriors = model.posteriors(sites, 1, entering);
     } else if (entering != nullptr) {
-        model.segment_posteriors(sites, 0, sites.size(), entering, nullptr, posteriors);
+        model.segment_posteriors(sites, entering, posteriors);
     } else {
         posteriors = model.posteriors(sites, 2);
     }
@@ -2841,37 +2744,34 @@ size_t LinkageCollector::apply_chosen_genotypes(const vector<size_t>& indices,
 }
 
 /// Put a diploid site's chosen genotype `want` on strands, from the alleles `a` and `b` that the
-/// haplotypes the path chose carry there, or -1 for none. Set `pc.allele_first` and
-/// `pc.allele_second` to compact alleles.
+/// haplotypes the path chose carry there, or -1 for none. Return the compact allele on each strand.
 ///
 /// Where neither haplotype's allele orders the pair, the genotype's own order is written and
 /// `pc.order_arbitrary` is set. The phase is then unsupported rather than wrong.
-static void order_on_strands(LinkageCollector::PhaseCall& pc, size_t want, int a, int b) {
+static std::pair<size_t, size_t> order_on_strands(LinkageCollector::PhaseCall& pc, size_t want,
+                                                  int a, int b) {
     size_t i = 0;
     size_t j = 0;
     genotype_alleles(want, i, j);
     if (a >= 0 && b >= 0 && LinkageModel::genotype_index((size_t)a, (size_t)b) == want) {
-        pc.allele_first = (size_t)a;
-        pc.allele_second = (size_t)b;
-    } else if (a >= 0 && a == b && i != j) {
+        return {(size_t)a, (size_t)b};
+    }
+    if (a >= 0 && a == b && i != j) {
         // Both haplotypes carry the same allele, and a mutation gave one strand another. Either
         // strand could have mutated, so nothing orders the pair.
-        pc.allele_first = i;
-        pc.allele_second = j;
         pc.order_arbitrary = true;
-    } else if (a >= 0 && ((size_t)a == i || (size_t)a == j)) {
-        pc.allele_first = (size_t)a;
-        pc.allele_second = ((size_t)a == i) ? j : i;
-    } else if (b >= 0 && ((size_t)b == i || (size_t)b == j)) {
-        pc.allele_second = (size_t)b;
-        pc.allele_first = ((size_t)b == i) ? j : i;
-    } else {
-        // Neither panel haplotype spells either called allele. Sorted order is written, which
-        // pairs allele_first with hap_first only by accident.
-        pc.allele_first = i;
-        pc.allele_second = j;
-        pc.order_arbitrary = (i != j);
+        return {i, j};
     }
+    if (a >= 0 && ((size_t)a == i || (size_t)a == j)) {
+        return {(size_t)a, ((size_t)a == i) ? j : i};
+    }
+    if (b >= 0 && ((size_t)b == i || (size_t)b == j)) {
+        return {((size_t)b == i) ? j : i, (size_t)b};
+    }
+    // Neither panel haplotype spells either called allele. Sorted order is written, which pairs
+    // the first allele with hap_first only by accident.
+    pc.order_arbitrary = (i != j);
+    return {i, j};
 }
 
 LinkageCollector::PhaseCall LinkageCollector::phase_call_for(
@@ -2911,18 +2811,16 @@ LinkageCollector::PhaseCall LinkageCollector::phase_call_for(
         pc.hap_second = ph.second;
     }
 
-    if (e.ploidy == 1) {
-        // The one strand carries the chosen allele.
-        pc.allele_first = want;
-        pc.allele_second = want;
-    } else {
-        order_on_strands(pc, want, a, b);
-    }
+    // At ploidy 1 the one strand carries the chosen allele.
+    const auto [on_first, on_second] =
+        e.ploidy == 1 ? std::pair(want, want) : order_on_strands(pc, want, a, b);
     // A strand whose haplotype carries another allele than the strand's own is a mutation.
-    model.counters().mutated_strands += (size_t)(a >= 0 && (size_t)a != pc.allele_first)
+    model.counters().mutated_strands += (size_t)(a >= 0 && (size_t)a != on_first)
                                         + (size_t)(e.ploidy != 1 && b >= 0
-                                                   && (size_t)b != pc.allele_second);
-    finish_phase_call(pc, e, pc.allele_first, pc.allele_second);
+                                                   && (size_t)b != on_second);
+    // Crossing sets are tested against the traversals, and the record is phased from them.
+    pc.trav_first = entries.traversal_at(e, on_first);
+    pc.trav_second = entries.traversal_at(e, on_second);
     return pc;
 }
 

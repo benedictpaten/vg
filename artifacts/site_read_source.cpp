@@ -654,6 +654,19 @@ static bool quiet_fetch() {
     return below_floor_fetch || secondary_fetch;
 }
 
+/// Sets a flag of this thread for as long as it lives, so that a fetch that throws leaves the flag
+/// as it was.
+class FetchMode {
+public:
+    explicit FetchMode(bool& flag) : flag(flag) { flag = true; }
+    ~FetchMode() { flag = false; }
+    FetchMode(const FetchMode&) = delete;
+    FetchMode& operator=(const FetchMode&) = delete;
+
+private:
+    bool& flag;
+};
+
 bool WindowedSiteReadSource::passes_filter(const Alignment& aln) const {
     if (secondary_fetch) {
         return aln.is_secondary() && aln.path().mapping_size() != 0;
@@ -798,7 +811,7 @@ void WindowedSiteReadSource::for_each_read_below_floor(
         return;
     }
     const vector<pair<nid_t, nid_t>> merged = merge_ranges(ranges);
-    below_floor_fetch = true;
+    const FetchMode mode(below_floor_fetch);
     fetch_span_keyed(ranges, [&](Alignment& aln, uint64_t) {
         if (touches(aln, merged)) {
             SiteRead read;
@@ -806,7 +819,6 @@ void WindowedSiteReadSource::for_each_read_below_floor(
             iteratee(read);
         }
     });
-    below_floor_fetch = false;
 }
 
 void WindowedSiteReadSource::for_each_secondary(const vector<pair<nid_t, nid_t>>& ranges,
@@ -815,18 +827,12 @@ void WindowedSiteReadSource::for_each_secondary(const vector<pair<nid_t, nid_t>>
         return;
     }
     const vector<pair<nid_t, nid_t>> merged = merge_ranges(ranges);
-    secondary_fetch = true;
-    try {
-        fetch_span_keyed(ranges, [&](const Alignment& aln, uint64_t) {
-            if (touches(aln, merged)) {
-                iteratee(aln);
-            }
-        });
-    } catch (...) {
-        secondary_fetch = false;
-        throw;
-    }
-    secondary_fetch = false;
+    const FetchMode mode(secondary_fetch);
+    fetch_span_keyed(ranges, [&](const Alignment& aln, uint64_t) {
+        if (touches(aln, merged)) {
+            iteratee(aln);
+        }
+    });
 }
 
 void WindowedSiteReadSource::deliver_wide(const vector<pair<nid_t, nid_t>>& ranges, nid_t min_id,
@@ -864,9 +870,7 @@ void WindowedSiteReadSource::deliver_wide(const vector<pair<nid_t, nid_t>>& rang
     size_t dropped = 0;
     bool from_windows = false;
     if (few) {
-        // The windows are fetched for this site alone, so their read starts are left untallied and
-        // their candidates uncounted until another query uses them.
-        from_windows = for_each_window_read(merged, windows, false,
+        from_windows = for_each_window_read(merged, windows,
                                             [&](const Alignment& aln) {
                                                 ++n_scanned;
                                                 sieve.take(aln, nullptr);
@@ -1445,7 +1449,7 @@ bool WindowedSiteReadSource::few_windows(const vector<pair<nid_t, nid_t>>& merge
 }
 
 bool WindowedSiteReadSource::for_each_window_read(
-    const vector<pair<nid_t, nid_t>>& merged, const vector<size_t>& windows, bool counted,
+    const vector<pair<nid_t, nid_t>>& merged, const vector<size_t>& windows,
     const function<void(const Alignment&)>& iteratee, size_t& dropped) const {
 
     // Hold the windows until the reads are delivered, even if the cache drops them meanwhile.
@@ -1453,7 +1457,7 @@ bool WindowedSiteReadSource::for_each_window_read(
     entries.reserve(windows.size());
     for (size_t w : windows) {
         bool was_fetched = false;
-        entries.push_back(get_window(w, was_fetched, counted));
+        entries.push_back(get_window(w, was_fetched, false));
         if (entries.back()->dropped_repeats > 0) {
             // The window's fetch dropped a read for having the name and start of an earlier read.
             // If the earlier read touches the window but not the ranges, a fetch of the ranges
@@ -2318,30 +2322,27 @@ GafBaseSiteReadSource::GafBaseSiteReadSource(const HandleGraph& graph,
                                              size_t window_size,
                                              size_t cache_entries,
                                              const string& binary,
-                                             const vector<string>& batch_arguments)
+                                             const vector<string>& batch_arguments,
+                                             bool locking,
+                                             const string& progress_dir,
+                                             const string& query_log_path)
     : WindowedSiteReadSource(filter, window_size, cache_entries),
       graph(graph),
       gaf_base_filename(gaf_base_filename),
       binary(binary),
       batch_arguments(batch_arguments),
+      progress_dir(progress_dir),
+      immutable(!locking),
       database_argument(gaf_base_filename) {
 
-    const char* locking = getenv("VG_GAFBASE_LOCKING");
-    immutable = !(locking != nullptr && string(locking) == "1");
     if (immutable) {
         database_argument = immutable_uri(gaf_base_filename);
     }
 
-    const char* progress = getenv("VG_GAFBASE_PROGRESS_DIR");
-    if (progress != nullptr && *progress != '\0') {
-        progress_dir = progress;
-    }
-
-    const char* log_path = getenv("VG_GAFBASE_QUERY_LOG");
-    if (log_path != nullptr && *log_path != '\0') {
-        query_log = fopen(log_path, "w");
+    if (!query_log_path.empty()) {
+        query_log = fopen(query_log_path.c_str(), "w");
         if (query_log == nullptr) {
-            throw runtime_error("cannot write VG_GAFBASE_QUERY_LOG " + string(log_path) + ": " +
+            throw runtime_error("cannot write --gaf-base-query-log " + query_log_path + ": " +
                                 strerror(errno));
         }
         // Buffer by line, so the log is complete up to the last finished query however vg ends.
@@ -2381,8 +2382,8 @@ string GafBaseSiteReadSource::immutable_uri(const string& path) {
     if (absolute.find_first_of("?#%") != string::npos) {
         // These characters would have to be escaped in a URI. Rather than get that subtly wrong,
         // refuse, and say how to go back to plain paths.
-        throw runtime_error("database path " + absolute + " contains ?, # or %; set "
-                            "VG_GAFBASE_LOCKING=1 to give gaf-base the plain path");
+        throw runtime_error("database path " + absolute + " contains ?, # or %; use "
+                            "--gaf-base-locking to give gaf-base the plain path");
     }
     return "file:" + absolute + "?immutable=1";
 }
@@ -2873,14 +2874,10 @@ unique_ptr<SiteReadSource> open_site_read_source(const PathHandleGraph& graph,
     const size_t threads = (size_t)vg::get_thread_count();
     const size_t cached_windows = 4 * threads;
     if (!reads.gaf_base.empty()) {
-        // Extra arguments for each gaf-base process, such as the sizes of its caches, separated by
-        // spaces. They come from an environment variable until the right settings are known.
         vector<string> batch_arguments;
-        if (const char* extra = getenv("VG_GAFBASE_BATCH_ARGS"); extra != nullptr) {
-            istringstream words(extra);
-            for (string word; words >> word;) {
-                batch_arguments.push_back(word);
-            }
+        istringstream words(reads.gaf_base_args);
+        for (string word; words >> word;) {
+            batch_arguments.push_back(word);
         }
         unique_ptr<GafBaseSiteReadSource> gaf_base_source;
         // Check the setup now, so that a missing binary or unreadable database is reported as a
@@ -2889,7 +2886,10 @@ unique_ptr<SiteReadSource> open_site_read_source(const PathHandleGraph& graph,
             gaf_base_source = make_unique<GafBaseSiteReadSource>(graph, reads.gaf_base, read_filter,
                                                                  reads.window_size, cached_windows,
                                                                  reads.gaf_base_binary,
-                                                                 batch_arguments);
+                                                                 batch_arguments,
+                                                                 reads.gaf_base_locking,
+                                                                 reads.gaf_base_progress_dir,
+                                                                 reads.gaf_base_query_log);
             gaf_base_source->check_setup();
         } catch (const std::exception& e) {
             logger.error() << e.what() << endl;
@@ -2905,7 +2905,7 @@ unique_ptr<SiteReadSource> open_site_read_source(const PathHandleGraph& graph,
             logger.info() << "GAF-Base: database opened by gaf-base "
                           << (gaf_base_source->immutable_database()
                               ? "as a SQLite immutable URI, without file locking"
-                              : "as a plain path, with SQLite file locking (VG_GAFBASE_LOCKING=1)")
+                              : "as a plain path, with SQLite file locking (--gaf-base-locking)")
                           << endl;
         }
         return gaf_base_source;

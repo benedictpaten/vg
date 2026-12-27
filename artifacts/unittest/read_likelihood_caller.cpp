@@ -129,7 +129,7 @@ Called call_site(CallerSite& site, const vector<Alignment>& reads,
     MatrixAlignmentScorer plain_scorer;
     GraphAlignedAlleleLikelihoodCalculator calculator(site.graph, source, qual_scorer,
                                                       plain_scorer);
-    ReadLikelihoodSnarlCaller caller(site.graph, calculator);
+    ReadLikelihoodSnarlCaller caller(calculator);
     if (configure) {
         configure(caller);
     }
@@ -215,7 +215,7 @@ Called call_matrix(const function<AlleleReadLikelihoods()>& make, int ploidy,
                    const vector<int>* group_of) {
     CallerSite site;
     GivenMatrix calculator(make);
-    ReadLikelihoodSnarlCaller caller(site.graph, calculator);
+    ReadLikelihoodSnarlCaller caller(calculator);
     const size_t alleles = make().num_alleles();
     auto [genotype, call_info] = caller.genotype_at(
         materialized_of(site.graph, site.snarl,
@@ -908,7 +908,7 @@ TEST_CASE("Recomputed GQ takes the explained share of the new best genotype",
     MatrixAlignmentScorer plain_scorer;
     GraphAlignedAlleleLikelihoodCalculator calculator(site.graph, source, qual_scorer,
                                                       plain_scorer);
-    ReadLikelihoodSnarlCaller caller(site.graph, calculator);
+    ReadLikelihoodSnarlCaller caller(calculator);
 
     SECTION("with the share discount") {
         caller.recompute_gq(info);
@@ -935,27 +935,26 @@ TEST_CASE("A record with an unscored allele still gets QUAL from the reference c
     MatrixAlignmentScorer plain_scorer;
     GraphAlignedAlleleLikelihoodCalculator calculator(site.graph, source, qual_scorer,
                                                       plain_scorer);
-    ReadLikelihoodSnarlCaller caller(site.graph, calculator);
+    ReadLikelihoodSnarlCaller caller(calculator);
     auto result = caller.genotype_at(
         materialized_of(site.graph, site.snarl,
             CandidateAlleles{walks_of(site.graph, site.traversals), 0}),
         Ploidies{.ploidy = 1}, /* top-level: nothing encloses it */ {});
     REQUIRE(result.first == vector<int>({1}));
-    const unique_ptr<SnarlCaller::CallInfo> call_info(std::move(result.second));
+    ReadLikelihoodSnarlCaller::ReadLikelihoodCallInfo& info = *result.second;
 
     // Record alleles: reference, the called alternative, and an allele that was not scored.
     const vector<int> scored_allele{0, 1, -1};
     vcflib::Variant variant;
-    caller.write_vcf_fields(scored_allele, {1, 2}, call_info.get(), "s", variant);
+    caller.write_vcf_fields(scored_allele, {1, 2}, info, "s", variant);
     REQUIRE(variant.quality > 10.0);
     // GL needs every genotype of the record's alleles, so it is left out.
     REQUIRE(variant.samples["s"].count("GL") == 0);
 
     // A pinned genotype writes its read-support and quality fields as missing.
-    auto& pinned = dynamic_cast<ReadLikelihoodSnarlCaller::ReadLikelihoodCallInfo&>(*call_info);
-    pinned.pinned = true;
+    info.pinned = true;
     vcflib::Variant set;
-    caller.write_vcf_fields(scored_allele, {1, 2}, call_info.get(), "s", set);
+    caller.write_vcf_fields(scored_allele, {1, 2}, info, "s", set);
     for (const string key : {"GQ", "GQI", "GQN", "GP"}) {
         REQUIRE(set.samples["s"][key] == vector<string>{"."});
     }

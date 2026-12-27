@@ -104,7 +104,6 @@ static bool merge_anchor_indels(const HandleGraph& graph, const vector<EditCandi
     uint32_t total_max = 0;
     uint32_t disc_max = 0;
     uint32_t max_hp = 0;
-    double mapq_sum = 0.0;
     for (const EditCandidate& c : indels) {
         string alt;
         if (c.kind == 'I') {
@@ -130,7 +129,6 @@ static bool merge_anchor_indels(const HandleGraph& graph, const vector<EditCandi
         total_max = std::max(total_max, c.alt_fragments + c.ref_fragments + c.other_fragments);
         disc_max = std::max(disc_max, c.discordant_fragments);
         max_hp = std::max(max_hp, c.homopolymer);
-        mapq_sum += (double)c.mean_alt_mapq * (double)c.alt_fragments;
     }
     if (alts.size() < 2) {
         return false;
@@ -150,7 +148,6 @@ static bool merge_anchor_indels(const HandleGraph& graph, const vector<EditCandi
     out.ref_fragments = ref_min;
     out.other_fragments = total_max > alt_sum + ref_min ? total_max - alt_sum - ref_min : 0;
     out.discordant_fragments = disc_max;
-    out.mean_alt_mapq = alt_sum == 0 ? 0.0f : static_cast<float>(mapq_sum / (double)alt_sum);
     return true;
 }
 

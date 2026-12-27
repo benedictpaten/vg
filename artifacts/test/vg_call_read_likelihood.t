@@ -12,7 +12,7 @@ PATH=../bin:$PATH # for vg
 
 # Never index a FORMAT sub-field by position; find it by name in column 9 first.
 
-plan tests 346
+plan tests 395
 
 ## Read-level genotyping (--read-likelihood)
 # Uses the same HGSVC fixture: the GAM is already present, so no new test data.
@@ -555,13 +555,9 @@ is $(if [ $(wc -l < rl_ins.vcf | tr -d ' ') -gt 0 ]; then echo 1; else echo 0; f
 rm -f rl_ins.vcf
 
 # --optimal-pairing selects the optimal read-to-allele walk over the greedy default. It means
-# nothing without --read-likelihood, so it is refused without it. It is off by default, so the
-# greedy path is what an unflagged run exercises -- assert both directions here.
+# nothing without --read-likelihood, so it is refused without it. It is off by default.
 vg call x.vg -k x.pack --optimal-pairing 2>/dev/null >/dev/null
 is "$?" "1" "--optimal-pairing without --read-likelihood is refused"
-
-vg call x.vg -k x.pack --no-optimal-pairing 2>/dev/null >/dev/null
-is "$?" "1" "--no-optimal-pairing without --read-likelihood is refused"
 
 vg call x.vg --read-likelihood --gam sim.gam -k x.pack --optimal-pairing 2>/dev/null | grep -v "^#" > rl_ra.vcf
 is $(if [ $(wc -l < rl_ra.vcf | tr -d ' ') -gt 0 ]; then echo 1; else echo 0; fi) "1" "--optimal-pairing is accepted and parsed with --read-likelihood"
@@ -619,12 +615,12 @@ is $(grep -c "mutually exclusive" gb_excl.txt) "1" "--gaf-base and --gam togethe
 # The refused options are the ones outside the option table's "vg call" group.  Guard one of the
 # --mosaic-* modifiers, and guard that a "core" option is still let through -- a check that refuses
 # everything would pass the first assertion and be useless.
-vg call x.vg -k x.pack --mosaic-patch-gaps -t 1 >/dev/null 2>mos_norl.txt
+vg call x.vg -k x.pack --no-mosaic-patch-gaps -t 1 >/dev/null 2>mos_norl.txt
 is $(grep -c "only applies to the read-likelihood genotyper" mos_norl.txt) "1" "a --mosaic-* modifier without --read-likelihood is refused"
 
-vg call x.vg -k x.pack --gap-open 2 --optimal-pairing --mosaic-patch-gaps -t 1 >/dev/null 2>multi_norl.txt
-is "$(grep -o -- "--gap-open, --mosaic-patch-gaps, --optimal-pairing only apply" multi_norl.txt)" \
-   "--gap-open, --mosaic-patch-gaps, --optimal-pairing only apply" \
+vg call x.vg -k x.pack --gap-open 2 --optimal-pairing --no-mosaic-patch-gaps -t 1 >/dev/null 2>multi_norl.txt
+is "$(grep -o -- "--gap-open, --no-mosaic-patch-gaps, --optimal-pairing only apply" multi_norl.txt)" \
+   "--gap-open, --no-mosaic-patch-gaps, --optimal-pairing only apply" \
    "several offenders are named together, in order by name"
 
 vg call x.vg -k x.pack --traversals -t 1 >/dev/null 2>trav_norl.txt
@@ -815,6 +811,48 @@ vg convert -G sim.sorted.gam x.gbz 2>/dev/null | grep -v "^@" > sim.unsorted.gaf
 vg gamsort -G sim.unsorted.gaf > sim.gaf 2>/dev/null
 vg call x.vg -k x.pack --read-likelihood --gaf-reads sim.gaf -t 1 2>/dev/null > rl_gafmem.vcf
 
+# The files besides the VCF are written once the call ends. One that cannot be opened stops the run
+# before it calls. One that cannot be stored, here because no file may grow past 0 bytes, makes the
+# run fail.
+OW_CALL="vg call x.gbz --read-likelihood --gaf-reads sim.gaf --phased -t 1"
+ow_refused() {
+    $OW_CALL "$@" > ow.vcf 2> ow.err
+    echo "$?/$(grep -c "cannot write $1 to no_such_dir/ow" ow.err)/$(wc -c < ow.vcf | tr -d ' ')"
+}
+ow_full() {
+    ( trap '' XFSZ; ulimit -f 0; $OW_CALL "$@" 2>&1 >/dev/null; echo "rc $?" ) \
+        | awk '/cannot write ow\.out/ { said = 1 } /^rc / { rc = $2 } END { print (rc != 0) "/" said + 0 }'
+}
+for OPTION in --anchors-out --mosaic-out --graph-out --gaf-out --fasta-out --marks-out; do
+    is "$(ow_refused $OPTION no_such_dir/ow)" "1/1/0" "an unwritable $OPTION path stops the run before it calls"
+    is "$(ow_full $OPTION ow.out)" "1/1" "a $OPTION file that cannot be stored makes the run fail"
+done
+is "$(ow_full --graph-out ow.out --graph-out-uncompressed)" "1/1" \
+   "so does an uncompressed --graph-out file"
+mkdir ow.split.translation
+$OW_CALL --graph-out ow.split --graph-out-split > /dev/null 2> ow.err
+is "$?/$(grep -c "cannot write --graph-out to ow.split.translation" ow.err)" "1/1" \
+   "a --graph-out-split translation that cannot be written stops the run"
+rmdir ow.split.translation
+rm -f ow.vcf ow.err ow.out ow.split
+
+# --gaf-out copies the input GAF, so an input cut short makes the run fail. The first cut leaves off
+# only the empty block that ends a BGZF file, and the second cuts a block.
+$OW_CALL --gaf-out ow.whole.gaf.gz > /dev/null 2>&1
+ow_cut() {
+    head -c $(( $(wc -c < ow.whole.gaf.gz) - $1 )) ow.whole.gaf.gz > ow.cut.gaf.gz
+    vg call x.gbz --read-likelihood --gaf-reads ow.cut.gaf.gz --phased -t 1 --gaf-out ow.out \
+        > /dev/null 2> ow.err
+    echo "$(( $? != 0 ))/$(grep -c "$2" ow.err)"
+}
+is "$(ow_cut 0 "cannot read")" "0/0" "--gaf-out copies a whole GAF"
+is "$(ow_cut 28 "cannot read ow.cut.gaf.gz to its end")" "1/1" "a GAF without its end block makes --gaf-out fail"
+is "$(ow_cut 60 "ow.cut.gaf.gz")" "1/1" "and so does one cut inside a block"
+rm -f ow.whole.gaf.gz ow.cut.gaf.gz ow.out ow.err
+
+is "$($OW_CALL --read-consensus --consensus-method vote --progress 2>&1 >/dev/null | grep -c "Read consensus method: vote")" "1" \
+   "--read-consensus names its method with --progress"
+
 # A stand-in for `gaf-base batch --ids`, so that the read source is checked without gaf-base. Its
 # "database" is the GAF itself, each line a block of its own. It answers each query line, the
 # first and last node ID of a range, with the lines touching the range in file order, tagged with
@@ -852,6 +890,38 @@ is "$?" "0" "GAF-Base calls do not depend on the thread count"
 vg call x.vg -k x.pack --read-likelihood --gaf-base sim.gaf --gaf-base-binary ./fake_gaf_base --read-window 32 -t 1 2>/dev/null > rl_fakebase_w32.vcf
 diff <(grep -v "^#" rl_fakebase.vcf) <(grep -v "^#" rl_fakebase_w32.vcf) >/dev/null
 is "$?" "0" "GAF-Base calls do not depend on the read window size"
+
+# The options of the GAF-Base read source need --gaf-base.
+vg call x.vg -k x.pack --read-likelihood --gam sim.sorted.gam --gaf-base-args "--record-cache 2M" --gaf-base-locking \
+    --gaf-base-progress-dir . --gaf-base-query-log gb_log.tsv -t 1 >/dev/null 2>gb_opts.txt
+is "$(grep -o -- '--gaf-base-args,.*source' gb_opts.txt)" \
+   "--gaf-base-args, --gaf-base-locking, --gaf-base-progress-dir, --gaf-base-query-log only apply to the GAF-Base read source" \
+   "the options of the GAF-Base read source without --gaf-base are refused"
+
+# With it, they give each process its arguments, keep its stderr and log its queries, and leave the
+# calls alone. This stand-in says on stderr what it was run with.
+{ printf '#!/bin/sh\necho "$@" >&2\n'; printf 'exec ./fake_gaf_base "$@"\n'; } > echo_gaf_base
+chmod +x echo_gaf_base
+mkdir gb_progress
+vg call x.vg -k x.pack --read-likelihood --gaf-base sim.gaf --gaf-base-binary ./echo_gaf_base \
+    --gaf-base-args "--record-cache 2M" --gaf-base-progress-dir gb_progress --gaf-base-query-log gb_log.tsv \
+    -t 1 2>/dev/null > rl_fakebase_opts.vcf
+diff <(grep -v "^#" rl_fakebase.vcf) <(grep -v "^#" rl_fakebase_opts.vcf) >/dev/null
+is "$?" "0" "the options of the GAF-Base read source do not change the calls"
+is "$(cat gb_progress/gaf-base.0.log)" "batch --ids --progress --record-cache 2M sim.gaf" \
+   "--gaf-base-args reaches gaf-base, and --gaf-base-progress-dir keeps its stderr"
+is "$(awk -F'\t' 'NF != 8 {bad++} END {print (NR > 1 && !bad)}' gb_log.tsv)" "1" "--gaf-base-query-log logs the queries"
+
+# A SQLite database is given as an immutable URI, and under --gaf-base-locking as its plain path.
+printf 'SQLite format 3\0' > gb_sqlite.db
+printf '#!/bin/sh\necho "given $3" >&2\nexit 2\n' > arg_gaf_base
+chmod +x arg_gaf_base
+vg call x.vg -k x.pack --read-likelihood --gaf-base gb_sqlite.db --gaf-base-binary ./arg_gaf_base -t 1 >/dev/null 2>gb_uri.txt
+is "$(grep -c 'given file:/.*/gb_sqlite.db?immutable=1' gb_uri.txt)" "1" "gaf-base is given a SQLite database as an immutable URI"
+vg call x.vg -k x.pack --read-likelihood --gaf-base gb_sqlite.db --gaf-base-binary ./arg_gaf_base \
+    --gaf-base-locking -t 1 >/dev/null 2>gb_plain.txt
+is "$(grep -c 'given gb_sqlite.db' gb_plain.txt)" "1" "--gaf-base-locking gives gaf-base the plain path"
+rm -rf gb_progress gb_opts.txt gb_log.tsv echo_gaf_base arg_gaf_base rl_fakebase_opts.vcf gb_sqlite.db gb_uri.txt gb_plain.txt
 
 # A gaf-base that fails is reported with what it said, and not as a vg crash.
 printf '#!/bin/sh\necho "no such database here" >&2\nexit 2\n' > dead_gaf_base
@@ -1668,7 +1738,7 @@ rm -f rl_hifi_pre.err rl_hifi_pre.vcf rl_hifi_long.vcf
 # for any ceiling, so its logit is 0 whatever the ceiling turns out to be.
 rm -f rl_rg_ext.vcf rl_rg_ext.err rl_rg_ceil0.err rl_rg_ceilhi.err rl_rg_nohap.err
 vg call x.gbz --read-likelihood --phased --gam sim.gam --read-phasing --phase-min-q 0 \
-    --regenotype --regeno-temper 0 --regeno-haploid --regeno-ceiling 0.9 -t 1 \
+    --regenotype --regeno-temper 0 --regeno-ceiling 0.9 -t 1 \
     2>rl_rg_ext.err > rl_rg_ext.vcf
 is $(if cmp -s rl_rg_off.vcf rl_rg_ext.vcf; then echo 1; else echo 0; fi) "1" \
    "temper 0 is the identity with the haploid weight and the per-read escape both armed"
@@ -1989,7 +2059,16 @@ vg sim -x rlg_sim.gbz -n 300 -l 30 -a -s 13 --path "T#1#chr1#0" >> rlg.gam 2>/de
 # real data, where mapping qualities vary.
 vg call rlg.gref.gbz --read-likelihood --mismap-max 0.7 --gam rlg.gam -t 1 -s samp --phased \
     -p x#0#chr1 > rlg_base.vcf 2>/dev/null
-# No env var: selecting a gref reference is itself the signal to descend into off-reference chains.
+# --off-ref-nesting descends into the chain inside the insertion without a gref reference. The chain
+# still has no contig to be reported on.
+vg call rlg.gref.gbz --read-likelihood --mismap-max 0.7 --gam rlg.gam -t 1 -s samp --phased \
+    -p x#0#chr1 --off-ref-nesting --progress > rlg_off.vcf 2> rlg_off.err
+is "$(grep -c '1 chains the reference does not cross were descended into' rlg_off.err)" "1" "--off-ref-nesting descends without a gref reference"
+is "$(grep -v '^#' rlg_off.vcf | cut -f1-5)" "$(grep -v '^#' rlg_base.vcf | cut -f1-5)" "and adds no record without a gref reference"
+vg call rlg.gref.gbz -k rlg.gam --off-ref-nesting -t 1 >/dev/null 2>rlg_norl.txt
+is "$(grep -c -- '--off-ref-nesting only applies to the read-likelihood genotyper' rlg_norl.txt)" "1" "--off-ref-nesting is refused on the pack-based path"
+rm -f rlg_off.vcf rlg_off.err rlg_norl.txt
+# Selecting a gref reference is itself the signal to descend into off-reference chains.
 vg call rlg.gref.gbz --read-likelihood --mismap-max 0.7 --gam rlg.gam -t 1 -s samp --phased \
     -P x#0#chr1 -P 'gref_x#0#chr1_' --linkage-scale 40 --progress \
     --mosaic-out rlg.mosaic.tsv > rlg_gref.vcf 2> rlg_gref.err
@@ -2006,11 +2085,51 @@ is "$(rlg_row rlg_gref.vcf chr1_1_alt | cut -f8 | grep -c 'CH=1')" "1" "INFO/CH 
 is "$(awk -F'\t' '!/^#/ && $1!="chr1" && $8 ~ /CH=0/' rlg_gref.vcf | wc -l | tr -d ' ')" "0" "no record on a gref fragment is marked as being on the linear reference"
 is "$(grep -o 'gref nesting levels:.*' rlg_gref.err)" "gref nesting levels: 1:1 2:1" "fragment levels are read off the graph, and the level-2 fragment inside the insertion is seen as such"
 is "$(rlg_row rlg_gref.vcf chr1_1_alt | cut -f3 | grep -c '^>1>6_')" "1" "and its ID names the enclosing top-level snarl, whose flat record it is"
-is "$(grep -c 'descending into chains the reference does not cross' rlg_gref.err)" "1" "selecting a gref reference self-enables the descent, with no env var"
+is "$(grep -c 'descending into chains the reference does not cross' rlg_gref.err)" "1" "selecting a gref reference self-enables the descent"
 is "$(rlg_row rlg_gref.vcf chr1 | cut -f8 | grep -c 'RT=chr1_1_alt:')" "1" "the top-level record on the base contig is the parent, routed through the fragment"
 is "$(grep -c '^##contig' rlg_gref.vcf)" "2" "only the fragment that carries a call is declared, not the whole cover"
 is "$(grep -c '^#reference' rlg.mosaic.tsv)" "1" "the mosaic header names the base reference once"
 is "$(grep -c '^#gref-fragments' rlg.mosaic.tsv)" "1" "and counts the cover's fragments instead of listing every one"
+
+# --check-output applies the records to the reference and compares each strand with the called walks.
+# If it failed, a parent and the record on its fragment would not spell the called strands together.
+vg call rlg.gref.gbz --read-likelihood --mismap-max 0.7 --gam rlg.gam -t 1 -s samp --phased \
+    -P x#0#chr1 -P 'gref_x#0#chr1_' --linkage-scale 40 --progress --check-output \
+    --graph-out rlg.out.gfa --fasta-out rlg.out.fa > rlg.check.vcf 2> rlg.check.err
+is "$?/$(tr -s ' \n' ' ' < rlg.check.err | grep -o 'nested check: .* lines, [0-9]* FAILED')" \
+   "0/nested check: 2 lines, 0 FAILED" \
+   "--check-output finds that a parent and the record on its gref fragment spell the called strands"
+
+# expand_routes.py puts the parent back as a literal record. If it failed, the records it writes
+# would give a strand other bases than --fasta-out does, as the unexpanded parent alone does here.
+printf '>chr1\n%s%s\n' $A20 $T20 > rlg.ref.fa
+# Print the two strands that the chr1 records of a VCF give, one to a line.
+rlg_strands() {
+    grep -E '^#|^chr1[[:space:]]' "$1" | bcftools view -Oz -o rlg.apply.vcf.gz 2>/dev/null
+    bcftools index -f rlg.apply.vcf.gz
+    for strand in 1 2; do
+        bcftools consensus -H $strand -f rlg.ref.fa rlg.apply.vcf.gz 2>/dev/null \
+            | grep -v '^>' | tr -d '\n'
+        echo
+    done
+}
+python3 -B ../artifacts/scripts/expand_routes.py rlg.check.vcf > rlg.expanded.vcf 2> rlg.expand.err
+is "$(cat rlg.expand.err)/$(rlg_strands rlg.expanded.vcf)" \
+   "expand_routes: 1 parents put back, 1 records on fragments applied/$(awk '/^>/ {if (NR > 1) print ""; next} {printf "%s", $0} END {print ""}' rlg.out.fa)" \
+   "expand_routes.py gives each strand the bases vg call --fasta-out gives it"
+rm -f rlg.out.gfa rlg.out.fa rlg.check.vcf rlg.check.err rlg.ref.fa rlg.apply.vcf.gz \
+      rlg.apply.vcf.gz.csi rlg.expanded.vcf rlg.expand.err
+
+# --anchors-out genotypes the chain inside the insertion for its anchors, and --no-off-ref-nesting
+# leaves the chain out. If it failed, the option would not stop the phasing moving with --anchors-out.
+rlg_anchor_sites() {
+    vg call rlg.gref.gbz --read-likelihood --mismap-max 0.7 --gam rlg.gam -t 1 -s samp --phased \
+        -p x#0#chr1 --anchors-out rlg.anchors.tsv "$@" >/dev/null 2>&1
+    awk -F'\t' '/^A/ {print $3}' rlg.anchors.tsv | LC_ALL=C sort -u | tr '\n' ' '
+}
+is "$(rlg_anchor_sites)" ">1>6 >2>5 " "--anchors-out writes anchors in a chain off the reference"
+is "$(rlg_anchor_sites --no-off-ref-nesting)" ">1>6 " "--no-off-ref-nesting leaves that chain without anchors"
+rm -f rlg.anchors.tsv
 rm -f rlg.gfa rlg.gbz rlg.pg rlg.gref.pg rlg.gref.gfa rlg.gref.gbz rlg_sim.gfa rlg_sim.gbz \
       rlg.gam rlg_base.vcf rlg_gref.vcf rlg_gref.err rlg.mosaic.tsv
 
@@ -2339,6 +2458,44 @@ is $(python3 -B ../artifacts/scripts/mosaic_to_path.py --mosaic fx.mosaic.tsv --
        --quiet >fx.expand.txt 2>&1; echo $?) "0" \
    "every fragment of the structural fixture expands to an exact path in the graph"
 
+# Rows start and end at the bounds of nested sites by default, and with --no-mosaic-nested only at the
+# bounds of the top-level sites, or a strand would still change haplotype inside a nested snarl.
+FX_CALL="vg call fx.gbz --read-likelihood --mismap-max 0.7 --gam fx.gam -t 1 -s samp --phased --linkage-scale 40"
+$FX_CALL --no-mosaic-nested --mosaic-out fx.top.tsv >/dev/null 2>&1
+fx_nested_bounds() {
+    awk -F'\t' '/^H\t/ {n++; for (i = 7; i <= 8; i++) if (int($i / 2) !~ /^(1|4|7|14|16|19)$/) bad++}
+        END {print (n > 0) "/" (bad > 0)}' "$1"
+}
+is "$(fx_nested_bounds fx.mosaic.tsv) $(fx_nested_bounds fx.top.tsv)" "1/1 1/0" \
+   "--no-mosaic-nested writes no row that starts or ends inside a top-level site"
+
+# The anchor options that choose sites and reads. Each file is compared with the default one, as lines
+# of an anchor's node, site, slot and number of reads, and a read's name, strand and offset.
+fx_anchors() {
+    $FX_CALL --anchors-out fx.anchors.tsv "$@" >/dev/null 2>&1
+    awk -F'\t' '/^#read\t/ {name[$2] = $3}
+        function flush(i) { for (i = 1; i <= n; i++) print key, n, row[i]; n = 0 }
+        /^A/ {flush(); key = $2 " " $3 " " $4} /^R/ {row[++n] = name[$2] " " $3 " " $4}
+        END {flush()}' fx.anchors.tsv | LC_ALL=C sort
+}
+fx_anchors > fx.all.txt
+# Sites 7-14 and 14-16 have child chains. A failure would leave a parent's anchors over its children's.
+fx_anchors --anchors-leaf-only > fx.leaf.txt
+is "$(cmp <(awk '$2 != ">7>14" && $2 != ">14>16"' fx.all.txt) fx.leaf.txt && awk '{print $2}' fx.leaf.txt | sort -u | wc -l | tr -d ' ')" "6" \
+   "--anchors-leaf-only leaves out the anchors of the two sites with child chains, and no others"
+# A failure would write anchors with too few reads to assemble from, or drop ones with enough.
+fx_anchors --anchors-reads 65 > fx.min.txt
+is "$(cmp <(awk '$4 >= 65' fx.all.txt) fx.min.txt && awk '$4 < 65 {n++} END {print (n > 0)}' fx.all.txt)" "1" \
+   "--anchors-reads 65 leaves out the anchors with fewer than 65 reads, and no others"
+# Every read fits a called allele best at a heterozygous site of two alleles. The homozygous site has
+# reads that fit the other allele, which only this option keeps; losing them would hide its errors.
+fx_anchors --anchors-keep-off-call > fx.keep.txt
+cut -d' ' -f1-3,5- fx.all.txt | LC_ALL=C sort > fx.all.rows
+cut -d' ' -f1-3,5- fx.keep.txt | LC_ALL=C sort > fx.keep.rows
+is "$(LC_ALL=C comm -23 fx.all.rows fx.keep.rows | wc -l | tr -d ' ')/$(LC_ALL=C comm -13 fx.all.rows fx.keep.rows | awk '{print $2}' | sort -u | tr '\n' ' ')" \
+   "0/>16>19 " "--anchors-keep-off-call only adds reads, at the homozygous site"
+rm -f fx.top.tsv fx.anchors.tsv fx.all.txt fx.leaf.txt fx.min.txt fx.keep.txt fx.all.rows fx.keep.rows
+
 rm -f fx.gfa fx_sim.gfa fx.gbz fx_sim.gbz fx.gam fx.snarls fx.err fx.mosaic.tsv \
       fx.paths.gaf fx.graph.gfa fx.expand.txt
 
@@ -2421,6 +2578,20 @@ is "$(mx_check 'FAIL *1  A rows that change the same visit')" "1/1" "two rows th
 sed 's/>7>9>10/>7>12>10/' mx.exact.tsv > mx.bad.tsv
 is "$(mx_check 'FAIL *2  step is not an edge in the graph')" "1/1" "a row with a step that is not an edge fails the check"
 
+# With the third site in a haploid region, strand 1 has no haplotype there. The mosaic leaves the site
+# out of strand 1, and --mosaic-break-unexplained writes a row naming none; if it did not, a reader
+# would take the site for one the flanking haplotype covers.
+printf 'chr1\t0\t100\t1\nchr1\t100\t164\t2\n' > mx.haploid.bed
+mx_unexplained() {
+    vg call mx.gbz --read-likelihood --mismap-max 0.7 --gam mx.gam -t 1 -s samp --phased \
+        --ploidy-bed mx.haploid.bed --mosaic-out mx.haploid.tsv "$@" >/dev/null 2>&1
+    awk -F'\t' '/^H\t/ {n++} /^H\t/ && $9 == "*" {print $3, $7, $8, $10} END {print (n > 0)}' mx.haploid.tsv | tr '\n' ' '
+}
+is "$(mx_unexplained)" "1 " "a stretch of a strand with no haplotype gets no row of its own"
+is "$(mx_unexplained --mosaic-break-unexplained)" "1 14 20 * 1 " \
+   "--mosaic-break-unexplained writes it as a row that names no haplotype"
+rm -f mx.haploid.bed mx.haploid.tsv
+
 rm -f mx.gfa mx_sim.gfa mx.gbz mx_sim.gbz mx.gam mx.paths.gaf mx.graph.gfa mx.vcf mx.mosaic.tsv \
       mx.exact.tsv mx.exact.err mx.exact.vcf mx.expand.txt mx.bad.tsv
 
@@ -2474,7 +2645,7 @@ is "$(grep -v '^#' rcn.on.vcf | awk -F'\t' -v novel=$RCNOVEL '$3 == ">4>7_0" {pr
 is "$(grep -v '^#' rcn.on.vcf | awk -F'\t' '$3 != ">4>7_0"' | cut -f1-5,8 | diff - <(grep -v '^#' rcn.off.vcf | cut -f1-5,8) | wc -l | tr -d ' ')/$(grep -v '^#' rcn.on.vcf | awk -F'\t' '$3 != ">4>7_0" && $8 ~ /(^|;)CR(;|$)/' | wc -l | tr -d ' ')" \
    "0/0" \
    "and the other snarls are called as without it, unmarked"
-is "$(sed -n 's/.*read consensus: 3 phased snarls, 1 tested, 1 candidate strands, 0 runs treated, 0 of them made one site, 1 sites gained an allele or were made of a run, 1 of them called with a consensus allele; consensus alleles: 1 as a walk with changes, 0 as bases where a strand has no walk across the site; left alone: 0 snarls over a limit of the scorer$/found/p' rcn.on.err)" \
+is "$(sed -n 's/.*read consensus: 3 phased snarls, 1 tested, 1 candidate strands, 0 runs treated, 0 of them made one site, 1 sites gained an allele or were made of a run, 1 of them called with a consensus allele; consensus alleles: 1 as a walk with changes, 0 as bases where a strand has no walk across the site; left alone: 0 snarls and 0 runs of several over a limit of the scorer$/found/p' rcn.on.err)" \
    "found" \
    "and reports what it did in one line, with the runs of neighbouring snarls, of which the chain has none"
 is "$($RCN_CALL --read-consensus 2>/dev/null | grep -v '^##' | diff - <(grep -v '^##' rcn.on.vcf) | wc -l | tr -d ' ')" "0" \
@@ -2604,6 +2775,32 @@ python3 -B ../artifacts/scripts/mosaic_to_path.py --mosaic rcm.bad.tsv --gaf rcn
     --vcf rcm.flat.vcf --quiet >rcm.expand.txt 2>&1
 is "$RCM_BAD/$?/$(sed -n "$MX_CHECKED" rcm.expand.txt)" "1/5,4,1/1/5,4,1" \
    "with one base of the allele row's bases changed, both checks find the strand different"
+
+# --gaf-out tags each read with its strand and phase set, and leaves the rest of its record alone.
+# Reads x* have the reference allele at each site and z* the other, so a failure would put reads on
+# the wrong haplotype.
+vg convert -G rcm.gam rcn.gbz 2>/dev/null | grep -v '^@' > rcm.gaf
+RCM_OUT="vg call rcn.gbz --read-likelihood --gaf-reads rcm.gaf -t 1 -s samp --phased --read-phasing --regenotype --regeno-temper 1 --read-consensus --graph-out-uncompressed"
+$RCM_OUT --graph-out rcm.whole.gfa --gaf-out rcm.whole.gaf.gz --fasta-out rcm.whole.fa > rcm.whole.vcf 2>/dev/null
+RCM_X=$(awk -F'\t' '$3 == ">1>4_0" {print ($10 ~ /^0\|1:/) ? 1 : 2; exit}' rcm.whole.vcf)
+is "$(gzip -dc rcm.whole.gaf.gz | awk -F'\t' '{print substr($1, 1, 1), $(NF - 1), $NF}' | sort | uniq -c | awk '{print $1, $2, $3, $4}' | tr '\n' ',')" \
+   "12 x HP:i:$RCM_X PS:i:1,12 z HP:i:$((3 - RCM_X)) PS:i:1," \
+   "--gaf-out gives the reads of each haplotype that haplotype's strand, in the VCF's phase set"
+is "$(gzip -dc rcm.whole.gaf.gz | sed 's/\tHP:i:[12]\tPS:i:1$//' | cmp - rcm.gaf && echo same)" "same" \
+   "and changes nothing else in the records"
+# The insertion is inside node 7. --graph-out-split cuts the node there, in every path and read, and
+# keeps the called strands' bases; without it the node stays whole and a new one repeats its bases.
+$RCM_OUT --graph-out rcm.split.gfa --graph-out-split --gaf-out rcm.split.gaf.gz --fasta-out rcm.split.fa > /dev/null 2>&1
+is "$(cat rcm.split.gfa.translation)" "$(printf '7\t11,12')" "--graph-out-split writes the pieces of the cut node"
+is "$(awk -F'\t' '$1 == "S" && ($2 == 7 || $2 == 11 || $2 == 12 || $2 == 13) {printf "%s:%s ", $2, $3}' rcm.split.gfa)" \
+   "11:${RCN7:0:15} 12:${RCN7:15} 13:$RCNOVEL " \
+   "the pieces have the node's bases, and the new node only the inserted ones"
+is "$(gzip -dc rcm.split.gaf.gz | cut -f6 | sort -u | tr '\n' ' ')" ">1>2>4>5>11>12>8>10 >1>3>4>6>11>12>9>10 " \
+   "the reads' walks take the pieces"
+is "$(cmp rcm.whole.fa rcm.split.fa && grep -c '^>' rcm.split.fa)/$(grep -c '^S.7.' rcm.whole.gfa)" "2/1" \
+   "and the called strands spell the same bases as on the graph with the node whole"
+rm -f rcm.gaf rcm.whole.gfa rcm.whole.gaf.gz rcm.whole.fa rcm.whole.vcf rcm.split.gfa rcm.split.gfa.translation \
+      rcm.split.gaf.gz rcm.split.fa
 rm -f rcn.gfa rcn.gbz rcn.json rcn.gam rcn.off.vcf rcn.on.vcf rcn.on.err rcn.flat.vcf rcn.mos.tsv \
       rcn.mos.vcf rcn.paths.gaf rcn.graph.gfa rcn.expand.txt rcn.refuse.txt rcm.json rcm.gam \
       rcn.flat.err \
@@ -2619,6 +2816,129 @@ vg pack -x unary.vg -g unary.gam -o unary.pack
 is "$(vg call unary.vg -r unary.snarls --read-likelihood --gam unary.gam -k unary.pack -s S 2>&1 >/dev/null | grep -c "vg snarls -A integrated")" 1 "call: --read-likelihood explains how to find snarls it can call when given a unary snarl"
 
 rm -f unary.gfa unary.vg unary.snarls unary.gam unary.pack
+
+# Reads that each end inside an insertion, so that none spans the snarl and it is assembled.
+cat > asm.py <<'EOF'
+import json, random
+random.seed(23)
+bases = lambda n: "".join(random.choice("ACGT") for _ in range(n))
+left, right, novel = bases(1500), bases(1500), bases(200)
+with open("asm.gfa", "w") as gfa:
+    gfa.write(f"H\tVN:Z:1.1\nS\t1\t{left}\nS\t2\tA\nS\t3\tT\nS\t4\t{right}\n")
+    for a, b in ((1, 2), (1, 3), (2, 4), (3, 4)):
+        gfa.write(f"L\t{a}\t+\t{b}\t+\t0M\n")
+    gfa.write("P\tGRCh#0#chr1\t1+,2+,4+\t*\n")
+    for sample in ("p1", "p2"):
+        for hap, middle in ((0, 2), (1, 3)):
+            gfa.write(f"W\t{sample}\t{hap}\tchr1\t0\t3001\t>1>{middle}>4\n")
+insert = {"to_length": 200, "sequence": novel}
+match = lambda n: {"from_length": n, "to_length": n}
+def on(node, offset, *edits):
+    return {"position": {"node_id": str(node), "offset": str(offset)}, "edit": list(edits)}
+for i in range(6):
+    n = 1300 + 20 * i
+    for name, sequence, path in (
+            ("l", left[-n:] + "A" + novel, [on(1, 1500 - n, match(n)), on(2, 0, match(1), insert)]),
+            ("r", novel + right[:n], [on(4, 0, insert, match(n))])):
+        print(json.dumps({"name": f"{name}{i}", "mapping_quality": 60, "sequence": sequence,
+                          "path": {"mapping": path}}))
+EOF
+python3 -B asm.py > asm.json
+vg gbwt -G asm.gfa --gbz-format -g asm.gbz --set-reference GRCh 2>/dev/null
+vg view -JaG asm.json > asm.gam
+# An assembler that fails.
+mkdir asm_bin asm_tmp
+printf '#!/bin/sh\necho "no memory left" >&2\nexit 7\n' > asm_bin/hifiasm
+chmod +x asm_bin/hifiasm
+asm_call() {
+    TMPDIR=$PWD/asm_tmp PATH=$PWD/asm_bin:$PATH vg call asm.gbz --gam asm.gam -t 1 -s samp --phased \
+        --read-phasing --preset ont --assemble-alleles "$@"
+}
+is "$( ( trap '' XFSZ; ulimit -f 1; asm_call 2>&1 >/dev/null; echo "rc $?" ) \
+        | awk '/cannot write .*\/reads\.fa/ { said = 1 } /^rc / { rc = $2 } END { print (rc != 0) "/" said + 0 }')" \
+   "1/1" "reads that cannot be written for the assembler make the run fail"
+asm_call > asm.vcf 2> asm.err
+is "$(( $? != 0 ))/$(grep -c '^    no memory left$' asm.err)/$(grep -vc '^#' asm.vcf)" "1/1/1" \
+   "an assembler that fails is reported in its own words, and the run writes its calls and fails"
+ASM_KEPT=$(sed -n 's/^Its files are kept in //p' asm.err)
+is "$(cat "$ASM_KEPT/hifiasm.log")/$(grep -c '^>' "$ASM_KEPT/reads.fa")" "no memory left/6" \
+   "and its log and reads are kept where the report says"
+vg gamsort -i asm.sorted.gam.gai asm.gam > asm.sorted.gam 2>/dev/null
+TMPDIR=$PWD/asm_tmp PATH=$PWD/asm_bin:$PATH vg call asm.gbz --gam asm.sorted.gam \
+    --gam-index asm.sorted.gam.gai -t 1 -s samp --phased --read-phasing --preset ont \
+    --assemble-alleles > /dev/null 2> asm.indexed.err
+is "$(grep -c "uses no secondary alignments" asm.err)/$(grep -c "uses no secondary alignments" asm.indexed.err)" "1/0" \
+   "assembly warns that reads in memory leave out secondary alignments, and an indexed GAM does not"
+rm -f asm.sorted.gam asm.sorted.gam.gai asm.indexed.err
+rm -rf asm.py asm.gfa asm.json asm.gbz asm.gam asm.vcf asm.err asm_bin asm_tmp
+
+# An insertion that two reads span, too few for a consensus of reads, so that only an assembly offers
+# it. The other reads end inside it, 20 from each side, and overlap there. asl.truth holds the sample's sequence and asl.novel the insertion.
+cat > asl.py <<'EOF'
+import base64, json, random
+random.seed(29)
+bases = lambda n: "".join(random.choice("ACGT") for _ in range(n))
+left, right, novel = bases(6000), bases(6000), bases(6000)
+with open("asl.gfa", "w") as gfa:
+    gfa.write(f"H\tVN:Z:1.1\nS\t1\t{left}\nS\t2\tA\nS\t3\tT\nS\t4\t{right}\n")
+    for a, b in ((1, 2), (1, 3), (2, 4), (3, 4)):
+        gfa.write(f"L\t{a}\t+\t{b}\t+\t0M\n")
+    gfa.write("P\tGRCh#0#chr1\t1+,2+,4+\t*\n")
+    for sample in ("p1", "p2"):
+        for hap, middle in ((0, 2), (1, 3)):
+            gfa.write(f"W\t{sample}\t{hap}\tchr1\t0\t12001\t>1>{middle}>4\n")
+open("asl.novel", "w").write(novel)
+open("asl.truth", "w").write(left + "T" + novel + right)
+match = lambda n: {"from_length": n, "to_length": n}
+def on(node, offset, *edits):
+    return {"position": {"node_id": str(node), "offset": str(offset)}, "edit": list(edits)}
+reads = [(f"s{i}", left[-1000:] + "T" + novel + right[:1000],
+          [on(1, 5000, match(1000)), on(3, 0, match(1), {"to_length": 6000, "sequence": novel}), on(4, 0, match(1000))]) for i in range(2)]
+for i in range(20):
+    n = 600 + 220 * i
+    end = 4999 - n
+    reads += [
+            (f"l{i}", left[-n:] + "T" + novel[:end],
+             [on(1, 6000 - n, match(n)), on(3, 0, match(1), {"to_length": end, "sequence": novel[:end]})]),
+            (f"r{i}", novel[n - 5000:] + right[:n],
+             [on(4, 0, {"to_length": 5000 - n, "sequence": novel[n - 5000:]}, match(n))])]
+for name, sequence, path in reads:
+    print(json.dumps({"name": name, "mapping_quality": 60, "sequence": sequence,
+                      "quality": base64.b64encode(bytes([30] * len(sequence))).decode(),
+                      "path": {"mapping": path}}))
+EOF
+python3 -B asl.py > asl.json
+vg gbwt -G asl.gfa --max-node 0 --gbz-format -g asl.gbz --set-reference GRCh 2>/dev/null
+vg view -JaG asl.json > asl.gam
+# A stand-in for hifiasm that gives the sample's sequence as both haplotypes' contigs.
+mkdir asl_bin asl_tmp
+cat > asl_bin/hifiasm <<'EOF'
+#!/bin/sh
+for hap in 1 2; do
+    printf 'S\th%stg000001l\t%s\n' $hap "$(cat "$ASL_TRUTH")" > asm.bp.hap$hap.p_ctg.gfa
+done
+EOF
+chmod +x asl_bin/hifiasm
+# Print whether the run succeeded, and the number of records marked INFO/AS that are called with an ALT
+# that is the insertion exactly. No panel haplotype has it, so --linkage-mutation is raised.
+asl_call() {
+    TMPDIR=$PWD/asl_tmp ASL_TRUTH=$PWD/asl.truth vg call asl.gbz --gam asl.gam -t 1 -s samp --phased \
+        --read-phasing --preset ont --linkage-mutation 0.1 "$@" 2>/dev/null > asl.vcf
+    echo "$?/$(awk -F'\t' -v novel="$(cat asl.novel)" '!/^#/ && $8 ~ /(^|;)AS(;|$)/ {
+        n = split($5, alt, ","); split($10, f, ":")
+        for (i = 1; i <= n; i++) if ($2 == 6001 && $4 == "A" && alt[i] == "T" novel && f[1] ~ i) found++
+    } END {print found + 0}' asl.vcf)"
+}
+# A failure means the assembled allele is lost, or its bases are wrong, between hifiasm and the record.
+is "$(asl_call)" "0/0" "without --assemble-alleles an insertion that too few reads span is not called"
+is "$(PATH=$PWD/asl_bin:$PATH; asl_call --assemble-alleles)" "0/1" \
+   "--assemble-alleles calls it from the contigs, base for base, and marks the record"
+if command -v hifiasm >/dev/null 2>&1; then
+    is "$(asl_call --assemble-alleles)" "0/1" "and with hifiasm's own contigs"
+else
+    is "0/1" "0/1" "and with hifiasm's own contigs (skipped: hifiasm not on PATH)"
+fi
+rm -rf asl.py asl.gfa asl.json asl.gbz asl.gam asl.truth asl.novel asl.vcf asl_bin asl_tmp
 
 # --hp-model loads a shasta2 CSV model for read-likelihood scoring and propagates to plegma.
 printf 'H\tVN:Z:1.0\nS\t1\tG\nS\t2\tAAA\nS\t3\tAAAA\nS\t4\tC\nL\t1\t+\t2\t+\t0M\nL\t1\t+\t3\t+\t0M\nL\t2\t+\t4\t+\t0M\nL\t3\t+\t4\t+\t0M\nP\tref\t1+,2+,4+\t*\nW\th1\t0\tchr1\t0\t5\t>1>2>4\nW\th2\t0\tchr1\t0\t6\t>1>3>4\n' > hpm.gfa

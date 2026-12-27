@@ -220,19 +220,10 @@ struct Observation {
     uint32_t offset;
     char base;
     uint64_t fragment;
-    int32_t mapq;
 
     /// Order observations by node, offset, base and fragment, so that each fragment's reads of one
     /// ALT at one base are adjacent.
-    std::strong_ordering operator<=>(const Observation& other) const {
-        return tie(node, offset, base, fragment)
-               <=> tie(other.node, other.offset, other.base, other.fragment);
-    }
-
-    /// Whether two observations are of one base by one fragment, whatever their mapping qualities.
-    bool operator==(const Observation& other) const {
-        return (*this <=> other) == 0;
-    }
+    std::strong_ordering operator<=>(const Observation& other) const = default;
 };
 
 /// Whether every node the read's path visits is in the graph. A read aligned to a larger graph
@@ -330,9 +321,10 @@ bool spelled_by_sibling(const HandleGraph& graph, nid_t node, uint32_t offset, c
     for (bool go_left : {true, false}) {
         graph.follow_edges(handle, go_left, [&](const handle_t& neighbour) {
             graph.follow_edges(neighbour, !go_left, [&](const handle_t& sibling) {
+                // The sibling is read in the orientation the shared neighbour reaches it, which
+                // is the node's forward direction.
                 if (graph.get_id(sibling) != node && graph.get_length(sibling) == wanted.size()
-                    && graph.get_sequence(graph.get_is_reverse(sibling) ? graph.flip(sibling)
-                                                                        : sibling) == wanted) {
+                    && graph.get_sequence(sibling) == wanted) {
                     found = true;
                 }
                 return !found;
@@ -422,7 +414,7 @@ vector<Observation> collect_substitutions(const HandleGraph& graph, const ReadSo
                                 }
                                 alts.emplace_back(
                                     node, (uint32_t)(reverse ? node_len - 1 - visited : visited),
-                                    base, fragment, mapq);
+                                    base, fragment);
                             }
                         }
                     }
@@ -506,7 +498,7 @@ vector<Observation> collect_covering(const HandleGraph& graph, const ReadSource&
             [&](nid_t node) { return owns(node) && nodes.contains(node); },
             [&](nid_t node, uint32_t offset, char base) {
                 if (std::ranges::binary_search(positions, make_pair(node, offset))) {
-                    covering.emplace_back(node, offset, base, fragment, 0);
+                    covering.emplace_back(node, offset, base, fragment);
                 }
             });
     });
@@ -532,21 +524,6 @@ vector<char> fragment_bases(const vector<Observation>& covering, size_t i, size_
         f = g;
     }
     return fragment_base;
-}
-
-/// Return the mean mapping quality of the reads in the sorted `alts` that read `alt` at `offset`
-/// on `node`.
-float mean_substitution_mapq(const vector<Observation>& alts, nid_t node, uint32_t offset,
-                             char alt) {
-    const Observation probe{node, offset, alt, 0, 0};
-    double total = 0.0;
-    size_t n = 0;
-    for (auto it = std::ranges::lower_bound(alts, probe);
-         it != alts.end() && it->node == node && it->offset == offset && it->base == alt; ++it) {
-        total += it->mapq;
-        ++n;
-    }
-    return n == 0 ? 0.0f : (float)(total / (double)n);
 }
 
 /// Return the substitution of `ref` by `alt` at `offset` on `node`, with its fragments counted
@@ -611,7 +588,6 @@ vector<EditCandidate> count_snv_edits(const HandleGraph& graph, const ReadSource
                 || spelled_by_sibling(graph, node, offset, alt)) {
                 continue;
             }
-            c.mean_alt_mapq = mean_substitution_mapq(alts, node, offset, alt);
             kept.push_back(c);
         }
         i = end;
@@ -1063,16 +1039,16 @@ public:
         });
     }
 
-    /// Record what the loaded `walk`, from `fragment` at mapping quality `mapq`, says about each
-    /// indel anchored on a node it reads forward. Only reads whose bases at the anchor and at the
+    /// Record what the loaded `walk`, from `fragment`, says about each indel
+    /// anchored on a node it reads forward. Only reads whose bases at the anchor and at the
     /// end of the tract have quality at least `min_q` are counted.
     ///
     /// `alone` says that the read is its fragment's only one. Then nothing else can say anything
     /// for the fragment, and what the read says is counted at once (see `settle`) rather than
     /// kept until every read has been seen: at a depth of thousands, keeping one entry for each
     /// read and each indel it covers takes gigabytes.
-    void observe(const HandleGraph& graph, const ReadWalk& walk, uint64_t fragment, int32_t mapq,
-                 int min_q, bool alone) {
+    void observe(const HandleGraph& graph, const ReadWalk& walk, uint64_t fragment, int min_q,
+                 bool alone) {
         const size_t first = seen.size();
         for (size_t i = 0; i + 1 < walk.node_start().size(); ++i) {
             const handle_t h = walk.handles()[i];
@@ -1082,7 +1058,7 @@ public:
             }
             for (auto k = std::ranges::lower_bound(keys, id, {}, &IndelObservationRow::node);
                  k != keys.end() && k->node == id; ++k) {
-                observe_key(graph, walk, i, (size_t)(k - keys.begin()), fragment, mapq, min_q);
+                observe_key(graph, walk, i, (size_t)(k - keys.begin()), fragment, min_q);
             }
         }
         if (alone) {
@@ -1126,9 +1102,6 @@ public:
                 || (!allow_panel_cigar && spelled_by_panel(graph, c))) {
                 continue;
             }
-            c.mean_alt_mapq = tally.mapq_count == 0
-                                  ? 0.0f
-                                  : (float)(tally.mapq_total / (double)tally.mapq_count);
             kept.push_back(std::move(c));
         }
         return kept;
@@ -1139,8 +1112,6 @@ private:
     struct KeyTally {
         /// The indel's candidate, its `walk` empty until a read carries it.
         EditCandidate candidate;
-        double mapq_total = 0.0;
-        size_t mapq_count = 0;
         /// The fragments of one read each, counted as their reads were seen: only the counts of
         /// this candidate are used.
         EditCandidate settled;
@@ -1192,7 +1163,7 @@ private:
 
     /// Record what `walk` says about key number `key`, anchored on the node of mapping `i`.
     void observe_key(const HandleGraph& graph, const ReadWalk& walk, size_t i, size_t key,
-                     uint64_t fragment, int32_t mapq, int min_q) {
+                     uint64_t fragment, int min_q) {
         const IndelObservationRow& k = keys[key];
         const int64_t anchor = walk.node_start()[i] + k.offset;
         const int64_t after = anchor + k.span;
@@ -1213,8 +1184,6 @@ private:
             return;
         }
         KeyTally& tally = by_key[key];
-        tally.mapq_total += mapq;
-        ++tally.mapq_count;
         if (tally.candidate.walk.empty() && (!k.clustered || exact_match)) {
             fill_candidate(tally.candidate, graph, walk, i, k, anchor);
         }
@@ -1299,7 +1268,7 @@ vector<EditCandidate> count_indel_edits(const HandleGraph& graph, const ReadSour
         }
         const uint64_t fragment = name_hash(aln.name());
         const auto reads = fragment_reads.find(fragment);
-        tally.observe(graph, walk, fragment, aln.mapping_quality(), params.min_base_quality,
+        tally.observe(graph, walk, fragment, params.min_base_quality,
                       reads != fragment_reads.end() && reads->second == 1);
     });
     return tally.candidates(graph, params);
@@ -1524,7 +1493,6 @@ void merge_touching(const HandleGraph& graph, const ReadSource& for_each_read,
             carried = carried && std::ranges::any_of(m.alts, [&](const string& a) {
                 return alt_carries(a, e, g.lo, g.hi, m.span);
             });
-            m.mean_alt_mapq = std::max(m.mean_alt_mapq, e.mean_alt_mapq);
         }
         if (carried) {
             for (size_t c : g.members) {
