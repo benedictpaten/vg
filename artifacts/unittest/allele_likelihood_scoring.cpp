@@ -1635,5 +1635,383 @@ TEST_CASE("A read inside the site's interior is scored without tying alleles",
     }
 }
 
+
+TEST_CASE("spanning_reads preserves boundary-shifted indels when depth >= 6",
+          "[allele_likelihood]") {
+    // Models chr20:61832231 CT>C: node 1 -> (node 2 "T" | skip) -> node 3 ("TCCCG...")
+    // Reads skip node 2 and place the extra "T" as a boundary insertion inside node 3.
+    bdsg::HashGraph g;
+    const handle_t n1 = g.create_handle("GGGGATGCAGTCTC", 1);
+    const handle_t n2 = g.create_handle("T", 2);
+    const handle_t n3 = g.create_handle("TCCCCCAGTGCTTCC", 3);
+    g.create_edge(n1, n2);
+    g.create_edge(n2, n3);
+    g.create_edge(n1, n3);
+
+    CandidateAlleles alleles;
+    alleles.walks = {{n1, n2, n3}, {n1, n3}};
+    alleles.ref_allele = 0;
+    const MaterializedSite site{n1, g.get_length(n1), n3, 0, alleles};
+
+    auto make_reads = [&](size_t per_allele) {
+        vector<Alignment> reads;
+        const string s1 = g.get_sequence(n1);
+        const string s3 = g.get_sequence(n3);
+        for (size_t i = 0; i < per_allele; ++i) {
+            // DEL read: direct n1 -> n3 exact match
+            Alignment del;
+            del.set_name("del_" + std::to_string(i));
+            del.set_mapping_quality(60);
+            Mapping* m1 = del.mutable_path()->add_mapping();
+            m1->mutable_position()->set_node_id(1);
+            Edit* e1 = m1->add_edit();
+            e1->set_from_length((int32_t)s1.size());
+            e1->set_to_length((int32_t)s1.size());
+            Mapping* m3 = del.mutable_path()->add_mapping();
+            m3->mutable_position()->set_node_id(3);
+            Edit* e3 = m3->add_edit();
+            e3->set_from_length((int32_t)s3.size());
+            e3->set_to_length((int32_t)s3.size());
+            del.set_sequence(s1 + s3);
+            reads.push_back(std::move(del));
+
+            // REF read: direct n1 -> n3 with +T aligned after the leading T of node 3
+            Alignment ref;
+            ref.set_name("ref_" + std::to_string(i));
+            ref.set_mapping_quality(60);
+            Mapping* r1 = ref.mutable_path()->add_mapping();
+            r1->mutable_position()->set_node_id(1);
+            Edit* re1 = r1->add_edit();
+            re1->set_from_length((int32_t)s1.size());
+            re1->set_to_length((int32_t)s1.size());
+            Mapping* r3 = ref.mutable_path()->add_mapping();
+            r3->mutable_position()->set_node_id(3);
+            Edit* re3a = r3->add_edit();
+            re3a->set_from_length(1);
+            re3a->set_to_length(1);
+            Edit* re3i = r3->add_edit();
+            re3i->set_to_length(1);
+            re3i->set_sequence("T");
+            Edit* re3b = r3->add_edit();
+            re3b->set_from_length((int32_t)s3.size() - 1);
+            re3b->set_to_length((int32_t)s3.size() - 1);
+            ref.set_sequence(s1 + "T" + s3);
+            reads.push_back(std::move(ref));
+        }
+        return reads;
+    };
+
+    QualAdjAlignmentScorer qs;
+    MatrixAlignmentScorer ps;
+    GraphAlignedAlleleLikelihoodCalculator::Params params;
+
+    SECTION("depth 8 widens end_flank and keeps REF and DEL distinct") {
+        InMemorySiteReadSource src;
+        for (const Alignment& r : make_reads(4)) {
+            src.add(r);
+        }
+        GraphAlignedAlleleLikelihoodCalculator calc(g, src, qs, ps, params);
+        size_t sf = 99;
+        size_t ef = 99;
+        const auto spanned = calc.spanning_reads(site, &sf, &ef);
+        REQUIRE(spanned.size() == 8);
+        REQUIRE(sf == 0);
+        REQUIRE(ef >= 2);
+        size_t n_short = 0;
+        size_t n_long = 0;
+        for (const auto& r : spanned) {
+            if (r.bases.size() == ef) {
+                ++n_short;
+            } else if (r.bases.size() == ef + 1) {
+                ++n_long;
+            }
+        }
+        REQUIRE(n_short == 4);
+        REQUIRE(n_long == 4);
+    }
+
+    SECTION("depth 4 does not widen boundary flanks") {
+        InMemorySiteReadSource src;
+        for (const Alignment& r : make_reads(2)) {
+            src.add(r);
+        }
+        GraphAlignedAlleleLikelihoodCalculator calc(g, src, qs, ps, params);
+        size_t sf = 99;
+        size_t ef = 99;
+        const auto spanned = calc.spanning_reads(site, &sf, &ef);
+        REQUIRE(spanned.size() == 4);
+        REQUIRE(sf == 0);
+        REQUIRE(ef == 0);
+    }
+
+    SECTION("long homopolymer on boundary node is not widened") {
+        bdsg::HashGraph hp_g;
+        const string hp_s1 = "ACGTACGTACGT";
+        const string hp_s2 = "T";
+        const string hp_s3 = "TTTTTGCATGCAT";
+        const handle_t h1 = hp_g.create_handle(hp_s1, 1);
+        const handle_t h2 = hp_g.create_handle(hp_s2, 2);
+        const handle_t h3 = hp_g.create_handle(hp_s3, 3);
+        hp_g.create_edge(h1, h2);
+        hp_g.create_edge(h2, h3);
+        hp_g.create_edge(h1, h3);
+
+        CandidateAlleles hp_alleles;
+        hp_alleles.walks = {{h1, h2, h3}, {h1, h3}};
+        const MaterializedSite hp_site{h1, hp_g.get_length(h1), h3, 0, hp_alleles};
+
+        InMemorySiteReadSource src;
+        for (int i = 0; i < 4; ++i) {
+            Alignment del;
+            del.set_name("hp_del_" + std::to_string(i));
+            del.set_mapping_quality(60);
+            Mapping* m1 = del.mutable_path()->add_mapping();
+            m1->mutable_position()->set_node_id(1);
+            Edit* e1 = m1->add_edit();
+            e1->set_from_length((int32_t)hp_s1.size());
+            e1->set_to_length((int32_t)hp_s1.size());
+            Mapping* m3 = del.mutable_path()->add_mapping();
+            m3->mutable_position()->set_node_id(3);
+            Edit* e3 = m3->add_edit();
+            e3->set_from_length((int32_t)hp_s3.size());
+            e3->set_to_length((int32_t)hp_s3.size());
+            del.set_sequence(hp_s1 + hp_s3);
+            src.add(del);
+
+            Alignment ref;
+            ref.set_name("hp_ref_" + std::to_string(i));
+            ref.set_mapping_quality(60);
+            Mapping* r1 = ref.mutable_path()->add_mapping();
+            r1->mutable_position()->set_node_id(1);
+            Edit* re1 = r1->add_edit();
+            re1->set_from_length((int32_t)hp_s1.size());
+            re1->set_to_length((int32_t)hp_s1.size());
+            Mapping* r3 = ref.mutable_path()->add_mapping();
+            r3->mutable_position()->set_node_id(3);
+            Edit* re3a = r3->add_edit();
+            re3a->set_from_length(1);
+            re3a->set_to_length(1);
+            Edit* re3i = r3->add_edit();
+            re3i->set_to_length(1);
+            re3i->set_sequence("T");
+            Edit* re3b = r3->add_edit();
+            re3b->set_from_length((int32_t)hp_s3.size() - 1);
+            re3b->set_to_length((int32_t)hp_s3.size() - 1);
+            ref.set_sequence(hp_s1 + "T" + hp_s3);
+            src.add(ref);
+        }
+        GraphAlignedAlleleLikelihoodCalculator calc(hp_g, src, qs, ps, params);
+        size_t sf = 99;
+        size_t ef = 99;
+        const auto spanned = calc.spanning_reads(hp_site, &sf, &ef);
+        REQUIRE(spanned.size() == 8);
+        REQUIRE(sf == 0);
+        REQUIRE(ef == 0);
+    }
+
+    SECTION("boundary-straddling long homopolymer is not widened") {
+        bdsg::HashGraph str_g;
+        const string st_s1 = "ACGTACGTGTT";
+        const string st_s2 = "TTTT";
+        const string st_s3 = "T";
+        const string st_s4 = "GCATGCATGCA";
+        const handle_t h1 = str_g.create_handle(st_s1, 1);
+        const handle_t h2 = str_g.create_handle(st_s2, 2);
+        const handle_t h3 = str_g.create_handle(st_s3, 3);
+        const handle_t h4 = str_g.create_handle(st_s4, 4);
+        str_g.create_edge(h1, h2);
+        str_g.create_edge(h2, h3);
+        str_g.create_edge(h3, h4);
+        str_g.create_edge(h2, h4);
+
+        CandidateAlleles st_alleles;
+        st_alleles.walks = {{h1, h2, h3, h4}, {h1, h2, h4}};
+        const MaterializedSite st_site{h1, str_g.get_length(h1), h4, 0, st_alleles};
+
+        InMemorySiteReadSource src;
+        for (int i = 0; i < 4; ++i) {
+            Alignment ref;
+            ref.set_name("st_ref_" + std::to_string(i));
+            ref.set_mapping_quality(60);
+            Mapping* r1 = ref.mutable_path()->add_mapping();
+            r1->mutable_position()->set_node_id(1);
+            Edit* re1 = r1->add_edit();
+            re1->set_from_length((int32_t)st_s1.size());
+            re1->set_to_length((int32_t)st_s1.size());
+            Mapping* r2 = ref.mutable_path()->add_mapping();
+            r2->mutable_position()->set_node_id(2);
+            Edit* re2 = r2->add_edit();
+            re2->set_from_length((int32_t)st_s2.size());
+            re2->set_to_length((int32_t)st_s2.size());
+            Mapping* r3 = ref.mutable_path()->add_mapping();
+            r3->mutable_position()->set_node_id(3);
+            Edit* re3 = r3->add_edit();
+            re3->set_from_length((int32_t)st_s3.size());
+            re3->set_to_length((int32_t)st_s3.size());
+            Mapping* r4 = ref.mutable_path()->add_mapping();
+            r4->mutable_position()->set_node_id(4);
+            Edit* re4 = r4->add_edit();
+            re4->set_from_length((int32_t)st_s4.size());
+            re4->set_to_length((int32_t)st_s4.size());
+            ref.set_sequence(st_s1 + st_s2 + st_s3 + st_s4);
+            src.add(ref);
+
+            // Deletion of 1 T shifted outward into node 1 at dist = 1 (npos = 9, fl = 1, end = 11)
+            Alignment del;
+            del.set_name("st_del_" + std::to_string(i));
+            del.set_mapping_quality(60);
+            Mapping* d1 = del.mutable_path()->add_mapping();
+            d1->mutable_position()->set_node_id(1);
+            Edit* de1a = d1->add_edit();
+            de1a->set_from_length(9);
+            de1a->set_to_length(9);
+            Edit* de1d = d1->add_edit();
+            de1d->set_from_length(1);
+            Edit* de1b = d1->add_edit();
+            de1b->set_from_length(1);
+            de1b->set_to_length(1);
+            Mapping* d2 = del.mutable_path()->add_mapping();
+            d2->mutable_position()->set_node_id(2);
+            Edit* de2 = d2->add_edit();
+            de2->set_from_length((int32_t)st_s2.size());
+            de2->set_to_length((int32_t)st_s2.size());
+            Mapping* d3 = del.mutable_path()->add_mapping();
+            d3->mutable_position()->set_node_id(3);
+            Edit* de3 = d3->add_edit();
+            de3->set_from_length((int32_t)st_s3.size());
+            de3->set_to_length((int32_t)st_s3.size());
+            Mapping* d4 = del.mutable_path()->add_mapping();
+            d4->mutable_position()->set_node_id(4);
+            Edit* de4 = d4->add_edit();
+            de4->set_from_length((int32_t)st_s4.size());
+            de4->set_to_length((int32_t)st_s4.size());
+            del.set_sequence(st_s1.substr(0, 9) + "T" + st_s2 + st_s3 + st_s4);
+            src.add(del);
+        }
+        GraphAlignedAlleleLikelihoodCalculator calc(str_g, src, qs, ps, params);
+        size_t sf = 99;
+        size_t ef = 99;
+        const auto spanned = calc.spanning_reads(st_site, &sf, &ef);
+        REQUIRE(spanned.size() == 8);
+        REQUIRE(sf == 0);
+        REQUIRE(ef == 0);
+    }
+
+    SECTION("1-bp boundary node deleted across reads is not widened without outer anchor") {
+        bdsg::HashGraph b1_g;
+        const string b1_s1 = "C";
+        const string b1_s2 = "C";
+        const string b1_s3 = "GCATGCATGCAT";
+        const handle_t h1 = b1_g.create_handle(b1_s1, 1);
+        const handle_t h2 = b1_g.create_handle(b1_s2, 2);
+        const handle_t h3 = b1_g.create_handle(b1_s3, 3);
+        b1_g.create_edge(h1, h2);
+        b1_g.create_edge(h2, h3);
+        b1_g.create_edge(h1, h3);
+
+        CandidateAlleles b1_alleles;
+        b1_alleles.walks = {{h1, h2, h3}, {h1, h3}};
+        const MaterializedSite b1_site{h1, b1_g.get_length(h1), h3, 0, b1_alleles};
+
+        InMemorySiteReadSource src;
+        for (int i = 0; i < 8; ++i) {
+            Alignment r;
+            r.set_name("b1_del_" + std::to_string(i));
+            r.set_mapping_quality(60);
+            Mapping* m1 = r.mutable_path()->add_mapping();
+            m1->mutable_position()->set_node_id(1);
+            Edit* e1 = m1->add_edit();
+            e1->set_from_length(1);  // deletes the entire 1-bp start node (npos = 0)
+            Mapping* m3 = r.mutable_path()->add_mapping();
+            m3->mutable_position()->set_node_id(3);
+            Edit* e3 = m3->add_edit();
+            e3->set_from_length((int32_t)b1_s3.size());
+            e3->set_to_length((int32_t)b1_s3.size());
+            r.set_sequence(b1_s3);
+            src.add(r);
+        }
+        GraphAlignedAlleleLikelihoodCalculator calc(b1_g, src, qs, ps, params);
+        size_t sf = 99;
+        size_t ef = 99;
+        const auto spanned = calc.spanning_reads(b1_site, &sf, &ef);
+        REQUIRE(spanned.size() == 8);
+        REQUIRE(sf == 0);
+        REQUIRE(ef == 0);
+    }
+
+    SECTION("off-panel boundary-shifted indel is widened when outer anchor and short repeat hold") {
+        bdsg::HashGraph op_g;
+        const string op_s1 = "ACGTACGTACG";
+        const string op_s3 = "AGAGCT";
+        const handle_t h1 = op_g.create_handle(op_s1, 1);
+        const handle_t h3 = op_g.create_handle(op_s3, 3);
+        op_g.create_edge(h1, h3);
+
+        CandidateAlleles op_alleles;
+        op_alleles.walks = {{h1, h3}};  // single walk: pure_allele_indel_diffs is empty
+        const MaterializedSite op_site{h1, op_g.get_length(h1), h3, 0, op_alleles};
+
+        InMemorySiteReadSource src;
+        for (int i = 0; i < 4; ++i) {
+            Alignment plain;
+            plain.set_name("op_plain_" + std::to_string(i));
+            plain.set_mapping_quality(60);
+            Mapping* m1 = plain.mutable_path()->add_mapping();
+            m1->mutable_position()->set_node_id(1);
+            Edit* e1 = m1->add_edit();
+            e1->set_from_length((int32_t)op_s1.size());
+            e1->set_to_length((int32_t)op_s1.size());
+            Mapping* m3 = plain.mutable_path()->add_mapping();
+            m3->mutable_position()->set_node_id(3);
+            Edit* e3 = m3->add_edit();
+            e3->set_from_length((int32_t)op_s3.size());
+            e3->set_to_length((int32_t)op_s3.size());
+            plain.set_sequence(op_s1 + op_s3);
+            src.add(plain);
+
+            // +G insertion at npos = 10 (dist = 1 from end of h1, outer anchor intact)
+            Alignment ins;
+            ins.set_name("op_ins_" + std::to_string(i));
+            ins.set_mapping_quality(60);
+            Mapping* i1 = ins.mutable_path()->add_mapping();
+            i1->mutable_position()->set_node_id(1);
+            Edit* ie1a = i1->add_edit();
+            ie1a->set_from_length(10);
+            ie1a->set_to_length(10);
+            Edit* ie1i = i1->add_edit();
+            ie1i->set_to_length(1);
+            ie1i->set_sequence("G");
+            Edit* ie1b = i1->add_edit();
+            ie1b->set_from_length(1);
+            ie1b->set_to_length(1);
+            Mapping* i3 = ins.mutable_path()->add_mapping();
+            i3->mutable_position()->set_node_id(3);
+            Edit* ie3 = i3->add_edit();
+            ie3->set_from_length((int32_t)op_s3.size());
+            ie3->set_to_length((int32_t)op_s3.size());
+            ins.set_sequence(op_s1.substr(0, 10) + "GG" + op_s3);
+            src.add(ins);
+        }
+        GraphAlignedAlleleLikelihoodCalculator calc(op_g, src, qs, ps, params);
+        size_t sf = 99;
+        size_t ef = 99;
+        const auto spanned = calc.spanning_reads(op_site, &sf, &ef);
+        REQUIRE(spanned.size() == 8);
+        REQUIRE(sf >= 2);
+        REQUIRE(ef == 0);
+        size_t n_short = 0;
+        size_t n_long = 0;
+        for (const auto& r : spanned) {
+            if (r.bases.size() == sf) {
+                ++n_short;
+            } else if (r.bases.size() == sf + 1) {
+                ++n_long;
+            }
+        }
+        REQUIRE(n_short == 4);
+        REQUIRE(n_long == 4);
+    }
+}
+
 }
 }

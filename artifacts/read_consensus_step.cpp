@@ -475,7 +475,7 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
     if (hifi_ref_noisy) {
         const PathPositionHandleGraph& pgraph = *parts.graph;
         for (size_t i = 0; i < snarls.size(); ++i) {
-            if (!can_join(i) || snarls[i] == nullptr || snarls[i]->placement.level != 0
+            if (!can_join(i) || snarls[i] == nullptr
                 || snarls[i]->reference.no_reference || snarls[i]->reference.path_name.empty()) {
                 continue;
             }
@@ -748,28 +748,37 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
             return pgphase_noisy::has_uncovered_stretch(
                 ref_paths[rl.path_idx].raw, j_beg, j_end, kCleanAnchorMinLen);
         };
-        const bool ont_clean_break = hifi_plegma && !hifi_split;
-        auto is_ont_clean_long_junction = [&](size_t left) -> bool {
-            if (!ont_clean_break) {
+        auto is_clean_long_junction = [&](size_t left, size_t right) -> bool {
+            if (!hifi_plegma) {
                 return false;
             }
-            constexpr size_t kOntCleanJunctionMinBases = 250;
-            constexpr size_t kOntCleanStretchMinBases =
+            if (hifi_split) {
+                if (ref_spans[left].iv_idx >= 0
+                    && ref_spans[left].iv_idx == ref_spans[right].iv_idx) {
+                    return false;
+                }
+                if (alone[left].end_gap != 0 || alone[right].start_gap != 0
+                    || alone[left].run_end_gap != 0 || alone[right].run_start_gap != 0) {
+                    return false;
+                }
+            }
+            constexpr size_t kCleanJunctionMinBases = 250;
+            constexpr size_t kCleanStretchMinBases =
                 2 * static_cast<size_t>(pgphase_noisy::kDefaultSplitFlank);
-            if (bases_after[left] < kOntCleanJunctionMinBases) {
+            if (bases_after[left] < kCleanJunctionMinBases) {
                 return false;
             }
             string jseq;
             if (repeat_junction_kind(graph, nodes_after[left], &jseq) != 0) {
                 return false;
             }
-            if (jseq.size() < kOntCleanJunctionMinBases) {
+            if (jseq.size() < kCleanJunctionMinBases) {
                 return false;
             }
             const auto ivs = pgphase_noisy::extension_intervals(jseq);
             return pgphase_noisy::has_uncovered_stretch(
                 ivs, 0, static_cast<int>(jseq.size()),
-                static_cast<int>(kOntCleanStretchMinBases));
+                static_cast<int>(kCleanStretchMinBases));
         };
         // A seed is an unclaimed site whose reads have `threshold` nats that nothing called
         // explains.
@@ -961,7 +970,7 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
                 }
                 if (!run.members.empty()
                     && (is_clean_ref_anchor(before, at)
-                        || is_ont_clean_long_junction(before))) {
+                        || is_clean_long_junction(before, at))) {
                     close();
                 }
                 if (!run.members.empty()) {
@@ -1415,7 +1424,8 @@ bool linear_repeat_extends(const HandleGraph& graph, handle_t start, handle_t en
 
 vector<AlleleLikelihoodCalculator::SpanningRead> fetch_spanning_with_ext(
         const ReadConsensusStep::Parts& parts, const vector<StagedSite*>& snarls,
-        const ReadConsensusStep::Run& run, const LinearRepeatExt& ext) {
+        const ReadConsensusStep::Run& run, const LinearRepeatExt& ext,
+        size_t* start_flank_out = nullptr, size_t* end_flank_out = nullptr) {
     const HandleGraph& graph = *parts.graph;
     const size_t count = run.members.size();
     CandidateAlleles across;
@@ -1445,7 +1455,7 @@ vector<AlleleLikelihoodCalculator::SpanningRead> fetch_spanning_with_ext(
     }
     const MaterializedSite view{ext.ext_start, graph.get_length(ext.ext_start), ext.ext_end, 0,
                                 across};
-    return parts.genotyper->calculator().spanning_reads(view);
+    return parts.genotyper->calculator().spanning_reads(view, start_flank_out, end_flank_out);
 }
 
 string tail_flank(const string& s, size_t n) {
@@ -1479,7 +1489,8 @@ optional<string> apply_keep_hp(const string& sequence, const string& backbone,
 }  // namespace
 
 vector<AlleleLikelihoodCalculator::SpanningRead> ReadConsensusStep::fetch_spanning(
-        const Parts& parts, const vector<StagedSite*>& snarls, const Run& run) const {
+        const Parts& parts, const vector<StagedSite*>& snarls, const Run& run,
+        size_t* start_flank_out, size_t* end_flank_out) const {
     const HandleGraph& graph = *parts.graph;
     // The reads that span the run are those that span a snarl with the run's two outer bounds.
     // Its walks say which way the run reads each node: they are the members' walks, joined.
@@ -1496,7 +1507,7 @@ vector<AlleleLikelihoodCalculator::SpanningRead> ReadConsensusStep::fetch_spanni
     const handle_t start = parts.sites->get_site_start(snarls[run.members.front()]->net);
     const handle_t end = parts.sites->get_site_end(snarls[run.members.back()]->net);
     const MaterializedSite view{start, graph.get_length(start), end, 0, across};
-    return parts.genotyper->calculator().spanning_reads(view);
+    return parts.genotyper->calculator().spanning_reads(view, start_flank_out, end_flank_out);
 }
 
 vector<int> ReadConsensusStep::strands_of(
@@ -2083,16 +2094,25 @@ void ReadConsensusStep::run_plegma_diploid_consensus(
         const Run& effective_run, handle_t orig_start, handle_t orig_end,
         handle_t win_start, handle_t win_end, const bool (&crosses)[2],
         const string (&win_called)[2],
-        vector<AlleleLikelihoodCalculator::SpanningRead>& reads, RunFinding& found) const {
+        vector<AlleleLikelihoodCalculator::SpanningRead>& reads, RunFinding& found,
+        size_t bound_start_flank, size_t bound_end_flank,
+        const string& bf_seq, const string& ef_seq,
+        const optional<string>& win_ref) const {
     const StagedSite& first_site = *snarls[run.members.front()];
     const HomopolymerModel* hp_model = parts.genotyper->calculator().hp_model();
     bool phased_ok = false;
     const vector<int> strand_of = strands_of(parts, snarls, run, reads, crosses, &phased_ok);
     const size_t want_flank = std::max<size_t>(options.consensus.plegma_flank, 64);
-    const string win_before =
-        linear_flank_before(*parts.graph, win_start, want_flank);
-    const string win_after =
-        linear_flank_after(*parts.graph, win_end, want_flank);
+    string win_before =
+        linear_flank_before(*parts.graph, win_start, want_flank + bound_start_flank);
+    if (bound_start_flank > 0 && win_before.size() >= bound_start_flank) {
+        win_before.resize(win_before.size() - bound_start_flank);
+    }
+    string win_after =
+        linear_flank_after(*parts.graph, win_end, want_flank + bound_end_flank);
+    if (bound_end_flank > 0 && win_after.size() >= bound_end_flank) {
+        win_after.erase(0, bound_end_flank);
+    }
     const string flank_l = tail_flank(win_before, options.consensus.plegma_flank);
     const string flank_r = head_flank(win_after, options.consensus.plegma_flank);
 
@@ -2295,7 +2315,13 @@ void ReadConsensusStep::run_plegma_diploid_consensus(
             const double gain = score_candidate_gain(calculator, s_bases, s_rev,
                                                      win_called[strand], *cand[strand],
                                                      win_before, win_after, &is_hp);
-            const double hp_need = (use_phased && hp_model != nullptr) ? 0.2 : 2.0;
+            const bool is_phased_hp_ref_flip =
+                use_phased && hp_model != nullptr && is_hp && win_called[0] != win_called[1]
+                && *cand[strand] != win_called[1 - strand]
+                && win_ref && win_called[strand] == *win_ref;
+            const double hp_need = (use_phased && hp_model != nullptr)
+                                       ? (is_phased_hp_ref_flip ? 2.0 : 0.2)
+                                       : 2.0;
             const bool compound_hp =
                 !options.consensus.keep_homopolymer_lengths && !is_hp
                 && use_phased && hp_model != nullptr && s_bases.size() >= 6
@@ -2311,25 +2337,54 @@ void ReadConsensusStep::run_plegma_diploid_consensus(
             }
             found.strands[strand].consensus = std::move(*cand[strand]);
         }
+        const bool has_bound_flanks = (bound_start_flank > 0 || bound_end_flank > 0);
+        auto strip_bound = [&](const string& seq) -> optional<string> {
+            if (!has_bound_flanks) {
+                return seq;
+            }
+            if (seq.size() < bf_seq.size() + ef_seq.size()
+                || !seq.starts_with(bf_seq) || !seq.ends_with(ef_seq)) {
+                return std::nullopt;
+            }
+            return seq.substr(bf_seq.size(), seq.size() - bf_seq.size() - ef_seq.size());
+        };
+        string inner_called[2] = {win_called[0], win_called[1]};
+        if (has_bound_flanks) {
+            for (int strand = 0; strand < 2; ++strand) {
+                if (const optional<string> stripped = strip_bound(win_called[strand])) {
+                    inner_called[strand] = *stripped;
+                }
+                if (found.strands[strand].consensus) {
+                    if (optional<string> stripped = strip_bound(*found.strands[strand].consensus)) {
+                        found.strands[strand].consensus = std::move(*stripped);
+                        if (*found.strands[strand].consensus == inner_called[strand]) {
+                            found.strands[strand].consensus.reset();
+                        }
+                    } else {
+                        found.strands[strand].consensus.reset();
+                    }
+                }
+            }
+        }
         if (!options.consensus.keep_homopolymer_lengths && hp_model != nullptr
             && use_phased && found.treats()
             && found.strands[0].reads >= 6 && found.strands[1].reads >= 6) {
             tl_phased_hp_strands = std::array<string, 2>{
-                found.strands[0].consensus ? *found.strands[0].consensus : win_called[0],
-                found.strands[1].consensus ? *found.strands[1].consensus : win_called[1]};
+                found.strands[0].consensus ? *found.strands[0].consensus : inner_called[0],
+                found.strands[1].consensus ? *found.strands[1].consensus : inner_called[1]};
         }
         if (!options.consensus.keep_homopolymer_lengths && hp_model != nullptr
             && effective_run.members.size() == 1 && !effective_run.extended()
             && found.treats() && first_site.alleles.walks.size() >= 2) {
             const std::array<string, 2> chosen = {
-                found.strands[0].consensus ? *found.strands[0].consensus : win_called[0],
-                found.strands[1].consensus ? *found.strands[1].consensus : win_called[1]
+                found.strands[0].consensus ? *found.strands[0].consensus : inner_called[0],
+                found.strands[1].consensus ? *found.strands[1].consensus : inner_called[1]
             };
             const std::array<int, 2> allele_idx =
                 match_panel_genotype(*parts.graph, first_site, orig_start, orig_end, chosen);
             const bool changes_length =
-                (chosen[0].size() != win_called[0].size())
-                || (chosen[1].size() != win_called[1].size());
+                (chosen[0].size() != inner_called[0].size())
+                || (chosen[1].size() != inner_called[1].size());
             if (allele_idx[0] >= 0 && allele_idx[1] >= 0 && changes_length) {
                 vector<int> gt = {allele_idx[0], allele_idx[1]};
                 if (!use_phased && gt[0] > gt[1]) {
@@ -2423,6 +2478,11 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
 
     LinearRepeatExt ext;
     bool use_ext = false;
+    size_t bound_start_flank = 0;
+    size_t bound_end_flank = 0;
+    const bool want_bound_flanks = !options.consensus.keep_homopolymer_lengths;
+    size_t* sf_ptr = want_bound_flanks ? &bound_start_flank : nullptr;
+    size_t* ef_ptr = want_bound_flanks ? &bound_end_flank : nullptr;
     vector<AlleleLikelihoodCalculator::SpanningRead> reads;
     if (allow_ext) {
         const unordered_set<nid_t>* bounds = snarl_bounds.empty() ? nullptr : &snarl_bounds;
@@ -2501,7 +2561,7 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
                                                         edit_sites_on, candidate_run, tmp_edits);
             if (placed_alike(snarls, candidate_run)
                 && (!blocked_by_edits || candidate_run.extended())) {
-                reads = fetch_spanning_with_ext(parts, snarls, run, ext);
+                reads = fetch_spanning_with_ext(parts, snarls, run, ext, sf_ptr, ef_ptr);
                 if (reads.size() >= options.reads_needed(clamp)) {
                     use_ext = true;
                     effective_run = std::move(candidate_run);
@@ -2510,7 +2570,9 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
         }
     }
     if (!use_ext) {
-        reads = fetch_spanning(parts, snarls, run);
+        bound_start_flank = 0;
+        bound_end_flank = 0;
+        reads = fetch_spanning(parts, snarls, run, sf_ptr, ef_ptr);
     }
     found.fetched = true;
     if (options.min_mapq > 0) {
@@ -2543,10 +2605,62 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
     }
 
     if (use_plegma_diploid) {
+        const handle_t win_start = use_ext ? ext.ext_start : orig_start;
+        const handle_t win_end = use_ext ? ext.ext_end : orig_end;
+        string bf_seq;
+        string ef_seq;
+        string plegma_called[2] = {win_called[0], win_called[1]};
+        if (bound_start_flank > 0 || bound_end_flank > 0) {
+            const string ws = parts.graph->get_sequence(win_start);
+            const string we = parts.graph->get_sequence(win_end);
+            if (bound_start_flank <= ws.size() && bound_end_flank <= we.size()) {
+                bf_seq = ws.substr(ws.size() - bound_start_flank, bound_start_flank);
+                ef_seq = we.substr(0, bound_end_flank);
+                for (char& ch : bf_seq) {
+                    ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                }
+                for (char& ch : ef_seq) {
+                    ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                }
+                plegma_called[0] = bf_seq + win_called[0] + ef_seq;
+                plegma_called[1] = bf_seq + win_called[1] + ef_seq;
+            } else {
+                bound_start_flank = 0;
+                bound_end_flank = 0;
+            }
+        }
+        optional<string> win_ref;
+        if (!options.consensus.keep_homopolymer_lengths
+            && parts.genotyper->calculator().hp_model() != nullptr) {
+            const optional<Traversal> ref_walk =
+                join_walks(snarls, run, [](const StagedSite& member) {
+                    return optional<int>(std::max(member.alleles.ref_allele, 0));
+                });
+            if (ref_walk && ref_walk->size() >= 2 && ref_walk->front() == orig_start
+                && ref_walk->back() == orig_end) {
+                string ref_bases;
+                for (const handle_t& node : *ref_walk) {
+                    ref_bases += parts.graph->get_sequence(node);
+                }
+                if (optional<string> orig_ref = bases_between(
+                        ref_bases, parts.graph->get_length(orig_start),
+                        parts.graph->get_length(orig_end))) {
+                    string wr = use_ext ? (ext.left_seq + *orig_ref + ext.right_seq)
+                                        : std::move(*orig_ref);
+                    if (bound_start_flank > 0 || bound_end_flank > 0) {
+                        wr = bf_seq + wr + ef_seq;
+                    }
+                    for (char& ch : wr) {
+                        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                    }
+                    win_ref = std::move(wr);
+                }
+            }
+        }
         run_plegma_diploid_consensus(parts, snarls, run, effective_run, orig_start, orig_end,
-                                     use_ext ? ext.ext_start : orig_start,
-                                     use_ext ? ext.ext_end : orig_end,
-                                     crosses, win_called, reads, found);
+                                     win_start, win_end, crosses, plegma_called, reads, found,
+                                     bound_start_flank, bound_end_flank, bf_seq, ef_seq,
+                                     win_ref);
     } else {
         const vector<int> strand_of = strands_of(parts, snarls, run, reads, crosses);
         const string fb = linear_flank_before(*parts.graph, orig_start, 64);

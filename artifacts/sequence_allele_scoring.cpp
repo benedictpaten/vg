@@ -312,10 +312,13 @@ vector<string> pure_allele_indel_diffs(const vector<string>& interiors) {
 /// `site.start` tail; otherwise forward from `site.end` head) along any path in `graph`
 /// yields at least `limit` consecutive periodic bases matching `indel_seq`.
 bool edge_has_long_repeat(const HandleGraph& graph, handle_t handle, const string& indel_seq,
-                          bool on_start, size_t limit) {
+                          bool on_start, size_t limit, size_t initial_matched) {
     const size_t k = indel_seq.size();
     if (k == 0 || limit == 0) {
         return false;
+    }
+    if (initial_matched >= limit) {
+        return true;
     }
     struct Frame {
         handle_t h;
@@ -323,7 +326,7 @@ bool edge_has_long_repeat(const HandleGraph& graph, handle_t handle, const strin
         size_t hops;
     };
     vector<Frame> stack;
-    stack.push_back({handle, 0, 0});
+    stack.push_back({handle, initial_matched, 0});
     size_t visited = 0;
     static constexpr size_t MAX_HOPS = 8;
     static constexpr size_t MAX_VISITED = 24;
@@ -375,8 +378,8 @@ bool edge_has_long_repeat(const HandleGraph& graph, handle_t handle, const strin
 /// snarl junction by `intervening` (uppercase) is a repeat-shifted copy of one of the site's
 /// pure allele indel differences.
 /// `on_start` is true for the tail of `site.start`, false for the head of `site.end`.
-bool boundary_indel_matches_site(const string& indel_seq, const string& intervening,
-                                 bool on_start, const vector<string>& allele_diffs) {
+static bool boundary_indel_is_periodic(const string& indel_seq, const string& intervening,
+                                       bool on_start) {
     const size_t k = indel_seq.size();
     if (k == 0) {
         return false;
@@ -395,6 +398,15 @@ bool boundary_indel_matches_site(const string& indel_seq, const string& interven
             }
         }
     }
+    return true;
+}
+
+bool boundary_indel_matches_site(const string& indel_seq, const string& intervening,
+                                 bool on_start, const vector<string>& allele_diffs) {
+    if (!boundary_indel_is_periodic(indel_seq, intervening, on_start)) {
+        return false;
+    }
+    const size_t k = indel_seq.size();
     // Must match the length AND (up to cyclic rotation) sequence of a pure allele indel diff.
     for (const string& diff : allele_diffs) {
         if (diff.size() == k && is_cyclic_rotation(indel_seq, diff)) {
@@ -404,9 +416,295 @@ bool boundary_indel_matches_site(const string& indel_seq, const string& interven
     return false;
 }
 
+static size_t min_inward_repeat(const vector<string>& interiors, const string& indel_seq,
+                                bool on_start) {
+    const size_t k = indel_seq.size();
+    if (k == 0 || interiors.empty()) {
+        return 0;
+    }
+    size_t min_rep = numeric_limits<size_t>::max();
+    for (const string& s : interiors) {
+        size_t rep = 0;
+        if (on_start) {
+            for (size_t i = 0; i < s.size(); ++i) {
+                const char b = (char)toupper((unsigned char)s[i]);
+                if (b != indel_seq[i % k]) {
+                    break;
+                }
+                ++rep;
+            }
+        } else {
+            for (size_t i = 0; i < s.size(); ++i) {
+                const char b = (char)toupper((unsigned char)s[s.size() - 1 - i]);
+                if (b != indel_seq[k - 1 - (i % k)]) {
+                    break;
+                }
+                ++rep;
+            }
+        }
+        min_rep = std::min(min_rep, rep);
+        if (min_rep == 0) {
+            return 0;
+        }
+    }
+    return min_rep == numeric_limits<size_t>::max() ? 0 : min_rep;
+}
+
+static void bump_flank_req(vector<size_t>& counts, size_t req) {
+    if (req == 0) {
+        return;
+    }
+    if (counts.size() <= req) {
+        counts.resize(req + 1, 0);
+    }
+    ++counts[req];
+}
+
+void BoundaryFlankScanner::init(const HandleGraph& g, handle_t s, handle_t e,
+                                const vector<string>& allele_interiors,
+                                bool match_site_alleles, bool require_anchor,
+                                bool check_inward_repeat) {
+    graph = &g;
+    start = s;
+    end = e;
+    interiors = &allele_interiors;
+    require_site_allele_match = match_site_alleles;
+    require_outer_anchor = require_anchor;
+    count_inward_repeat = check_inward_repeat;
+    start_req_counts.clear();
+    end_req_counts.clear();
+    if (require_site_allele_match) {
+        allele_diffs = pure_allele_indel_diffs(allele_interiors);
+        enabled = !allele_diffs.empty();
+    } else {
+        allele_diffs.clear();
+        enabled = true;
+    }
+    if (enabled) {
+        start_seq = g.get_sequence(s);
+        upper_inplace(start_seq);
+        end_seq = g.get_sequence(e);
+        upper_inplace(end_seq);
+        start_len = start_seq.size();
+        end_len = end_seq.size();
+    }
+}
+
+void BoundaryFlankScanner::observe_read(const Alignment& aln, const BoundaryReadStep& first,
+                                        const BoundaryReadStep& last) {
+    if (!active() || first.mapping == nullptr || last.mapping == nullptr) {
+        return;
+    }
+    const string& rseq = aln.sequence();
+
+    // Check tail of `site.start` (skip trailing pure insertions already handled by
+    // `SnarlBounds::bases_between`).
+    int64_t last_non_ins = first.mapping->edit_size() - 1;
+    while (last_non_ins >= 0
+           && first.mapping->edit((int)last_non_ins).from_length() == 0
+           && first.mapping->edit((int)last_non_ins).to_length() > 0) {
+        --last_non_ins;
+    }
+    size_t npos = (size_t)first.mapping->position().offset();
+    size_t rpos = first.read_offset;
+    size_t read_start_req = 0;
+    for (int64_t i = 0; i <= last_non_ins; ++i) {
+        const Edit& edit = first.mapping->edit((int)i);
+        const size_t fl = (size_t)edit.from_length();
+        const size_t tl = (size_t)edit.to_length();
+        if ((fl == 0) != (tl == 0) && npos + fl <= start_len
+            && (!require_outer_anchor || npos >= BOUNDARY_FLANK_PAD)) {
+            const size_t dist = start_len - (npos + fl);
+            if (dist <= MAX_EDGE_DIST) {
+                const string indel_seq =
+                    boundary_indel_seq(edit, rseq, start_seq, npos, rpos, fl, tl);
+                if (!indel_seq.empty()) {
+                    const string intervening = start_seq.substr(npos + fl, dist);
+                    const size_t rep_limit =
+                        indel_seq.size() == 1 ? 4 : std::max<size_t>(5, 2 * indel_seq.size() + 1);
+                    const size_t inward =
+                        count_inward_repeat ? min_inward_repeat(*interiors, indel_seq, true) : 0;
+                    const bool matches = require_site_allele_match
+                                             ? boundary_indel_matches_site(indel_seq, intervening,
+                                                                           true, allele_diffs)
+                                             : boundary_indel_is_periodic(indel_seq, intervening,
+                                                                          true);
+                    if (matches
+                        && !edge_has_long_repeat(*graph, start, indel_seq, true, rep_limit,
+                                                 inward)) {
+                        read_start_req = std::max(
+                            read_start_req,
+                            std::min(start_len, (start_len - npos) + BOUNDARY_FLANK_PAD));
+                    }
+                }
+            }
+        }
+        npos += fl;
+        rpos += tl;
+    }
+    bump_flank_req(start_req_counts, read_start_req);
+
+    // Check head of `site.end` (skip leading pure insertions already handled by
+    // `SnarlBounds::bases_between`).
+    npos = (size_t)last.mapping->position().offset();
+    rpos = last.read_offset;
+    bool past_leading_ins = (npos > 0);
+    size_t read_end_req = 0;
+    for (int64_t i = 0; i < last.mapping->edit_size(); ++i) {
+        const Edit& edit = last.mapping->edit((int)i);
+        const size_t fl = (size_t)edit.from_length();
+        const size_t tl = (size_t)edit.to_length();
+        if (!past_leading_ins && fl == 0 && tl > 0) {
+            rpos += tl;
+            continue;
+        }
+        past_leading_ins = true;
+        if ((fl == 0) != (tl == 0) && npos <= MAX_EDGE_DIST && npos + fl <= end_len
+            && (!require_outer_anchor || npos + fl + BOUNDARY_FLANK_PAD <= end_len)) {
+            const string indel_seq =
+                boundary_indel_seq(edit, rseq, end_seq, npos, rpos, fl, tl);
+            if (!indel_seq.empty()) {
+                const string intervening = end_seq.substr(0, npos);
+                const size_t rep_limit =
+                    indel_seq.size() == 1 ? 4 : std::max<size_t>(5, 2 * indel_seq.size() + 1);
+                const size_t inward =
+                    count_inward_repeat ? min_inward_repeat(*interiors, indel_seq, false) : 0;
+                const bool matches = require_site_allele_match
+                                         ? boundary_indel_matches_site(indel_seq, intervening,
+                                                                       false, allele_diffs)
+                                         : boundary_indel_is_periodic(indel_seq, intervening,
+                                                                      false);
+                if (matches
+                    && !edge_has_long_repeat(*graph, end, indel_seq, false, rep_limit, inward)) {
+                    read_end_req = std::max(
+                        read_end_req,
+                        std::min(end_len, npos + fl + BOUNDARY_FLANK_PAD));
+                }
+            }
+        }
+        npos += fl;
+        rpos += tl;
+    }
+    bump_flank_req(end_req_counts, read_end_req);
+}
+
+size_t BoundaryFlankScanner::needed_start_flank(size_t min_support) const {
+    return required_flank_support(start_req_counts, min_support);
+}
+
+size_t BoundaryFlankScanner::needed_end_flank(size_t min_support) const {
+    return required_flank_support(end_req_counts, min_support);
+}
+
+bool slice_read_with_flanks(const Alignment& aln, const BoundaryReadStep& first,
+                            const BoundaryReadStep& last,
+                            size_t start_len, size_t need_start_flank, size_t need_end_flank,
+                            size_t& out_from, size_t& out_to) {
+    const string& seq = aln.sequence();
+    if (need_start_flank == 0) {
+        out_from = first.read_offset + first.read_length;
+        for (int64_t i = first.mapping->edit_size() - 1; i >= 0; --i) {
+            const Edit& ed = first.mapping->edit((int)i);
+            if (ed.from_length() != 0 || ed.to_length() <= 0) {
+                break;
+            }
+            out_from -= (size_t)ed.to_length();
+        }
+    } else {
+        const size_t start_split = start_len - need_start_flank;
+        size_t npos = (size_t)first.mapping->position().offset();
+        size_t rpos = first.read_offset;
+        if (npos > start_split) {
+            return false;
+        }
+        bool found_split = false;
+        for (int64_t i = 0; i < first.mapping->edit_size(); ++i) {
+            const Edit& ed = first.mapping->edit((int)i);
+            const size_t fl = (size_t)ed.from_length();
+            const size_t tl = (size_t)ed.to_length();
+            if (rpos + tl > seq.size()) {
+                return false;
+            }
+            if (npos >= start_split) {
+                out_from = rpos;
+                found_split = true;
+                break;
+            }
+            if (npos + fl <= start_split) {
+                rpos += tl;
+                npos += fl;
+            } else if (fl == tl) {
+                out_from = rpos + (start_split - npos);
+                found_split = true;
+                break;
+            } else {
+                return false;
+            }
+        }
+        if (!found_split) {
+            if (npos < start_split) {
+                return false;
+            }
+            out_from = rpos;
+        }
+    }
+    if (need_end_flank == 0) {
+        out_to = last.read_offset;
+        for (int64_t i = 0; i < last.mapping->edit_size(); ++i) {
+            const Edit& ed = last.mapping->edit((int)i);
+            if (ed.from_length() != 0 || ed.to_length() <= 0) {
+                break;
+            }
+            out_to += (size_t)ed.to_length();
+        }
+    } else {
+        size_t npos = (size_t)last.mapping->position().offset();
+        size_t rpos = last.read_offset;
+        if (npos > 0) {
+            return false;
+        }
+        bool found_split = false;
+        for (int64_t i = 0; i < last.mapping->edit_size(); ++i) {
+            const Edit& ed = last.mapping->edit((int)i);
+            const size_t fl = (size_t)ed.from_length();
+            const size_t tl = (size_t)ed.to_length();
+            if (rpos + tl > seq.size()) {
+                return false;
+            }
+            if (npos < need_end_flank) {
+                if (npos + fl <= need_end_flank) {
+                    rpos += tl;
+                    npos += fl;
+                    continue;
+                }
+                if (fl == tl) {
+                    out_to = rpos + (need_end_flank - npos);
+                    found_split = true;
+                    break;
+                }
+                return false;
+            }
+            if (npos == need_end_flank && fl == 0 && tl > 0) {
+                rpos += tl;
+                continue;
+            }
+            out_to = rpos;
+            found_split = true;
+            break;
+        }
+        if (!found_split) {
+            if (npos < need_end_flank) {
+                return false;
+            }
+            out_to = rpos;
+        }
+    }
+    return out_from <= out_to && out_to <= seq.size();
+}
+
 
 bool GraphAlignedAlleleLikelihoodCalculator::SnarlBounds::spanned_by(
-    const vector<ReadStep>& read_steps) const {
+    const vector<GraphAlignedAlleleLikelihoodCalculator::ReadStep>& read_steps) const {
     if (read_steps.size() < 2 || read_steps.front().node_id != start
         || read_steps.front().backward != start_backward || read_steps.back().node_id != end
         || read_steps.back().backward != end_backward) {
@@ -443,7 +741,7 @@ void GraphAlignedAlleleLikelihoodCalculator::SequenceAlleles::fill_unaligned(
 
 optional<GraphAlignedAlleleLikelihoodCalculator::SpannedBases>
 GraphAlignedAlleleLikelihoodCalculator::spanned_bases(
-    const Alignment& aln, const vector<ReadStep>& read_steps,
+    const Alignment& aln, const vector<GraphAlignedAlleleLikelihoodCalculator::ReadStep>& read_steps,
     const EditAlignmentScorer& read_scorer, int read_strand,
     size_t start_len, size_t start_flank, size_t end_flank) const {
     const ReadStep& first = read_steps.front();

@@ -276,6 +276,21 @@ public:
         return {};
     }
 
+    /// Variant of `spanning_reads` that also preserves boundary-shifted short indels inside
+    /// `site.start`/`site.end` by returning the widened tail/head flank lengths in
+    /// `start_flank_out` and `end_flank_out` when requested.
+    virtual vector<SpanningRead> spanning_reads(const MaterializedSite& site,
+                                                size_t* start_flank_out,
+                                                size_t* end_flank_out) const {
+        if (start_flank_out != nullptr) {
+            *start_flank_out = 0;
+        }
+        if (end_flank_out != nullptr) {
+            *end_flank_out = 0;
+        }
+        return spanning_reads(site);
+    }
+
     /// One read's measured full homopolymer length at a `GraphHomopolymerSite`.
     struct HpReadObs {
         string name;
@@ -422,6 +437,10 @@ public:
                                   int region_ploidy) override;
 
     vector<SpanningRead> spanning_reads(const MaterializedSite& site) const override;
+
+    vector<SpanningRead> spanning_reads(const MaterializedSite& site,
+                                        size_t* start_flank_out,
+                                        size_t* end_flank_out) const override;
 
     vector<HpReadObs> homopolymer_observations(
         const MaterializedSite& site, const GraphHomopolymerSite& hp_site) const override;

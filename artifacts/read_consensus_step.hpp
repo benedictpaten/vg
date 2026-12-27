@@ -310,11 +310,15 @@ private:
                                       handle_t win_start, handle_t win_end,
                                       const bool (&crosses)[2], const string (&win_called)[2],
                                       vector<AlleleLikelihoodCalculator::SpanningRead>& reads,
-                                      RunFinding& found) const;
+                                      RunFinding& found, size_t bound_start_flank = 0,
+                                      size_t bound_end_flank = 0, const string& bf_seq = {},
+                                      const string& ef_seq = {},
+                                      const optional<string>& win_ref = std::nullopt) const;
 
     /// Return the reads that span `run` from its first bound to its last.
     vector<AlleleLikelihoodCalculator::SpanningRead> fetch_spanning(
-        const Parts& parts, const vector<StagedSite*>& snarls, const Run& run) const;
+        const Parts& parts, const vector<StagedSite*>& snarls, const Run& run,
+        size_t* start_flank_out = nullptr, size_t* end_flank_out = nullptr) const;
 
     /// Return the strand of each of `reads`, or -1 where the read strand table gives none.
     vector<int> strands_of(const Parts& parts, const vector<StagedSite*>& snarls, const Run& run,
