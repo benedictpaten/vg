@@ -301,6 +301,10 @@ private:
     /// Find where the strands' flanks are on the pieces, or on contigs that hold an end of one.
     void find_flanks();
 
+    /// Return which pieces a path that starts on a piece of `from` (`side` 0) goes on to, or a path
+    /// that stops on one (`side` 1) comes from.
+    vector<char> led_to_from(const vector<FlankFit>& from, int side) const;
+
     /// Return where the end of `flank` at the unit is on `target`, where `hit` aligns the two up to
     /// near it. `side` is 0 for a flank before the unit and 1 for one after it.
     static size_t bound_on(const string& target, const string& flank, const PathHit& hit, int side);
@@ -451,6 +455,31 @@ size_t UnitTracer::bound_on(const string& target, const string& flank, const Pat
     return side == 0 ? hit.target_to + further : hit.target_from - further;
 }
 
+vector<char> UnitTracer::led_to_from(const vector<FlankFit>& from, int side) const {
+    vector<vector<size_t>> next(pieces.size());
+    for (size_t x = 0; x < pieces.size(); ++x) {
+        for (const Step& step : steps[x]) {
+            side == 0 ? next[x].push_back(step.to) : next[step.to].push_back(x);
+        }
+    }
+    vector<char> reached(pieces.size(), 0);
+    vector<size_t> open;
+    for (const FlankFit& fit : from) {
+        open.push_back(fit.piece);
+    }
+    while (!open.empty()) {
+        const size_t piece = open.back();
+        open.pop_back();
+        for (const size_t to : next[piece]) {
+            if (!reached[to]) {
+                reached[to] = 1;
+                open.push_back(to);
+            }
+        }
+    }
+    return reached;
+}
+
 void UnitTracer::find_flanks() {
     // The pieces and then the contigs, which `FlankFit::piece` counts on through here.
     vector<NamedBases> targets = pieces;
@@ -508,8 +537,9 @@ void UnitTracer::find_flanks() {
                     *known = fit;
                 }
             };
-            const vector<FlankFit>& near = found[0][strand][side];
-            for (FlankFit fit : near) {
+            // The flank on contigs, for the pieces that no piece holding it leads to.
+            vector<FlankFit> on_contig;
+            for (FlankFit fit : found[0][strand][side]) {
                 const FlankFit* to_own = cheapest_on(found[1][strand][side], fit.piece);
                 const FlankFit* to_other = cheapest_on(found[1][1 - strand][side], fit.piece);
                 if (to_own && to_other) {
@@ -517,14 +547,18 @@ void UnitTracer::find_flanks() {
                 }
                 if (fit.piece < pieces.size()) {
                     add(fit);
-                    continue;
+                } else {
+                    on_contig.push_back(fit);
                 }
+            }
+            const vector<char> led_to = led_to_from(fits[strand][side], side);
+            for (const FlankFit& fit : on_contig) {
                 // The contig goes on from the flank to each piece whose near end it holds.
                 const size_t contig = fit.piece - pieces.size();
                 for (const auto& [at, beyond, differences, piece] : on_contigs[contig][1 - side]) {
                     const size_t from = side == 0 ? fit.at : at;
                     const size_t to = side == 0 ? at : fit.at;
-                    if (from <= to && to - from <= options.max_bridge) {
+                    if (!led_to[piece] && from <= to && to - from <= options.max_bridge) {
                         add(FlankFit{.piece = piece, .cost = fit.cost + (double)differences + 1.0,
                                      .at = side == 0 ? beyond : pieces[piece].second.size() - beyond,
                                      .contig = contig, .contig_from = from, .contig_to = to});

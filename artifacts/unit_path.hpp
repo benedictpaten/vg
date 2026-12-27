@@ -138,7 +138,8 @@ struct UnitPaths {
  *   how many more differences the piece has to the whole of this strand's flank than to that of the
  *   other's. Where a contig holds the end of the flank and, further on, the near end of a piece, it
  *   bridges the two as it does two pieces, at the cost of the flank's fit to the contig, the
- *   differences of the piece's end to it, and 1. Such a bridge is never next to another bridge.
+ *   differences of the piece's end to it, and 1. Such a bridge is never next to another bridge,
+ *   and is made only to a piece that no piece holding the flank leads to.
  *
  * The two strands' paths are taken together: the pair that costs least in all, counting
  * `UnitPathOptions::shared_base` for each base of a piece that both take, and the differences in

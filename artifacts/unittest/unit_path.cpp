@@ -190,6 +190,18 @@ TEST_CASE("The alleles of a unit are the best pair of paths through its pieces",
         REQUIRE(stop.alleles[0]->provenance[1].from == 70'000);
         REQUIRE(stop.alleles[0]->provenance[1].to == alleles[0].size());
     }
+    SECTION("Not to one that a piece holding the flank leads to") {
+        // The contig leaves out 20 kb between the two. The pieces differ where they overlap, so
+        // that the contig would cost less.
+        const string first = strands[0].substr(0, 80'000);
+        const UnitPaths paths = trace({{"a", strands[1]},
+                                       {"b", first.substr(0, 60'000) + sequences.changed(first.substr(60'000), 1'000)},
+                                       {"c", strands[0].substr(65'000)}},
+                                      {{"h", first.substr(0, 45'000) + strands[0].substr(65'000)}});
+        REQUIRE(paths.declined.empty());
+        REQUIRE(paths.alleles[0]->contigs == vector<string>{"b+", "c+"});
+        REQUIRE(paths.alleles[0]->bases.size() == alleles[0].size());
+    }
     SECTION("Not to a piece that another contig takes on from there") {
         const vector<NamedBases> pieces{{"a", strands[1]}, {"b", strands[0].substr(50'000, 30'000)},
                                         {"c", strands[0].substr(90'000)}};
