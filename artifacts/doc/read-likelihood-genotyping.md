@@ -1478,6 +1478,13 @@ kind. A stretch is placed on its contig as a record is. The kinds are:
   `dropped` (no strand's allele was kept), `realign_failed` (the reads could not be aligned to the
   alleles kept), `not_made` (the site could not be made with them), or `not_called` (the site was
   made with them, and no strand is written with one).
+- `unit-path`: a run of sites across the copies of a repeat, assembled as one site whose alleles are
+  the best pair of paths through the assembly's unitigs. Detail
+  `result=R;margin=M;worst=W;unused=U`: `taken`, `dropped` (neither allele has a large indel) or why
+  the scaffolder had it instead (`nopath`, `one-path`, `not_one_site`, `not_assembled`,
+  `not_aligned`, `not_made`); how much more the best pair with other unitigs costs and the cost of
+  the pair's dearest step, both in differences; and the share of the assembled sequence in neither
+  allele. A small margin or a dear step says that the alleles are less sure.
 
 The `fill` rows are those `INFO/FB` is read from.
 

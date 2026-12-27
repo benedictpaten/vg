@@ -55,7 +55,9 @@ enum class MarkKind {
     /// An output haplotype's allele at the site is a rebuilt allele that holds fill.
     fill,
     /// The site's reads were assembled and the result is not used.
-    assembly_dropped
+    assembly_dropped,
+    /// A site or run sought in the contig graph of its assembly, with what its paths gave.
+    unit_path
 };
 
 /// Return the name of `kind` as the regions file writes it.
@@ -73,13 +75,15 @@ struct RegionMark {
     /// `haplotype=`), and the fill of its allele.
     int strand = -1;
     AlleleFill fill;
-    /// Of an `assembly_dropped` mark: why the assembly is not used.
+    /// Of an `assembly_dropped` mark: why the assembly is not used. Of a `unit_path` mark: the whole
+    /// detail column.
     string reason;
 
     /**
      * Return the mark's detail column: `.` for `nopanel`;
      * `haplotype=H;length=L;fill=F;stretches=A-B,...` for `fill`, the stretches as 0-based
-     * half-open offsets in the allele; `reason=R` for `assembly_dropped`.
+     * half-open offsets in the allele; `reason=R` for `assembly_dropped`;
+     * `reason` as it is for `unit_path`.
      */
     string detail() const;
 };

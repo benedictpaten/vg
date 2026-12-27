@@ -50,6 +50,10 @@ vector<pair<uint32_t, uint32_t>> chained_matches(const string& first, const stri
 vector<AlignmentRun> align_through_anchors(const string& first, const string& second,
                                            const StringAlignerParams& aligner);
 
+/// Return the alignment of all of `first` to all of `second` that an allele is placed by:
+/// `align_through_anchors` with the placement aligner, its gaps moved left.
+vector<AlignmentRun> align_anchored(const string& first, const string& second);
+
 /**
  * Place `allele`, the bases a new allele has between a site's two bounds, on `walk`, the walk
  * a strand is called with across the site.

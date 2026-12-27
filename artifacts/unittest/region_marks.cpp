@@ -98,6 +98,8 @@ TEST_CASE("The regions file is sorted by path, start and kind, whatever order th
          .fill = {.length = 10, .stretches = {{2, 4}}}},
         {.path = "chr1", .start = 50, .end = 90, .kind = MarkKind::fill, .strand = 0,
          .fill = {.length = 12, .stretches = {{0, 1}}}},
+        {.path = "chr1", .start = 60, .end = 95, .kind = MarkKind::unit_path,
+         .reason = "result=taken;margin=9.0;worst=1.0;unused=0.100"},
         {.path = "chr1", .start = 50, .end = 90, .kind = MarkKind::assembly_dropped,
          .reason = "not_called"},
         {.path = "chr1", .start = 10, .end = 20, .kind = MarkKind::nopanel}};
@@ -106,6 +108,7 @@ TEST_CASE("The regions file is sorted by path, start and kind, whatever order th
                             "chr1\t50\t90\tassembly-dropped\treason=not_called\n"
                             "chr1\t50\t90\tfill\thaplotype=0;length=12;fill=1;stretches=0-1\n"
                             "chr1\t50\t90\tfill\thaplotype=1;length=10;fill=2;stretches=2-4\n"
+                            "chr1\t60\t95\tunit-path\tresult=taken;margin=9.0;worst=1.0;unused=0.100\n"
                             "chr2\t5\t9\tnopanel\t.\n";
     std::stringstream written;
     write_marks(written, marks);

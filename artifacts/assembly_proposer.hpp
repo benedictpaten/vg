@@ -26,10 +26,12 @@
 #include "allele_splicer.hpp"
 #include "assembly_job_dispatcher.hpp"
 #include "contig_scaffold.hpp"
-#include "copy_deficit.hpp"
 #include "external_program.hpp"
 #include "proposal_parts.hpp"
+#include "read_consensus.hpp"
 #include "region_marks.hpp"
+#include "repeat_units.hpp"
+#include "unit_path.hpp"
 
 namespace vg::multipass {
 
@@ -51,6 +53,8 @@ public:
     struct Contigs {
         /// Of an assembly of all of a unit's reads, the contigs of each of its two haplotypes.
         array<vector<pair<string, string>>, 2> haplotypes;
+        /// And its unitigs, where the assembler gives them. A repeat unit needs them.
+        UnitigGraph unitigs;
         /// Of an assembly of one strand's reads, its primary contigs.
         vector<pair<string, string>> primary;
         /// Empty where the assembler ran, and otherwise what went wrong.
@@ -180,6 +184,14 @@ unordered_set<nid_t> unit_read_nodes(const HandleGraph& graph,
 string reference_stretch(const PathPositionHandleGraph& graph, path_handle_t path,
                          const unordered_set<nid_t>& nodes);
 
+/// What builds the alleles of an assembled unit from its contigs.
+enum class AlleleBuilder {
+    /// Paths through the contig graph (`trace_unit`), and the scaffolder where there is no pair.
+    graph,
+    /// The scaffolder alone (`scaffold_alleles`).
+    scaffold
+};
+
 /// The settings of the assembly proposer.
 struct AssemblyOptions {
     /// Whether the proposer runs.
@@ -201,6 +213,8 @@ struct AssemblyOptions {
     /// site is then called as its kept allele, or as what it was called as where it keeps none,
     /// rather than by its reads' scores.
     bool no_realign = false;
+    /// What builds an assembled unit's alleles.
+    AlleleBuilder builder = AlleleBuilder::graph;
     /// Whether a unit's reads are only those on its strands' windows: the nodes each strand's
     /// called walk takes across its sites, and the reference path's between and beside them. By
     /// default a unit also takes the reads on every node of its sites (`unit_read_nodes`),
@@ -221,9 +235,13 @@ struct AssemblyOptions {
     bool auto_pool = true;
     double pool_link_fraction = 0.05;
     int64_t pool_distance = 5'000'000;
-    /// Which stretches of a chain are assembled as one site because their reads cover fewer
-    /// copies than are called (`copy_stretches`, `copy_runs`).
-    CopyDeficitOptions copy_deficit;
+    /// Which stretches of a chain are assembled as one site because they hold copies of a repeat
+    /// that the reads cannot tell apart (`repeat_units`).
+    RepeatUnitOptions repeat_units;
+    /// The alleles of a repeat unit take the length their strand is called with of a run of one base
+    /// of this many bases or more (`ReadConsensusParams::homopolymer_min_run`), as read consensus's
+    /// do, since their sites do not go to it. 0 leaves the assembler's lengths.
+    size_t homopolymer_min_run = ReadConsensusParams().homopolymer_min_run;
     /// The assembler of each unit's reads.
     shared_ptr<const ReadAssembler> assembler = make_shared<HifiasmAssembler>();
     /// How many times the sample's reads cover the two copies of a diploid region, together. Each
@@ -286,6 +304,16 @@ struct AssemblyCounts {
     size_t merged = 0;
     size_t run_sites = 0;
     size_t between = 0;
+    /// Sites and runs whose alleles are paths through the contig graph (`trace_unit`), and those
+    /// left to the scaffolder, by why: `strands_apart` (each strand's reads assembled apart),
+    /// `one_strand` (a strand does not cross it), `not_aligned`, `UnitPaths::declined`, `refused`
+    /// (an allele could not be placed) or `not_made` (nor the run's site made). And those of the
+    /// first whose strands both take one path.
+    size_t traced = 0;
+    size_t one_path = 0;
+    map<string, size_t> untraced;
+    /// The long runs of one base in the alleles of those, by where their lengths come from.
+    RunLengthCounts run_lengths;
     /// Units of two or more selected sites left to their sites, by why (`SpanRefusal`).
     array<size_t, 8> apart{};
     /// Sites or runs whose bounds the scaffolder moved, made one site across the grown run, and
@@ -310,11 +338,23 @@ struct AssemblyCounts {
     /// Each selected site whose unit was assembled and which is not made again with an assembled
     /// allele, as an `assembly_dropped` mark, with why: `refused` (no strand's allele placed),
     /// `dropped` (no strand's allele kept), `realign_failed` (the reads could not be aligned to
-    /// those kept) or `not_made` (the site could not be made with them).
+    /// those kept) or `not_made` (the site could not be made with them). And each site or run whose
+    /// alleles were sought in the contig graph, as a `unit_path` mark, with the margin, worst step
+    /// and unused share of its paths (`UnitPaths`) and their result: `taken`, `one-path` where both strands take the same one, or why it was left to
+    /// the scaffolder (`untraced`).
     vector<RegionMark> unused;
 
     /// Add `other`'s counts to these, and its unit lines after these'.
     AssemblyCounts& operator+=(const AssemblyCounts& other);
+};
+
+/// A run of a chain's top-level sites to assemble as one site (`repeat_units`).
+struct RepeatRun {
+    /// Some of its sites in the order of the chain: the first and the last that a strand crosses,
+    /// and enough between them for the windows of neighbours to share nodes.
+    vector<StagedSite*> members;
+    /// All of its sites.
+    unordered_set<const StagedSite*> sites;
 };
 
 /// Why the selected sites of a unit are not made one site across their run.
@@ -615,11 +655,15 @@ void walk_on(const PathPositionHandleGraph& graph, const AlleleSplicer& splicer,
  * have thus counts as well as one that has to leave the graph for it. The selected sites whose
  * read windows (below) share a node are one unit, assembled once.
  *
- * No read shows a rearrangement whose breakpoints are in repeats longer than it, at any site. What
- * shows it is that a stretch of the chain has reads for fewer copies than are called there. The
- * run of sites across such a stretch, with the homologous stretches its missing reads are at, is a
- * unit whatever its reads' alignments show (`copy_deficit_runs`), and read consensus could take
- * most of its sites.
+ * No read shows a rearrangement whose breakpoints are in repeats longer than it, at any site. So the
+ * run of sites across the copies of a repeat that the reads cannot tell apart is a unit whatever its
+ * reads' alignments show (`repeat_runs`).
+ *
+ * ## The alleles of an assembled unit
+ *
+ * They are the two strands' paths through the contig graph of the assembly, from flank to flank
+ * (`trace_unit`). Where there is no pair of paths, or under `AlleleBuilder::scaffold`, they are what
+ * the scaffolder lays along the strands' guides (`scaffold_alleles`).
  *
  * ## A unit of several sites
  *
@@ -735,24 +779,17 @@ public:
      *
      * @param top_level The top-level sites with a phase and a call, whose strand walks make up
      * the strands' whole walks. `sites` are among them, in their order.
-     * @param together Sites of `sites` that are selected whatever their reads show, and are one unit
-     * for each run (`copy_deficit_runs`). Such a unit is not pooled by its reads' secondary
-     * records.
+     * @param repeats The repeat runs, whose members are among `sites`. Each is one unit, whatever
+     * its reads show, with the selected sites inside it and no others.
      */
     Selection select(const Parts& parts, const AlleleSplicer& splicer,
                      const vector<StagedSite*>& top_level, const vector<StagedSite*>& sites,
-                     const vector<vector<StagedSite*>>& together = {});
+                     const vector<RepeatRun>& repeats = {});
 
-    /**
-     * Find the runs of the chains of `top_level`, the top-level sites with a phase and a call, to
-     * assemble as one site because their reads cover fewer copies than are called
-     * (`copy_deficit.hpp`).
-     *
-     * @return For each run, some of its sites in the order of the chain: the first, the last, and
-     * enough between them for the windows of neighbours to share nodes.
-     */
-    vector<vector<StagedSite*>> copy_deficit_runs(const Parts& parts, const AlleleSplicer& splicer,
-                                                  const vector<StagedSite*>& top_level) const;
+    /// Find the runs of the chains of `top_level`, the top-level sites with a phase and a call, that
+    /// hold copies of a repeat, to assemble each as one site (`repeat_units`).
+    vector<RepeatRun> repeat_runs(const Parts& parts, const AlleleSplicer& splicer,
+                                  const vector<StagedSite*>& top_level) const;
 
     /**
      * Assemble the units of `selection`, made by `select` from `sites`, and propose the alleles
@@ -864,13 +901,15 @@ private:
     /// Propose the alleles `built` scaffolded for `span`, of `unit`, as one site across its run,
     /// made by `build`, and add its proposals to `proposed`, what it did to `counts` and its
     /// report lines to `report`. Return nothing where it is made, and otherwise why it is not,
-    /// its strands left uncounted.
+    /// its strands left uncounted. Where `refused` is given, it is set to whether a strand's allele
+    /// could not be placed.
     optional<SpanRefusal> file_run(const Parts& parts, Unit& unit, const Span& span,
                                    const ScaffoldResult& built,
                                    vector<SiteProposals>& proposed,
                                    const function<void(SiteProposals&)>& build,
                                    AssemblyCounts& counts, ostream& report,
-                                   const RealignRunner& run_tasks) const;
+                                   const RealignRunner& run_tasks,
+                                   bool* refused = nullptr) const;
 
     /// Where the scaffolder moved a bound of `done`, a site or run of `unit` whose first and last
     /// sites have the windows `head_windows` and `tail_windows` and whose sites have `windows`,
@@ -945,6 +984,24 @@ private:
                 ostream& report,
                 const RealignRunner& run_tasks) const;
 
+    /// Return the bases a strand is called as across `window`, between its bounds, with an N for each
+    /// base of a node where the call says nothing of the strand: one of a site with no call, whose
+    /// record key is in `crossed`, which the walk crosses as the reference path does, or one with an
+    /// unphased change.
+    string surely_called(const Parts& parts, const Selected& selected,
+                         const unordered_set<size_t>& crossed, const Window& window) const;
+
+    /// Return the alleles that the paths through the contig graph of `unit`'s assembly give the site
+    /// or run `label` of the top-level sites `members` with `windows` (`trace_unit`), their long runs
+    /// of one base as called (`keep_called_run_lengths`), or nothing where there is no pair of paths.
+    /// `contigs` are the unit's haplotype contigs, and `crossed` the sites with no call the run
+    /// crosses. Mark it with how good the paths are, and count and report what was made of it.
+    optional<Scaffolding> trace(const Parts& parts, const Selected& selected, const Unit& unit,
+                                const vector<ScaffoldContig>& contigs, const string& label,
+                                const vector<size_t>& members, const unordered_set<size_t>& crossed,
+                                const array<optional<Window>, 2>& windows, AssemblyCounts& counts,
+                                ostream& report) const;
+
     /// Place each strand's allele of `built` on its called walk in `both`, from `start` to
     /// `end`, keep those `strands_to_propose` keeps, align the reads scored at `scored` to them
     /// in runs of giraffe that `run_tasks` runs, and return them as proposals for `record_key`.
@@ -965,9 +1022,9 @@ private:
                                            string* why_none = nullptr,
                                            array<bool, 2>* refused = nullptr) const;
 
-    /// Add to `counts.unused` the mark of `site`, whose assembly is not used, for `reason`.
-    void mark_unused(const Parts& parts, const StagedSite& site, const string& reason,
-                     AssemblyCounts& counts) const;
+    /// Add to `counts.unused` a mark of `kind` over the sites from `first` to `last`, with `reason`.
+    void mark(const Parts& parts, const StagedSite& first, const StagedSite& last, MarkKind kind,
+              const string& reason, AssemblyCounts& counts) const;
 
     /// Return the records of the reads that can be scored at the sites `scored`, made one site,
     /// against an allele aligned to with flanks from `windows`: every record on the nodes either

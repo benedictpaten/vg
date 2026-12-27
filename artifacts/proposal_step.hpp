@@ -113,12 +113,12 @@ public:
         /// The top-level sites with a phase and a call, where assembly is on, in the order of
         /// `phased`.
         vector<StagedSite*> top_level;
-        /// The top-level sites read consensus cannot take, and those of `runs`, which assembly is
+        /// The top-level sites read consensus cannot take, and the members of `runs`, which assembly is
         /// given, in the order of `phased`.
         vector<StagedSite*> candidates;
-        /// The sites, among the candidates, of each run that assembly is to make one site because
-        /// its reads cover fewer copies than are called (`AssemblyProposer::copy_deficit_runs`).
-        vector<vector<StagedSite*>> runs;
+        /// The runs assembly is to make one site each because they hold copies of a repeat
+        /// (`AssemblyProposer::repeat_runs`).
+        vector<RepeatRun> runs;
         /// The place of each snarl of `phased`.
         unordered_map<const StagedSite*, size_t> order;
     };

@@ -476,6 +476,11 @@ void help_call(char** argv) {
          << "                            runs that align reads to assembled alleles;" << endl
          << "                            0 for no cap ["
          << multipass::AssemblyOptions().chain_predecessors << "]" << endl
+         << "      --assemble-builder B  what builds an assembled snarl's alleles from its" << endl
+         << "                            contigs: 'graph' for two paths through a graph of" << endl
+         << "                            the contigs, from flank to flank, and the" << endl
+         << "                            scaffolder where there are none, or 'scaffold'" << endl
+         << "                            for the scaffolder alone [graph]" << endl
          << "      --assemble-no-realign" << endl
          << "                            do not align reads to assembled alleles (no" << endl
          << "                            giraffe runs): each strand of an assembled site" << endl
@@ -653,7 +658,9 @@ void help_call(char** argv) {
          << "                            lists it), fill (one row per haplotype whose" << endl
          << "                            assembled allele keeps called bases where no" << endl
          << "                            contig is placed), assembly-dropped (a site whose" << endl
-         << "                            assembly is not used, with why)" << endl
+         << "                            assembly is not used, with why), unit-path (a" << endl
+         << "                            site across the copies of a repeat, with how sure" << endl
+         << "                            its assembled alleles are)" << endl
          << "  quality reporting (does not change genotypes):" << endl
          << "      --no-share-quality    do not scale GQ by the fraction of reads the" << endl
          << "                            called genotype explains (GQI is never scaled)" << endl
@@ -843,6 +850,7 @@ constexpr int OPT_MARKS_OUT = 1141;
 constexpr int OPT_BASE_COVERAGE = 1142;
 constexpr int OPT_ASSEMBLE_CHAIN_PREDECESSORS = 1143;
 constexpr int OPT_ASSEMBLE_NO_REALIGN = 1144;
+constexpr int OPT_ASSEMBLE_BUILDER = 1162;
 // Not in the help: for comparing read selection only.
 constexpr int OPT_ASSEMBLE_WALK_READS = 1145;
 // Not in the help: for comparing the scaffolder's rules only.
@@ -1042,6 +1050,7 @@ static map<string, OptionGroup> call_option_groups() {
             {"assemble-keep", required_argument, nullptr, OPT_ASSEMBLE_KEEP},
             {"assemble-per-strand", no_argument, nullptr, OPT_ASSEMBLE_PER_STRAND},
             {"assemble-chain-predecessors", required_argument, nullptr, OPT_ASSEMBLE_CHAIN_PREDECESSORS},
+            {"assemble-builder", required_argument, nullptr, OPT_ASSEMBLE_BUILDER},
             {"assemble-no-realign", no_argument, nullptr, OPT_ASSEMBLE_NO_REALIGN},
             {"assemble-walk-reads", no_argument, nullptr, OPT_ASSEMBLE_WALK_READS},
             {"assemble-no-partition", no_argument, nullptr, OPT_ASSEMBLE_NO_PARTITION},
@@ -1325,6 +1334,15 @@ static void apply_call_option(CallOptions& opts, int c, const char* optarg,
     }
     case OPT_ASSEMBLE_CHAIN_PREDECESSORS:
         opts.assembly.chain_predecessors = std::stoul(optarg);
+        break;
+    case OPT_ASSEMBLE_BUILDER:
+        if (strcmp(optarg, "graph") == 0) {
+            opts.assembly.builder = multipass::AlleleBuilder::graph;
+        } else if (strcmp(optarg, "scaffold") == 0) {
+            opts.assembly.builder = multipass::AlleleBuilder::scaffold;
+        } else {
+            logger.error() << "--assemble-builder must be graph or scaffold, not " << optarg << endl;
+        }
         break;
     case OPT_ASSEMBLE_NO_REALIGN:
         opts.assembly.no_realign = true;
@@ -2696,6 +2714,10 @@ static void resolve_phasing_settings(CallOptions& opts, const gbwt::GBWT* gbwt_i
         if (const optional<string> missing = opts.assembly.assembler->missing()) {
             logger.error() << "--assemble-alleles cannot find " << *missing << endl;
         }
+        if (!find_program(multipass::PATH_ALIGNER_PROGRAM)) {
+            logger.error() << "--assemble-alleles cannot find " << multipass::PATH_ALIGNER_PROGRAM
+                           << " on PATH" << endl;
+        }
     }
     if (opts.nested_calling && opts.linkage_weight <= 0.0) {
         turn_off_nested_calling(opts, "the linkage model, which needs haplotype enumeration "
@@ -3426,6 +3448,9 @@ int main_call(int argc, char** argv) {
             }
         }
     }
+    opts.assembly.homopolymer_min_run =
+        opts.read_consensus.consensus.keep_homopolymer_lengths
+            ? opts.read_consensus.consensus.homopolymer_min_run : 0;
     // Only a run with --read-likelihood has a MultiPassCaller.
     resolve_call_settings(opts, opts.read_likelihood ? &multipass_settings : nullptr);
     if (!opts.gaf_output) {

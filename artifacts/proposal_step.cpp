@@ -376,10 +376,10 @@ ProposalStep::Dispatched ProposalStep::dispatch(const Parts& parts, const Allele
         }
         dispatched.top_level.push_back(site);
     }
-    dispatched.runs = assembly.copy_deficit_runs(parts, splicer, dispatched.top_level);
+    dispatched.runs = assembly.repeat_runs(parts, splicer, dispatched.top_level);
     unordered_set<const StagedSite*> in_run;
-    for (const vector<StagedSite*>& run : dispatched.runs) {
-        in_run.insert(run.begin(), run.end());
+    for (const RepeatRun& run : dispatched.runs) {
+        in_run.insert(run.members.begin(), run.members.end());
     }
     for (StagedSite* site : dispatched.top_level) {
         if (in_run.contains(site) || !consensus.spanned(parts, splicer, *site)) {
@@ -565,6 +565,21 @@ void ProposalStep::report_assembly(ostream& out, const AssemblyCounts& proposed)
         << " sites whose reads could not be aligned, " << counted.assembled_filed
         << " sites filed again, " << counted.assembled_called
         << " of them called with an assembled allele" << endl;
+    if (proposed.traced > 0 || !proposed.untraced.empty()) {
+        size_t untraced = 0;
+        string why;
+        for (const auto& [reason, times] : proposed.untraced) {
+            untraced += times;
+            why += (why.empty() ? " (" : ", ") + reason + " " + std::to_string(times);
+        }
+        out << "[vg call] assembly: " << proposed.traced + untraced << " sites and runs, "
+            << proposed.traced << " given the alleles of paths through the contig graph ("
+            << proposed.one_path << " of them one path for both strands), " << untraced
+            << " left to the scaffolder" << why << (why.empty() ? "" : ")")
+            << "; the long runs of one base in the paths' alleles: " << proposed.run_lengths.same
+            << " as long as called, " << proposed.run_lengths.taken << " given the called length, "
+            << proposed.run_lengths.left << " left as assembled" << endl;
+    }
     if (proposed.several > 0) {
         auto apart = [&](SpanRefusal why) { return proposed.apart[(size_t)why]; };
         out << "[vg call] assembly: " << proposed.several << " units of several snarls, "

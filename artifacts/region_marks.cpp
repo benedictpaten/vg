@@ -23,6 +23,8 @@ const char* mark_kind_name(MarkKind kind) {
         return "fill";
     case MarkKind::assembly_dropped:
         return "assembly-dropped";
+    case MarkKind::unit_path:
+        return "unit-path";
     }
     return "";
 }
@@ -43,6 +45,8 @@ string RegionMark::detail() const {
     }
     case MarkKind::assembly_dropped:
         return "reason=" + reason;
+    case MarkKind::unit_path:
+        return reason;
     }
     return ".";
 }

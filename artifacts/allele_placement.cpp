@@ -354,7 +354,7 @@ vector<AlignmentRun> align_through_anchors(const string& first, const string& se
     return runs;
 }
 
-static vector<AlignmentRun> align_anchored(const string& first, const string& second) {
+vector<AlignmentRun> align_anchored(const string& first, const string& second) {
     vector<AlignmentRun> runs = align_through_anchors(first, second, placement_aligner);
     left_align_gaps(first, second, runs);
     return runs;

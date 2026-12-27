@@ -1,0 +1,307 @@
+/** \file
+ * Unit tests for the alleles of a unit as paths through its unitigs.
+ */
+
+#include <map>
+#include <random>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "../../src/unittest/catch.hpp"
+#include "../../src/utility.hpp"
+#include "../unit_path.hpp"
+
+namespace vg::unittest {
+
+using namespace std;
+using namespace vg::multipass;
+
+namespace {
+
+/// Random sequences, the same on every run.
+class Sequences {
+public:
+    string make(size_t length) {
+        string bases;
+        for (size_t i = 0; i < length; ++i) {
+            bases += "ACGT"[random() % 4];
+        }
+        return bases;
+    }
+
+    /// Return `bases` with one base in about `every` changed.
+    string changed(string bases, size_t every) {
+        for (size_t i = random() % every; i < bases.size(); i += 1 + random() % (2 * every)) {
+            bases[i] = bases[i] == 'A' ? 'C' : 'A';
+        }
+        return bases;
+    }
+
+private:
+    std::minstd_rand random{17};
+};
+
+/// Align as minimap2 does sequences without insertions or deletions: a hit for each diagonal that
+/// has 50 31-mers of the query or more, from its first to its last.
+vector<PathHit> align_by_diagonals(const vector<NamedBases>& queries, const vector<NamedBases>& targets) {
+    constexpr size_t k = 31;
+    vector<PathHit> hits;
+    for (const auto& [target_name, target] : targets) {
+        unordered_map<string_view, vector<size_t>> places;
+        for (size_t t = 0; t + k <= target.size(); ++t) {
+            places[string_view(target).substr(t, k)].push_back(t);
+        }
+        for (const auto& [query_name, query] : queries) {
+            map<int64_t, vector<size_t>> diagonals;
+            for (size_t q = 0; q + k <= query.size(); ++q) {
+                const auto found = places.find(string_view(query).substr(q, k));
+                if (found != places.end()) {
+                    for (const size_t t : found->second) {
+                        diagonals[(int64_t)t - (int64_t)q].push_back(q);
+                    }
+                }
+            }
+            for (const auto& [diagonal, on] : diagonals) {
+                if (on.size() < 50) {
+                    continue;
+                }
+                PathHit hit{.query = query_name, .query_length = query.size(), .query_from = on.front(),
+                            .query_to = on.back() + k, .target = target_name,
+                            .target_length = target.size(),
+                            .target_from = (size_t)((int64_t)on.front() + diagonal),
+                            .target_to = (size_t)((int64_t)on.back() + diagonal) + k};
+                for (size_t q = hit.query_from; q < hit.query_to; ++q) {
+                    hit.differences += query[q] != target[(size_t)((int64_t)q + diagonal)];
+                }
+                hits.push_back(hit);
+            }
+        }
+    }
+    return hits;
+}
+
+}
+
+TEST_CASE("Unitigs are joined end to end by their longest overlaps", "[assembly_proposer][unit_path]") {
+    Sequences sequences;
+    const string whole = sequences.make(300);
+    SECTION("In the orientations the links give") {
+        const UnitigGraph graph{{{"utg000001l", whole.substr(0, 200)},
+                                 {"utg000002l", reverse_complement(whole.substr(150))}},
+                                {{"utg000001l", false, "utg000002l", true, 50}}};
+        const vector<NamedBases> pieces = join_unitigs(graph);
+        REQUIRE(pieces == vector<NamedBases>{{"j_1+_2-", whole}});
+    }
+    SECTION("Each end once, the longest overlap first") {
+        const UnitigGraph graph{{{"utg000001l", whole.substr(0, 200)}, {"utg000002l", whole.substr(150)},
+                                 {"utg000003l", whole.substr(180, 60)}},
+                                {{"utg000001l", false, "utg000003l", false, 20},
+                                 {"utg000001l", false, "utg000002l", false, 50}}};
+        const vector<NamedBases> pieces = join_unitigs(graph);
+        REQUIRE(pieces.size() == 2);
+        REQUIRE(pieces[0] == NamedBases{"j_1+_2+", whole});
+        REQUIRE(pieces[1].first == "j_3+");
+    }
+    SECTION("A circle is read once round") {
+        const UnitigGraph graph{{{"utg000001c", whole.substr(0, 200)}, {"utg000002l", whole.substr(150)}},
+                                {{"utg000001c", false, "utg000002l", false, 50},
+                                 {"utg000002l", false, "utg000001c", false, 0}}};
+        REQUIRE(join_unitigs(graph).size() == 1);
+    }
+    SECTION("No unitigs make no pieces") {
+        REQUIRE(join_unitigs({}).empty());
+    }
+}
+
+TEST_CASE("The alleles of a unit are the best pair of paths through its pieces",
+          "[assembly_proposer][unit_path]") {
+    Sequences sequences;
+    // The two strands differ by one base in 500, and strand 1 has a repeat strand 0 has not.
+    const string before = sequences.make(40'000);
+    const string after = sequences.make(40'000);
+    const string left = sequences.make(30'000);
+    const string repeat = sequences.make(20'000);
+    const string right = sequences.make(30'000);
+    const array<string, 2> flanks_before{before, sequences.changed(before, 500)};
+    const array<string, 2> flanks_after{after, sequences.changed(after, 500)};
+    const array<string, 2> alleles{left + repeat + right,
+                                   sequences.changed(left + repeat, 500)
+                                       + sequences.changed(repeat + right, 500)};
+    array<string, 2> strands;
+    array<ScaffoldGuide, 2> guides;
+    for (int strand = 0; strand < 2; ++strand) {
+        strands[strand] = flanks_before[strand] + alleles[strand] + flanks_after[strand];
+        // What is called there says nothing of the alleles.
+        guides[strand] = ScaffoldGuide{flanks_before[strand], sequences.make(1'000),
+                                       flanks_after[strand]};
+    }
+    auto trace = [&](const vector<NamedBases>& pieces, const vector<NamedBases>& contigs = {}) {
+        return trace_unit(pieces, contigs, guides, align_by_diagonals);
+    };
+    auto right_alleles = [&](const UnitPaths& paths) {
+        return paths.alleles[0] && paths.alleles[1] && paths.alleles[0]->bases == alleles[0]
+               && paths.alleles[1]->bases == alleles[1];
+    };
+    SECTION("Each strand has a piece of its own, whichever way round it is") {
+        const UnitPaths paths = trace({{"a", strands[1]}, {"b", reverse_complement(strands[0])}});
+        REQUIRE(paths.declined.empty());
+        REQUIRE(right_alleles(paths));
+        REQUIRE(paths.alleles[0]->contigs == vector<string>{"b-"});
+        REQUIRE(paths.alleles[0]->contig_bases == alleles[0].size());
+        // All but the 31-mers across the ends of the unit.
+        REQUIRE(paths.unused < 0.001);
+    }
+    SECTION("Pieces that overlap are one path") {
+        const UnitPaths paths = trace({{"a", strands[1]}, {"b", strands[0].substr(0, 75'000)},
+                                       {"c", strands[0].substr(65'000)}});
+        REQUIRE(paths.declined.empty());
+        REQUIRE(right_alleles(paths));
+        REQUIRE(paths.alleles[0]->contigs == vector<string>{"b+", "c+"});
+    }
+    SECTION("A contig gives the bases between two pieces") {
+        const UnitPaths paths = trace({{"a", strands[1]}, {"b", strands[0].substr(0, 70'000)},
+                                       {"c", strands[0].substr(80'000)}}, {{"h", strands[0]}});
+        REQUIRE(paths.declined.empty());
+        REQUIRE(right_alleles(paths));
+        REQUIRE(paths.alleles[0]->contigs == vector<string>{"b+", "h+", "c+"});
+        // Each stretch of the allele is where its source has it.
+        size_t at = 0;
+        for (const ScaffoldInterval& stretch : paths.alleles[0]->provenance) {
+            REQUIRE(stretch.from == at);
+            REQUIRE(stretch.from_contig);
+            at = stretch.to;
+        }
+        REQUIRE(at == alleles[0].size());
+    }
+    SECTION("A contig joins a flank to the piece that does not hold it") {
+        // Piece b starts 10 kb inside the unit, or piece c stops as far from its end.
+        const UnitPaths start = trace({{"a", strands[1]}, {"b", strands[0].substr(50'000)}},
+                                      {{"h", strands[0].substr(0, 90'000)}});
+        REQUIRE(start.declined.empty());
+        REQUIRE(right_alleles(start));
+        REQUIRE(start.alleles[0]->contigs == vector<string>{"h+", "b+"});
+        const UnitPaths stop = trace({{"a", strands[1]}, {"c", strands[0].substr(0, 110'000)}},
+                                     {{"h", strands[0].substr(60'000)}});
+        REQUIRE(stop.declined.empty());
+        REQUIRE(right_alleles(stop));
+        REQUIRE(stop.alleles[0]->contigs == vector<string>{"c+", "h+"});
+        REQUIRE(stop.alleles[0]->provenance.size() == 2);
+        REQUIRE(stop.alleles[0]->provenance[1].from == 70'000);
+        REQUIRE(stop.alleles[0]->provenance[1].to == alleles[0].size());
+    }
+    SECTION("Not to a piece that another contig takes on from there") {
+        const vector<NamedBases> pieces{{"a", strands[1]}, {"b", strands[0].substr(50'000, 30'000)},
+                                        {"c", strands[0].substr(90'000)}};
+        const vector<NamedBases> contigs{{"h", strands[0].substr(0, 75'000)},
+                                         {"i", strands[0].substr(60'000)}};
+        REQUIRE(trace(pieces, contigs).one_path);
+    }
+    SECTION("A flank that differs from its piece right at the unit ends where the unit starts") {
+        string unlike = strands[0];
+        for (const size_t at : {39'980, 39'990, 39'999}) {
+            unlike[at] = unlike[at] == 'A' ? 'C' : 'A';
+        }
+        const size_t stop = before.size() + alleles[0].size();
+        unlike[stop + 5] = unlike[stop + 5] == 'A' ? 'C' : 'A';
+        const UnitPaths paths = trace({{"a", strands[1]}, {"b", unlike}});
+        REQUIRE(paths.declined.empty());
+        REQUIRE(right_alleles(paths));
+        // Also where the piece has not all of its bases there.
+        const string shorter = before.substr(0, 39'985) + before.substr(39'987) + alleles[0]
+                               + after.substr(0, 9) + after.substr(12);
+        REQUIRE(right_alleles(trace({{"a", strands[1]}, {"b", shorter}})));
+    }
+    SECTION("Without it a strand has no path of its own") {
+        const UnitPaths paths = trace({{"a", strands[1]}, {"b", strands[0].substr(0, 70'000)},
+                                       {"c", strands[0].substr(80'000)}});
+        // Strand 0 can still take the piece of strand 1, as the best there is.
+        REQUIRE(paths.one_path);
+        REQUIRE(trace({{"b", strands[0].substr(0, 70'000)}}).declined == "nopath");
+        REQUIRE(trace({}).declined == "nopath");
+    }
+    SECTION("One path serves both strands where nothing else is assembled") {
+        const UnitPaths paths = trace({{"a", strands[0]}});
+        REQUIRE(paths.declined.empty());
+        REQUIRE(paths.one_path);
+        REQUIRE(paths.alleles[0]->bases == alleles[0]);
+        REQUIRE(paths.alleles[1]->bases == alleles[0]);
+        // And not where a second haplotype is, though both strands' flanks are nearer the first.
+        const string second = flanks_before[0] + alleles[1] + flanks_after[0];
+        REQUIRE(!trace({{"a", strands[0]}, {"b", second}}).one_path);
+    }
+    SECTION("Of two pieces that would do about as well one is taken, with a small margin") {
+        string rival = strands[0];
+        rival[80'000] = rival[80'000] == 'A' ? 'C' : 'A';
+        const UnitPaths paths = trace({{"a", strands[1]}, {"b", strands[0]}, {"c", rival}});
+        REQUIRE(paths.declined.empty());
+        REQUIRE(paths.alleles[1]->bases == alleles[1]);
+        REQUIRE(paths.alleles[0]->bases.size() == alleles[0].size());
+        REQUIRE(paths.margin < 6.0);
+    }
+    SECTION("A piece unlike the flank it has to hold is taken, at a dear step") {
+        const string unlike = sequences.changed(before, 100) + alleles[0] + after;
+        const UnitPaths paths = trace({{"a", strands[1]}, {"b", unlike}});
+        REQUIRE(paths.declined.empty());
+        REQUIRE(right_alleles(paths));
+        REQUIRE(paths.worst > 50.0);
+    }
+}
+
+TEST_CASE("Long runs of one base take the length called on the strand the allele is of there",
+          "[assembly_proposer][unit_path]") {
+    // The called strands differ in a base before the run and in one after it.
+    auto spelled = [](const string& first, size_t length, const string& last) {
+        return "GCT" + first + "CGTC" + string(length, 'A') + "GTCG" + last + "TCGC";
+    };
+    auto aligned = [](size_t called, size_t assembled, bool first, bool last) {
+        // Gaps in the run are at its start.
+        vector<AlignmentRun> runs{{AlignmentOp::Match, 3},
+                                  {first ? AlignmentOp::Match : AlignmentOp::Mismatch, 1},
+                                  {AlignmentOp::Match, 4}};
+        if (called != assembled) {
+            runs.push_back({called > assembled ? AlignmentOp::Deletion : AlignmentOp::Insertion,
+                            called > assembled ? called - assembled : assembled - called});
+        }
+        runs.push_back({AlignmentOp::Match, std::min(called, assembled) + 4});
+        runs.push_back({last ? AlignmentOp::Match : AlignmentOp::Mismatch, 1});
+        runs.push_back({AlignmentOp::Match, 4});
+        return runs;
+    };
+    RunLengthCounts counts;
+    SECTION("Where the two agree, theirs") {
+        REQUIRE(keep_called_run_lengths(spelled("C", 10, "G"), {spelled("C", 12, "T"), spelled("G", 12, "G")},
+                                        {aligned(12, 10, true, false), aligned(12, 10, false, true)}, 9, counts)
+                == spelled("C", 12, "G"));
+        REQUIRE(counts.taken == 1);
+    }
+    SECTION("Where they do not, that of the one the allele is of on both sides") {
+        const array<string, 2> called{spelled("C", 12, "T"), spelled("G", 9, "G")};
+        REQUIRE(keep_called_run_lengths(spelled("G", 10, "G"), called,
+                                        {aligned(12, 10, false, false), aligned(9, 10, true, true)}, 9, counts)
+                == spelled("G", 9, "G"));
+        REQUIRE(counts.taken == 1);
+        REQUIRE(keep_called_run_lengths(spelled("C", 12, "T"), called,
+                                        {aligned(12, 12, true, true), aligned(9, 12, false, false)}, 9, counts)
+                == spelled("C", 12, "T"));
+        REQUIRE(counts.same == 1);
+    }
+    SECTION("As assembled where the sides do not agree, or nothing is called there") {
+        const array<string, 2> called{spelled("C", 12, "T"), spelled("G", 9, "G")};
+        const string crossed = spelled("C", 10, "G");
+        REQUIRE(keep_called_run_lengths(crossed, called, {aligned(12, 10, true, false), aligned(9, 10, false, true)},
+                                        9, counts) == crossed);
+        const string none(crossed.size(), 'N');
+        const vector<AlignmentRun> unlike{{AlignmentOp::Mismatch, crossed.size()}};
+        REQUIRE(keep_called_run_lengths(crossed, {none, none}, {unlike, unlike}, 9, counts) == crossed);
+        REQUIRE(counts.left == 2);
+    }
+    SECTION("A shorter run stays as assembled") {
+        REQUIRE(keep_called_run_lengths(spelled("C", 6, "G"), {spelled("C", 8, "G"), spelled("C", 8, "G")},
+                                        {aligned(8, 6, true, true), aligned(8, 6, true, true)}, 9, counts)
+                == spelled("C", 6, "G"));
+        REQUIRE(counts.same + counts.taken + counts.left == 0);
+    }
+}
+
+}
