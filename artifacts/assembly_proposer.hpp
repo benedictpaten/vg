@@ -1027,9 +1027,10 @@ private:
               const string& reason, AssemblyCounts& counts) const;
 
     /// Return the records of the reads that can be scored at the sites `scored`, made one site,
-    /// against an allele aligned to with flanks from `windows`: every record on the nodes either
-    /// strand's walk takes within `realign_flank` bases of the site, of each read with a record
-    /// on the nodes of the sites' walks or the strands' walks across them.
+    /// against an allele aligned to with flanks from `windows`: every record on the nodes of the
+    /// sites' walks, or on those either strand's walk takes within `realign_flank` bases of the
+    /// site, of each read with a record on the nodes of the sites' walks or the strands' walks
+    /// across them.
     vector<Alignment> region_of(const Parts& parts, const vector<const StagedSite*>& scored,
                                 const array<optional<Window>, 2>& windows) const;
 

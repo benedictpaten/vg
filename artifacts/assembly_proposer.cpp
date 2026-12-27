@@ -2924,6 +2924,8 @@ vector<Alignment> AssemblyProposer::region_of(const Parts& parts,
             near.insert(window->near.begin(), window->near.end());
         }
     }
+    // A read can lie on nodes of the site that no strand's walk takes: it is scored there too.
+    near.insert(on_site.begin(), on_site.end());
     const vector<pair<nid_t, nid_t>> ranges = id_ranges(near);
     // Every record near the site of each read with a record on the site's nodes.
     vector<Alignment> near_records;
