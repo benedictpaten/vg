@@ -365,6 +365,11 @@ struct PresetValue {
     bool (*applies)(const CallOptions&) = nullptr;
 };
 
+/// Whether read consensus is enabled.
+static bool read_consensus_on(const CallOptions& opts) {
+    return opts.read_consensus.enabled;
+}
+
 /// Whether plegma builds the read consensus.
 static bool with_plegma(const CallOptions& opts) {
     return opts.read_consensus.consensus.method == ConsensusMethod::plegma;
@@ -540,7 +545,9 @@ static const vector<ReadLikelihoodOption>& read_likelihood_options() {
          "the reads aligned to what is called, or plegma,\n"
          "plegma's partial order alignment of the reads,\n"
          "in a vg built with plegma\n"
-         "[plegma if built with plegma, else vote]"},
+         "[plegma if built with plegma, else vote; plegma on ont/hifi]",
+         {{"ont", "plegma", NOT_LISTED, read_consensus_on},
+          {"hifi", "plegma", NOT_LISTED, read_consensus_on}}},
         {"consensus-hp-model=FILE", Tier::calling, READ_CONSENSUS_HELP, &READ_CONSENSUS,
          text(FIELD(read_consensus.consensus.hp_model_path)),
          "shasta2 CSV homopolymer model for plegma consensus\n"
@@ -1043,15 +1050,45 @@ bool apply_read_likelihood_option(CallOptions& opts, int number, const char* arg
 
 /// Apply the --preset, if any, to the options the command line did not give. An unknown preset is a
 /// user error, which exits.
-static void apply_preset(CallOptions& opts, const Logger& logger) {
-    if (opts.preset.empty()) {
-        return;
-    }
-    if (std::ranges::find(PRESETS, opts.preset) == PRESETS.end()) {
+/// Validate `opts.preset` if non-empty.
+static void validate_preset(const CallOptions& opts, const Logger& logger) {
+    if (!opts.preset.empty() && std::ranges::find(PRESETS, opts.preset) == PRESETS.end()) {
         logger.error() << "unknown --preset '" << opts.preset << "'; known presets: "
                        << join_with_commas(PRESETS) << endl;
     }
+}
+
+/// Apply the --preset value for a single option row, if matching and not explicitly given.
+static void apply_preset_option(CallOptions& opts, const string& option_name,
+                                const Logger& logger) {
+    if (opts.preset.empty() || opts.is_explicit(option_name)) {
+        return;
+    }
     for (const ReadLikelihoodOption& row : read_likelihood_options()) {
+        if (row.name() != option_name) {
+            continue;
+        }
+        for (const PresetValue& setting : row.presets) {
+            if (setting.preset == opts.preset
+                && (setting.applies == nullptr || setting.applies(opts))) {
+                row.value.set(opts, setting.value, "--" + row.name(), logger);
+            }
+        }
+        return;
+    }
+}
+
+/// Apply the --preset, if any, to the options the command line did not give, skipping any option
+/// named `skip`. An unknown preset is a user error, which exits.
+static void apply_preset(CallOptions& opts, const Logger& logger, const string& skip = "") {
+    if (opts.preset.empty()) {
+        return;
+    }
+    validate_preset(opts, logger);
+    for (const ReadLikelihoodOption& row : read_likelihood_options()) {
+        if (row.name() == skip) {
+            continue;
+        }
         for (const PresetValue& setting : row.presets) {
             if (setting.preset == opts.preset && !opts.is_explicit(row.name())
                 && (setting.applies == nullptr || setting.applies(opts))) {
@@ -1067,10 +1104,25 @@ void settle_read_likelihood_options(CallOptions& opts, const Logger& logger) {
     if (!opts.reads.gam.empty() || !opts.reads.gaf.empty() || !opts.reads.gaf_base.empty()) {
         opts.read_likelihood = true;
     }
-    // Plegma builds the read consensus where vg has it, with defaults of its own.
+    validate_preset(opts, logger);
+    // Resolve --consensus-method first so with_plegma() is final before applying plegma defaults
+    // and preset entries conditioned on with_plegma() (such as hifi's consensus-min-gain).
     if (opts.read_consensus.enabled) {
-        if (!opts.is_explicit("consensus-method") && have_plegma()) {
-            opts.read_consensus.consensus.method = ConsensusMethod::plegma;
+        if (!opts.is_explicit("consensus-method")) {
+            if (opts.preset.empty()) {
+                if (have_plegma()) {
+                    opts.read_consensus.consensus.method = ConsensusMethod::plegma;
+                }
+            } else {
+                apply_preset_option(opts, "consensus-method", logger);
+                if (with_plegma(opts) && !have_plegma()) {
+                    logger.warn() << "--preset " << opts.preset
+                                  << " selects --consensus-method plegma, but this vg cannot run"
+                                  << " plegma (not built with plegma or CPU lacks AVX2);"
+                                  << " falling back to vote" << endl;
+                    opts.read_consensus.consensus.method = ConsensusMethod::vote;
+                }
+            }
         }
         if (with_plegma(opts)) {
             if (!opts.is_explicit("consensus-max-reads")) {
@@ -1081,7 +1133,7 @@ void settle_read_likelihood_options(CallOptions& opts, const Logger& logger) {
             }
         }
     }
-    apply_preset(opts, logger);
+    apply_preset(opts, logger, "consensus-method");
 }
 
 /**

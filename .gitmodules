@@ -127,3 +127,6 @@
 [submodule "deps/elfutils"]
 	path = deps/elfutils
 	url = https://github.com/vgteam/elfutils.git
+[submodule "deps/plegma"]
+	path = deps/plegma
+	url = https://github.com/kokyriakidis/plegma.git

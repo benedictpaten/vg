@@ -325,39 +325,81 @@ else
 endif
 
 # Control variable for plegma, which `vg call --consensus-method plegma` builds a consensus with.
-# On Linux x86_64, `plegma` defaults to `on` and auto-fetches the prebuilt static release into
-# deps/plegma-prebuilt. Pass `make plegma=off` to disable it, or `PLEGMA_DIR=/path/to/plegma`
-# to link a local build (with capi/plegma.h and build/libplegma.a from plegma's
-# `pixi run build-static`).
-plegma ?= $(if $(filter Linux-x86_64,$(shell uname -s)-$(shell uname -m)),on,off)
-PLEGMA_VERSION ?= v0.5.0-vg1
-PLEGMA_TARBALL ?= plegma-0.5.0-vg1-linux-x86_64-v3.tar.gz
-PLEGMA_SHA256 ?= a46a5b81762ad95323185290bb01ba7f08e3f45ddf07ec796e1ea942aaea01da
+# Values:
+#   auto (default): use PLEGMA_DIR if set; else build deps/plegma if `mojo` is on PATH; else
+#                   fetch the versioned prebuilt archive for this platform if one is published;
+#                   else build without plegma and print a message.
+#   on:             same resolution cascade, but fail if plegma cannot be provided.
+#   off:            build without plegma.
+plegma ?= auto
+ifneq ($(filter auto on off,$(plegma)),$(plegma))
+    unused := $(error "Error: plegma must be auto, on, or off, not $(plegma)")
+endif
+PLEGMA_VERSION ?= v0.5.0-vg3
+PLEGMA_PLATFORM := $(shell uname -s)-$(shell uname -m)
+PLEGMA_PREBUILT_DIR := $(CWD)/deps/plegma-prebuilt/$(PLEGMA_VERSION)
+PLEGMA_PREBUILT_NEEDS_AVX2 := 0
+ifeq ($(PLEGMA_PLATFORM),Linux-x86_64)
+    PLEGMA_TARBALL ?= plegma-0.5.0-vg3-linux-x86_64-v3.tar.gz
+    PLEGMA_SHA256 ?= f94793dd5558c950bd13ca5527bf77475cbe8171c99fa100ed83662506f940d2
+    PLEGMA_PREBUILT_NEEDS_AVX2 := 1
+endif
+# Add Linux-aarch64 and Darwin-arm64 entries here once CI publishes prebuilt archives for them.
 PLEGMA_URL ?= https://github.com/kokyriakidis/plegma/releases/download/$(PLEGMA_VERSION)/$(PLEGMA_TARBALL)
-PLEGMA_AUTO_FETCH := 0
-ifeq ($(plegma),on)
-    ifeq ($(strip $(PLEGMA_DIR)),)
-        PLEGMA_DIR := $(CWD)/deps/plegma-prebuilt
-        PLEGMA_AUTO_FETCH := 1
+PLEGMA_MODE := none
+PLEGMA_NEEDS_AVX2 := 0
+ifneq ($(plegma),off)
+    ifneq ($(strip $(PLEGMA_DIR)),)
+        PLEGMA_MODE := local
+    else ifneq ($(strip $(shell command -v mojo 2>/dev/null)),)
+        ifneq ($(wildcard $(CWD)/deps/plegma/capi/build_static.sh),)
+            PLEGMA_DIR := $(CWD)/deps/plegma
+            PLEGMA_MODE := source
+            ifeq ($(shell uname -m),x86_64)
+                ifeq ($(filter-out x86-64-v3 x86-64-v4,$(or $(PLEGMA_TARGET_CPU),x86-64-v3)),)
+                    PLEGMA_NEEDS_AVX2 := 1
+                endif
+            endif
+        endif
     endif
+    ifeq ($(PLEGMA_MODE),none)
+        ifneq ($(strip $(PLEGMA_TARBALL)),)
+            PLEGMA_DIR := $(PLEGMA_PREBUILT_DIR)
+            PLEGMA_MODE := fetch
+            PLEGMA_NEEDS_AVX2 := $(PLEGMA_PREBUILT_NEEDS_AVX2)
+        else ifeq ($(plegma),on)
+            unused := $(error "Error: no prebuilt plegma archive for $(PLEGMA_PLATFORM); pass PLEGMA_DIR=/path/to/plegma, install mojo, or build with plegma=off")
+        else
+            $(info Building without plegma: no PLEGMA_DIR, mojo not on PATH, and no prebuilt archive for $(PLEGMA_PLATFORM))
+        endif
+    endif
+endif
+ifneq ($(PLEGMA_MODE),none)
     CXXFLAGS += -DVG_PLEGMA
+    ifeq ($(PLEGMA_NEEDS_AVX2),1)
+        CXXFLAGS += -DVG_PLEGMA_NEEDS_AVX2
+    endif
     INCLUDE_FLAGS += -I$(PLEGMA_DIR)/capi
     LD_STATIC_LIB_DEPS += $(PLEGMA_DIR)/build/libplegma.a
     $(ARTIFACTS_OBJ_DIR)/plegma_consensus.o $(ARTIFACTS_SHARED_OBJ_DIR)/plegma_consensus.o: | $(PLEGMA_DIR)/capi/plegma.h
-ifeq ($(PLEGMA_AUTO_FETCH),1)
+ifeq ($(PLEGMA_MODE),source)
+$(PLEGMA_DIR)/build/libplegma.a:
+	@bash $(PLEGMA_DIR)/capi/build_static.sh
+else ifeq ($(PLEGMA_MODE),fetch)
 # One recipe makes both files, so the header depends on the library, whose recipe runs once. A
 # download, checksum or unpacking that fails stops it, and leaves neither file.
 $(PLEGMA_DIR)/capi/plegma.h: $(PLEGMA_DIR)/build/libplegma.a ;
 $(PLEGMA_DIR)/build/libplegma.a:
-	@if [ "$$(uname -s)" != "Linux" ] || [ "$$(uname -m)" != "x86_64" ]; then \
-		echo "Error: prebuilt plegma is Linux x86_64 only; pass PLEGMA_DIR=/path/to/plegma" >&2; \
-		exit 1; \
-	fi
 	@mkdir -p $(PLEGMA_DIR)
 	@tmp="$(PLEGMA_DIR)/$(PLEGMA_TARBALL)"; \
 		echo "Fetching $(PLEGMA_URL)"; \
+		if command -v sha256sum >/dev/null 2>&1; then \
+			verify="sha256sum -c -"; \
+		else \
+			verify="shasum -a 256 -c -"; \
+		fi; \
 		{ curl -fsSL -o "$$tmp" "$(PLEGMA_URL)" && \
-		echo "$(PLEGMA_SHA256)  $$tmp" | sha256sum -c - && \
+		echo "$(PLEGMA_SHA256)  $$tmp" | $$verify && \
 		tar -xzf "$$tmp" -C $(PLEGMA_DIR) && \
 		rm -f "$$tmp" && \
 		touch $(PLEGMA_DIR)/build/libplegma.a $(PLEGMA_DIR)/capi/plegma.h; } || { \
