@@ -66,7 +66,7 @@ static bool run_giraffe(const RealignParams& params, size_t threads, const strin
                         vector<optional<Alignment>>& aligned, string& error) {
     vector<string> arguments{params.vg, "giraffe", "-Z", "allele.gbz", "-d", "allele.dist", "-m",
                              "allele.min", "-z", "allele.zipcodes", "-t", to_string(threads),
-                             "-f", reads_file, "-o", "gam", "-b", "r10"};
+                             "-f", reads_file, "-o", "gam", "-b", params.preset};
     if (params.max_chain_predecessors > 0) {
         arguments.insert(arguments.end(), {"--max-chain-predecessors",
                                            to_string(params.max_chain_predecessors)});

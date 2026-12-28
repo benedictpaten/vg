@@ -51,6 +51,8 @@ struct RealignParams {
     function<void(vector<RealignTask>& tasks)> run_tasks;
     /// giraffe's `--max-chain-predecessors`, or 0 to leave it unset.
     size_t max_chain_predecessors = 0;
+    /// giraffe's preset, for the kind of the reads.
+    string preset = "r10";
 };
 
 /// The reads of a region aligned to each of several alleles.
@@ -71,7 +73,7 @@ void write_read(ostream& out, const string& name, const string& sequence, const 
  * with flanks.
  *
  * For each allele, a graph of one node holding the allele, and one path along it, is written,
- * its indexes are built and giraffe aligns the reads to it with the ONT preset, each with
+ * its indexes are built and giraffe aligns the reads to it with `params.preset`, each with
  * `params.vg`, in a directory of its own made under TMPDIR, which is removed afterwards. The reads
  * are written in the order of their names, each under its number in that order, once for all the
  * alleles, and aligned in runs of giraffe, which `params.run_tasks` runs: each allele's reads in

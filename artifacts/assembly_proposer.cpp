@@ -510,7 +510,10 @@ ReadAssembler::Contigs HifiasmAssembler::assemble(const string& directory, const
                                                   int threads, bool haplotypes, size_t genome_size,
                                                   const std::atomic<bool>* stop) const {
     Contigs contigs;
-    vector<string> arguments = {program, "--ont", "-t", std::to_string(threads), "-f0"};
+    vector<string> arguments = {program, "-t", std::to_string(threads), "-f0"};
+    if (!hifi) {
+        arguments.emplace_back("--ont");
+    }
     if (genome_size > 0) {
         // hifiasm reads a genome size only with a suffix such as k. Given one, it takes the k-mer
         // coverage peak nearest the reads' bases over the genome size.
@@ -3962,7 +3965,8 @@ void AssemblyProposer::realign(const Parts& parts, const array<optional<Window>,
                          .batch_reads = realign_batch,
                          .runs_at_once = run_tasks.at_once,
                          .run_tasks = run_tasks.run,
-                         .max_chain_predecessors = options.chain_predecessors};
+                         .max_chain_predecessors = options.chain_predecessors,
+                         .preset = options.hifi ? "hifi" : "r10"};
     Realigned aligned = realign_reads(targets, region, params);
     if (!aligned.error.empty()) {
         // Without the reads aligned to them, the new alleles cannot be scored as the design

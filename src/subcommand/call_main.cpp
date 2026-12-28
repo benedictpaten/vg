@@ -439,7 +439,7 @@ void help_call(char** argv) {
          << "                            indel, assemble the reads around it with hifiasm" << endl
          << "                            (found on PATH), build each haplotype's allele" << endl
          << "                            from the contigs laid along it, and offer it;" << endl
-         << "                            needs --phased and --preset ont" << endl
+         << "                            needs --phased and --preset ont or hifi" << endl
          << "      --assemble-keep DIR   debug: keep each assembly unit's hifiasm directory" << endl
          << "                            in DIR/UNIT, with its site strands' bases, their" << endl
          << "                            alleles and its reads' strands, instead of" << endl
@@ -1041,11 +1041,11 @@ static map<string, OptionGroup> call_option_groups() {
             {"consensus-flank", required_argument, nullptr, OPT_CONSENSUS_FLANK},
             {"consensus-no-backbone", no_argument, nullptr, OPT_CONSENSUS_NO_BACKBONE},
         }}},
-        {"the ONT preset", {"--preset ont", "the read-likelihood genotyper",
-         [](const CallOptions& opts) { return opts.preset == "ont"; }, {
+        {"a long-read preset", {"--preset ont or hifi", "the read-likelihood genotyper",
+         [](const CallOptions& opts) { return opts.preset == "ont" || opts.preset == "hifi"; }, {
             {"assemble-alleles", no_argument, nullptr, OPT_ASSEMBLE_ALLELES},
         }}},
-        {"allele assembly", {"--assemble-alleles", "the ONT preset",
+        {"allele assembly", {"--assemble-alleles", "a long-read preset",
          [](const CallOptions& opts) { return opts.assembly.enabled; }, {
             {"assemble-keep", required_argument, nullptr, OPT_ASSEMBLE_KEEP},
             {"assemble-per-strand", no_argument, nullptr, OPT_ASSEMBLE_PER_STRAND},
@@ -3428,11 +3428,15 @@ int main_call(int argc, char** argv) {
         opts.max_snarl_edges_opt = (opts.read_likelihood && gbwt_enumeration) ? 0 : 10000;
     }
     multipass_settings.max_snarl_edges = opts.max_snarl_edges_opt;
-    if (opts.read_consensus.enabled) {
-        if (opts.preset == "hifi" && !opts.is_explicit("consensus-hp-min-run")) {
+    if (opts.preset == "hifi") {
+        if (!opts.is_explicit("consensus-hp-min-run")) {
             opts.read_consensus.consensus.homopolymer_min_run = 0;
             opts.read_consensus.consensus.keep_homopolymer_lengths = false;
         }
+        opts.assembly.hifi = true;
+        opts.assembly.assembler = make_shared<multipass::HifiasmAssembler>(true);
+    }
+    if (opts.read_consensus.enabled) {
         if (!opts.is_explicit("consensus-method") && have_plegma()) {
             opts.read_consensus.consensus.method = ConsensusMethod::plegma;
         }

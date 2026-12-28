@@ -92,12 +92,15 @@ public:
     virtual AssemblerDatasheet datasheet() const { return {}; }
 };
 
-/// The assembler hifiasm, found on PATH, run on ONT reads. Its haplotype contigs are those of
+/// The assembler hifiasm, found on PATH, run on ONT reads or, where made so, on PacBio HiFi reads,
+/// its default. Its haplotype contigs are those of
 /// `asm.bp.hap1.p_ctg.gfa` and `asm.bp.hap2.p_ctg.gfa`, and its primary contigs those of
 /// `asm.bp.p_ctg.gfa`.
 class HifiasmAssembler : public ReadAssembler {
 public:
     static constexpr const char* program = "hifiasm";
+
+    explicit HifiasmAssembler(bool hifi = false) : hifi(hifi) {}
 
     optional<string> missing() const override;
 
@@ -112,6 +115,9 @@ public:
 
     /// Return its datasheet, fitted to its runs on the read sets of a whole-genome call.
     AssemblerDatasheet datasheet() const override;
+
+private:
+    bool hifi;
 };
 
 /// Return the genome size to give the assembler for reads of `bases` bases that cover `copies`
@@ -242,6 +248,9 @@ struct AssemblyOptions {
     /// of this many bases or more (`ReadConsensusParams::homopolymer_min_run`), as read consensus's
     /// do, since their sites do not go to it. 0 leaves the assembler's lengths.
     size_t homopolymer_min_run = ReadConsensusParams().homopolymer_min_run;
+    /// Whether the reads are PacBio HiFi reads and not ONT ones, for giraffe's preset. The
+    /// `assembler` has to be made for the same reads.
+    bool hifi = false;
     /// The assembler of each unit's reads.
     shared_ptr<const ReadAssembler> assembler = make_shared<HifiasmAssembler>();
     /// How many times the sample's reads cover the two copies of a diploid region, together. Each
