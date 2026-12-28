@@ -83,38 +83,7 @@ vector<PathHit> align_by_diagonals(const vector<NamedBases>& queries, const vect
 
 }
 
-TEST_CASE("Unitigs are joined end to end by their longest overlaps", "[assembly_proposer][unit_path]") {
-    Sequences sequences;
-    const string whole = sequences.make(300);
-    SECTION("In the orientations the links give") {
-        const UnitigGraph graph{{{"utg000001l", whole.substr(0, 200)},
-                                 {"utg000002l", reverse_complement(whole.substr(150))}},
-                                {{"utg000001l", false, "utg000002l", true, 50}}};
-        const vector<NamedBases> pieces = join_unitigs(graph);
-        REQUIRE(pieces == vector<NamedBases>{{"j_1+_2-", whole}});
-    }
-    SECTION("Each end once, the longest overlap first") {
-        const UnitigGraph graph{{{"utg000001l", whole.substr(0, 200)}, {"utg000002l", whole.substr(150)},
-                                 {"utg000003l", whole.substr(180, 60)}},
-                                {{"utg000001l", false, "utg000003l", false, 20},
-                                 {"utg000001l", false, "utg000002l", false, 50}}};
-        const vector<NamedBases> pieces = join_unitigs(graph);
-        REQUIRE(pieces.size() == 2);
-        REQUIRE(pieces[0] == NamedBases{"j_1+_2+", whole});
-        REQUIRE(pieces[1].first == "j_3+");
-    }
-    SECTION("A circle is read once round") {
-        const UnitigGraph graph{{{"utg000001c", whole.substr(0, 200)}, {"utg000002l", whole.substr(150)}},
-                                {{"utg000001c", false, "utg000002l", false, 50},
-                                 {"utg000002l", false, "utg000001c", false, 0}}};
-        REQUIRE(join_unitigs(graph).size() == 1);
-    }
-    SECTION("No unitigs make no pieces") {
-        REQUIRE(join_unitigs({}).empty());
-    }
-}
-
-TEST_CASE("The alleles of a unit are the best pair of paths through its pieces",
+TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitigs",
           "[assembly_proposer][unit_path]") {
     Sequences sequences;
     // The two strands differ by one base in 500, and strand 1 has a repeat strand 0 has not.
@@ -136,14 +105,17 @@ TEST_CASE("The alleles of a unit are the best pair of paths through its pieces",
         guides[strand] = ScaffoldGuide{flanks_before[strand], sequences.make(1'000),
                                        flanks_after[strand]};
     }
-    auto trace = [&](const vector<NamedBases>& pieces, const vector<NamedBases>& contigs = {}) {
-        return trace_unit(pieces, contigs, guides, align_by_diagonals);
+    // Each unitig is of 20 reads where nothing else is said.
+    auto trace = [&](const vector<NamedBases>& unitigs, const vector<NamedBases>& contigs = {},
+                     const vector<UnitigLink>& links = {}, vector<size_t> reads = {}) {
+        reads.resize(unitigs.size(), 20);
+        return trace_unit(UnitigGraph{unitigs, links, reads, 5e-4}, contigs, guides, align_by_diagonals);
     };
     auto right_alleles = [&](const UnitPaths& paths) {
         return paths.alleles[0] && paths.alleles[1] && paths.alleles[0]->bases == alleles[0]
                && paths.alleles[1]->bases == alleles[1];
     };
-    SECTION("Each strand has a piece of its own, whichever way round it is") {
+    SECTION("Each strand has a unitig of its own, whichever way round it is") {
         const UnitPaths paths = trace({{"a", strands[1]}, {"b", reverse_complement(strands[0])}});
         REQUIRE(paths.declined.empty());
         REQUIRE(right_alleles(paths));
@@ -152,14 +124,15 @@ TEST_CASE("The alleles of a unit are the best pair of paths through its pieces",
         // All but the 31-mers across the ends of the unit.
         REQUIRE(paths.unused < 0.001);
     }
-    SECTION("Pieces that overlap are one path") {
+    SECTION("Unitigs that the assembler links are one path") {
         const UnitPaths paths = trace({{"a", strands[1]}, {"b", strands[0].substr(0, 75'000)},
-                                       {"c", strands[0].substr(65'000)}});
+                                       {"c", strands[0].substr(65'000)}}, {},
+                                      {{"b", false, "c", false, 10'000}});
         REQUIRE(paths.declined.empty());
         REQUIRE(right_alleles(paths));
         REQUIRE(paths.alleles[0]->contigs == vector<string>{"b+", "c+"});
     }
-    SECTION("A contig gives the bases between two pieces") {
+    SECTION("A contig gives the bases between two unitigs") {
         const UnitPaths paths = trace({{"a", strands[1]}, {"b", strands[0].substr(0, 70'000)},
                                        {"c", strands[0].substr(80'000)}}, {{"h", strands[0]}});
         REQUIRE(paths.declined.empty());
@@ -174,8 +147,8 @@ TEST_CASE("The alleles of a unit are the best pair of paths through its pieces",
         }
         REQUIRE(at == alleles[0].size());
     }
-    SECTION("A contig joins a flank to the piece that does not hold it") {
-        // Piece b starts 10 kb inside the unit, or piece c stops as far from its end.
+    SECTION("A contig joins a flank to the unitig that does not hold it") {
+        // Unitig b starts 10 kb inside the unit, or unitig c stops as far from its end.
         const UnitPaths start = trace({{"a", strands[1]}, {"b", strands[0].substr(50'000)}},
                                       {{"h", strands[0].substr(0, 90'000)}});
         REQUIRE(start.declined.empty());
@@ -190,26 +163,54 @@ TEST_CASE("The alleles of a unit are the best pair of paths through its pieces",
         REQUIRE(stop.alleles[0]->provenance[1].from == 70'000);
         REQUIRE(stop.alleles[0]->provenance[1].to == alleles[0].size());
     }
-    SECTION("Not to one that a piece holding the flank leads to") {
-        // The contig leaves out 20 kb between the two. The pieces differ where they overlap, so
-        // that the contig would cost less.
-        const string first = strands[0].substr(0, 80'000);
-        const UnitPaths paths = trace({{"a", strands[1]},
-                                       {"b", first.substr(0, 60'000) + sequences.changed(first.substr(60'000), 1'000)},
-                                       {"c", strands[0].substr(65'000)}},
-                                      {{"h", first.substr(0, 45'000) + strands[0].substr(65'000)}});
+    SECTION("Both strands go through the unitigs that they share") {
+        // They differ before what they share and after it, and either way of going on is right.
+        const string shared = sequences.make(30'000);
+        const array<string, 2> starts{flanks_before[0] + left, flanks_before[1] + sequences.changed(left, 500)};
+        const array<string, 2> stops{right + flanks_after[0], sequences.changed(right, 500) + flanks_after[1]};
+        const auto joined = [&](int start, int stop) {
+            return (starts[start] + shared + stops[stop]).substr(before.size(), left.size() + shared.size() + right.size());
+        };
+        vector<NamedBases> unitigs{{"s", shared}};
+        vector<UnitigLink> links;
+        for (int strand = 0; strand < 2; ++strand) {
+            const string number = std::to_string(strand);
+            unitigs.emplace_back("a" + number, starts[strand] + shared.substr(0, 10'000));
+            unitigs.emplace_back("b" + number, reverse_complement(shared.substr(20'000) + stops[strand]));
+            links.push_back({"a" + number, false, "s", false, 10'000});
+            links.push_back({"s", false, "b" + number, true, 10'000});
+        }
+        const UnitPaths paths = trace(unitigs, {}, links);
         REQUIRE(paths.declined.empty());
-        REQUIRE(paths.alleles[0]->contigs == vector<string>{"b+", "c+"});
-        REQUIRE(paths.alleles[0]->bases.size() == alleles[0].size());
+        REQUIRE(paths.alleles[0]->contigs == vector<string>{"a0+", "s+", "b0-"});
+        REQUIRE(paths.alleles[0]->bases == joined(0, 0));
+        REQUIRE(paths.alleles[1]->bases == joined(1, 1));
+        REQUIRE(paths.unused < 0.001);
     }
-    SECTION("Not to a piece that another contig takes on from there") {
-        const vector<NamedBases> pieces{{"a", strands[1]}, {"b", strands[0].substr(50'000, 30'000)},
-                                        {"c", strands[0].substr(90'000)}};
-        const vector<NamedBases> contigs{{"h", strands[0].substr(0, 75'000)},
-                                         {"i", strands[0].substr(60'000)}};
-        REQUIRE(trace(pieces, contigs).one_path);
+    SECTION("A copy of a repeat that reads were laid out from is not passed by") {
+        // The way round it is linked too, and the copy has no 31-mer of its own.
+        const string& own = strands[0];
+        const vector<NamedBases> unitigs{{"a", strands[1]}, {"b", own.substr(0, 75'000)},
+                                         {"r", own.substr(65'000, 30'000)}, {"c", own.substr(85'000)},
+                                         {"copy", own.substr(65'000, 30'000)}};
+        const vector<UnitigLink> links{{"b", false, "r", false, 10'000}, {"r", false, "c", false, 10'000},
+                                       {"b", false, "c", false, 9'000}};
+        const UnitPaths paths = trace(unitigs, {}, links);
+        REQUIRE(right_alleles(paths));
+        REQUIRE(paths.alleles[0]->contigs == vector<string>{"b+", "r+", "c+"});
+        // Unless it is of fewer reads than going there lacks.
+        const vector<UnitigLink> poorer{{"b", false, "r", false, 4'000}, {"r", false, "c", false, 4'000},
+                                        {"b", false, "c", false, 9'000}};
+        REQUIRE(trace(unitigs, {}, poorer, {20, 20, 1}).alleles[0]->contigs == vector<string>{"b+", "c+"});
     }
-    SECTION("A flank that differs from its piece right at the unit ends where the unit starts") {
+    SECTION("A circle of unitigs is no part of a path that does not reach it") {
+        const string circle = sequences.make(30'000);
+        const UnitPaths paths = trace({{"a", strands[1]}, {"b", strands[0]}, {"o", circle}, {"p", circle.substr(20'000) + circle.substr(0, 10'000)}},
+                                      {}, {{"o", false, "p", false, 10'000}, {"p", false, "o", false, 10'000}});
+        REQUIRE(right_alleles(paths));
+        REQUIRE(paths.unused > 0.0);
+    }
+    SECTION("A flank that differs from its unitig right at the unit ends where the unit starts") {
         string unlike = strands[0];
         for (const size_t at : {39'980, 39'990, 39'999}) {
             unlike[at] = unlike[at] == 'A' ? 'C' : 'A';
@@ -219,7 +220,7 @@ TEST_CASE("The alleles of a unit are the best pair of paths through its pieces",
         const UnitPaths paths = trace({{"a", strands[1]}, {"b", unlike}});
         REQUIRE(paths.declined.empty());
         REQUIRE(right_alleles(paths));
-        // Also where the piece has not all of its bases there.
+        // Also where the unitig has not all of its bases there.
         const string shorter = before.substr(0, 39'985) + before.substr(39'987) + alleles[0]
                                + after.substr(0, 9) + after.substr(12);
         REQUIRE(right_alleles(trace({{"a", strands[1]}, {"b", shorter}})));
@@ -227,7 +228,7 @@ TEST_CASE("The alleles of a unit are the best pair of paths through its pieces",
     SECTION("Without it a strand has no path of its own") {
         const UnitPaths paths = trace({{"a", strands[1]}, {"b", strands[0].substr(0, 70'000)},
                                        {"c", strands[0].substr(80'000)}});
-        // Strand 0 can still take the piece of strand 1, as the best there is.
+        // Strand 0 can still take the unitig of strand 1, as the best there is.
         REQUIRE(paths.one_path);
         REQUIRE(trace({{"b", strands[0].substr(0, 70'000)}}).declined == "nopath");
         REQUIRE(trace({}).declined == "nopath");
@@ -238,16 +239,17 @@ TEST_CASE("The alleles of a unit are the best pair of paths through its pieces",
         const string second = flanks_before[0] + alleles[1] + flanks_after[0];
         REQUIRE(!trace({{"a", strands[0]}, {"b", second}}).one_path);
     }
-    SECTION("Of two pieces that would do about as well one is taken, with a small margin") {
+    SECTION("Of two unitigs that would do about as well one is taken, with a small margin") {
         string rival = strands[0];
         rival[80'000] = rival[80'000] == 'A' ? 'C' : 'A';
         const UnitPaths paths = trace({{"a", strands[1]}, {"b", strands[0]}, {"c", rival}});
         REQUIRE(paths.declined.empty());
         REQUIRE(paths.alleles[1]->bases == alleles[1]);
         REQUIRE(paths.alleles[0]->bases.size() == alleles[0].size());
-        REQUIRE(paths.margin < 6.0);
+        // The two are as good but for the reads that one of them is of.
+        REQUIRE(paths.margin < 1.0);
     }
-    SECTION("A piece unlike the flank it has to hold is taken, at a dear step") {
+    SECTION("A unitig unlike the flank it has to hold is taken, at a dear step") {
         const string unlike = sequences.changed(before, 100) + alleles[0] + after;
         const UnitPaths paths = trace({{"a", strands[1]}, {"b", unlike}});
         REQUIRE(paths.declined.empty());

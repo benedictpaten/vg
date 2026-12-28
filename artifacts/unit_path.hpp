@@ -5,18 +5,19 @@
  * The alleles of an assembled unit, a site or a run of sites made one, as two paths through its
  * contig graph, from the flank before the unit to the flank after it.
  *
- * The nodes of the graph are the unitigs the reads were assembled into, joined along the
- * assembler's links. Its edges are the overlaps between them and the stretches of haplotype contigs
- * that bridge them. The strands' called flanks are where paths start and stop. Haplotype contigs
- * are not nodes: over the copies of a repeat they can join the two haplotypes, or leave a piece of
- * one out, while the unitigs are still right, as a unitig ends where the reads do not say how to go
- * on. What says it here is that there are two strands, that each has to cross the whole unit, and
- * that together they have to account for what was assembled. The paths use no base called at the
- * unit, nor the reference, nor the depth of the reads. Where each strand has one contig from flank
- * to flank, each path is that contig.
+ * The nodes of the graph are the unitigs the reads were assembled into. Its edges are the
+ * assembler's overlaps between them and the stretches of haplotype contigs that bridge them. The
+ * strands' called flanks are where paths start and stop. Haplotype contigs are not nodes: over the
+ * copies of a repeat they can join the two haplotypes, or leave a piece of one out, while the
+ * unitigs are still right, as a unitig ends where the reads do not say how to go on. What says it
+ * here is that there are two strands, that each has to cross the whole unit, and that together they
+ * have to account for what was assembled. The paths use no base called at the unit, nor the
+ * reference. Where each strand has one contig from flank to flank, each path is that contig.
  *
- * The best pair of paths is given wherever each strand has one, with how dear its dearest step is and
- * how close its closest rival. The two may be one path, where that costs less than another pair.
+ * The shorter the reads, the more often the two strands' unitigs meet in one that both have. Nothing
+ * here says which strand goes on which way from there. That is a matter of phase and not of what the
+ * alleles hold, so all such pairs of paths are one answer, the flow of two through the graph, and
+ * the cheapest flow is found exactly rather than among paths listed one by one.
  */
 
 #include <array>
@@ -46,17 +47,15 @@ struct UnitigLink {
     size_t overlap = 0;
 };
 
-/// The unitigs of an assembly and the overlaps between them.
+/// The unitigs of an assembly, the overlaps between them, and the reads they are made of.
 struct UnitigGraph {
     vector<NamedBases> unitigs;
     vector<UnitigLink> links;
+    /// How many reads each unitig is laid out from. A read is in one unitig.
+    vector<size_t> reads;
+    /// How many reads of one haplotype start at a base, on average.
+    double read_starts = 0.0;
 };
-
-/// Return the unitigs of `graph` joined end to end along its links, the link with the longest
-/// overlap first and each end of a unitig joined once. A piece is named `j_` and, in order, the
-/// number in each unitig's name (all but its first three characters, less leading zeros and a last
-/// `l`) with its orientation, separated by `_`.
-vector<NamedBases> join_unitigs(const UnitigGraph& graph);
 
 /// An alignment of a query to the forward strand of a target.
 struct PathHit {
@@ -85,34 +84,31 @@ PathAligner minimap2_aligner(const string& directory, int threads);
 
 /// The set values of `trace_unit`.
 struct UnitPathOptions {
-    /// The least bases of an alignment that joins two pieces, or a piece and a flank.
+    /// The least bases of an alignment that places a unitig or a flank on a contig, or a flank on a
+    /// unitig.
     size_t min_overlap = 5'000;
     /// The most bases beyond an alignment at an end it should reach.
     size_t end_slack = 1'000;
-    /// The bases of a piece's end that are aligned to find what it overlaps.
+    /// The bases of a unitig's end that are aligned to place it on a contig.
     size_t tip = 20'000;
-    /// The bases of a flank by which a piece is judged to hold it. The whole flank then says which
+    /// The bases of a flank by which a unitig is judged to hold it. The whole flank then says which
     /// strand's it is.
     size_t near_flank = 100'000;
-    /// The most bases a haplotype contig fills between two pieces.
+    /// The most bases a haplotype contig fills between two unitigs.
     size_t max_bridge = 300'000;
-    /// What it costs for both strands to take a base of a piece, in differences: about how often
-    /// a person's two haplotypes differ, so what it says to claim that they do not.
-    double shared_base = 1e-3;
-    /// The most paths of a strand that go through one piece, of those listed.
-    size_t paths_through_piece = 30;
 };
 
 /// The alleles of a unit's two strands, and how good the pair of paths is.
 struct UnitPaths {
-    /// Each strand's allele, as the scaffolder gives one, all of it from pieces and contigs. Both
+    /// Each strand's allele, as the scaffolder gives one, all of it from unitigs and contigs. Both
     /// are set where there is a pair of paths.
     array<optional<ScaffoldedAllele>, 2> alleles;
-    /// How much more than the best pair of paths the best one with other pieces costs.
+    /// How much more than the pair of paths the best one costs that takes some unitig less often.
+    /// Which strand goes on which way past a unitig that both take is not in it.
     double margin = numeric_limits<double>::infinity();
     /// The cost of the pair's dearest step or flank fit.
     double worst = 0.0;
-    /// The share of the pieces' sequence inside the unit that is in neither allele.
+    /// The share of what the unitigs hold, reads and differences, that is in neither allele.
     double unused = 0.0;
     /// Whether both strands take the same path, as at a homozygous site.
     bool one_path = false;
@@ -123,30 +119,31 @@ struct UnitPaths {
 };
 
 /**
- * Return the paths of the two strands of a unit through `pieces`, the assembly's unitigs as
- * `join_unitigs` joins them.
+ * Return the paths of the two strands of a unit through `graph`.
  *
  * `contigs` are the assembly's haplotype contigs, and `guides` the strands' called bases, of which
- * only the flanks are used. A path costs its steps, in differences:
+ * only the flanks are used. The two paths are those that cost least in all. A cost is a number of
+ * differences, or of reads that should be there and are not:
  *
- * - An overlap, where the end of a piece is the start of the next, costs the differences in it, and
- *   10 kb over its length, so that the longer of two is taken.
- * - A bridge, where a contig holds the end of a piece and, further on, the start of the next, costs
- *   the differences of the two ends to it, and 1. The contig's bases go between them.
- * - A flank fit, at either end, costs the differences between the piece and the nearest
+ * - A unitig that neither path takes costs the reads it is made of, and the differences that it
+ *   alone has: its 31-mers in no other unitig and not in the flanks, over 31. Together the paths take
+ *   a unitig twice at most.
+ * - An overlap costs the reads that should have made it as long as the longest of either end: where
+ *   an end has a longer overlap, reads that span it are lacking.
+ * - A bridge, where a contig holds the end of a unitig and, further on, the start of the next, costs
+ *   the same for its overlap, or for its gap as an overlap of less than nothing, the differences of
+ *   the two ends to the contig, and 1. The contig's bases go in the gap. There is none between
+ *   unitigs that the assembler links.
+ * - A flank fit, at either end, costs the differences between the unitig and the nearest
  *   `UnitPathOptions::near_flank` bases of the strand's flank, 10 kb over the bases aligned, and
- *   how many more differences the piece has to the whole of this strand's flank than to that of the
- *   other's. Where a contig holds the end of the flank and, further on, the near end of a piece, it
- *   bridges the two as it does two pieces, at the cost of the flank's fit to the contig, the
- *   differences of the piece's end to it, and 1. Such a bridge is never next to another bridge,
- *   and is made only to a piece that no piece holding the flank leads to.
+ *   how many more differences the unitig has to the whole of this strand's flank than to that of the
+ *   other's. Where a contig holds the end of the flank and, further on, the near end of a unitig, it
+ *   bridges the two as it does two unitigs.
  *
- * The two strands' paths are taken together: the pair that costs least in all, counting
- * `UnitPathOptions::shared_base` for each base of a piece that both take, and the differences in
- * the sequence of the pieces that neither takes (its 31-mers that are in neither path nor in the
- * flanks, over 31).
+ * Where both paths take a unitig, the tails after it go to the strands so that a path takes as
+ * little as can be twice, and then so that each strand's flank after the unit fits best.
  */
-UnitPaths trace_unit(const vector<NamedBases>& pieces, const vector<NamedBases>& contigs,
+UnitPaths trace_unit(const UnitigGraph& graph, const vector<NamedBases>& contigs,
                      const array<ScaffoldGuide, 2>& guides, const PathAligner& align,
                      const UnitPathOptions& options = {});
 

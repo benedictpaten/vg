@@ -1128,8 +1128,8 @@ TEST_CASE("hifiasm is given a genome size in kilobases, and none where it is 0",
     chmod((bin + "/hifiasm").c_str(), 0700);
     const FirstOnPath stand_in(bin);
     const string directory = temp_file::create_directory();
-    auto arguments = [&directory](size_t genome_size) {
-        multipass::HifiasmAssembler().assemble(directory, "reads.fq", 4, true, genome_size, nullptr);
+    auto arguments = [&directory](size_t genome_size, bool hifi = false) {
+        multipass::HifiasmAssembler(hifi).assemble(directory, "reads.fq", 4, true, genome_size, nullptr);
         ifstream written(directory + "/arguments.txt");
         vector<string> lines;
         for (string line; getline(written, line);) {
@@ -1140,6 +1140,8 @@ TEST_CASE("hifiasm is given a genome size in kilobases, and none where it is 0",
     REQUIRE(arguments(100000)
             == vector<string>{"--ont", "-t", "4", "-f0", "--hg-size", "100.000k", "-o", "asm", "reads.fq"});
     REQUIRE(arguments(0) == vector<string>{"--ont", "-t", "4", "-f0", "-o", "asm", "reads.fq"});
+    // HiFi reads are what it takes them for where nothing is said.
+    REQUIRE(arguments(0, true) == vector<string>{"-t", "4", "-f0", "-o", "asm", "reads.fq"});
     temp_file::remove(directory);
     temp_file::remove(bin);
 }

@@ -6,7 +6,6 @@
 #include <fstream>
 #include <map>
 #include <numeric>
-#include <queue>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -28,12 +27,8 @@ constexpr size_t PATH_KMER = 31;
 /// One in this many of the k-mers, by their hash, is kept to find the sequence not used.
 constexpr uint64_t KMER_SAMPLE = 16;
 
-/// The bases over whose number the cost of an overlap or a flank fit is one difference.
+/// The bases over whose number the cost of a flank fit is one difference.
 constexpr double LENGTH_COST = 1e4;
-
-/// An end of a unitig: its place among the unitigs, and whether it is where the unitig stops, read
-/// forwards, or where it starts.
-using UnitigEnd = pair<size_t, bool>;
 
 /// Call `visit` with the place and the code of each k-mer of `bases`, read forwards, and that of
 /// its reverse complement. A base other than A, C, G and T counts as an A.
@@ -66,112 +61,6 @@ vector<pair<size_t, uint64_t>> sampled_kmers(const string& bases) {
     return sampled;
 }
 
-/// Return about how many differences there are between `a` and `b`: the distinct k-mers of one that
-/// the other lacks, over the length of one, whichever way round gives fewer.
-double differences_between(const string& a, const string& b) {
-    auto kmers = [](const string& bases) {
-        vector<uint64_t> codes;
-        codes.reserve(bases.size());
-        for_each_kmer(bases, [&](size_t, uint64_t forward, uint64_t) { codes.push_back(forward); });
-        std::ranges::sort(codes);
-        codes.erase(std::unique(codes.begin(), codes.end()), codes.end());
-        return codes;
-    };
-    const vector<uint64_t> in_a = kmers(a);
-    const vector<uint64_t> in_b = kmers(b);
-    vector<uint64_t> both;
-    std::ranges::set_intersection(in_a, in_b, std::back_inserter(both));
-    return (double)(std::min(in_a.size(), in_b.size()) - both.size()) / (double)PATH_KMER;
-}
-
-}
-
-vector<NamedBases> join_unitigs(const UnitigGraph& graph) {
-    const vector<NamedBases>& unitigs = graph.unitigs;
-    unordered_map<string, size_t> place;
-    for (size_t u = 0; u < unitigs.size(); ++u) {
-        place.emplace(unitigs[u].first, u);
-    }
-    // The longest overlap of each pair of ends, the lower by name first.
-    auto named = [&](const UnitigEnd& end) { return pair(unitigs[end.first].first, end.second); };
-    map<pair<UnitigEnd, UnitigEnd>, size_t> overlaps;
-    for (const UnitigLink& link : graph.links) {
-        const auto from = place.find(link.from);
-        const auto to = place.find(link.to);
-        if (from == place.end() || to == place.end() || from == to) {
-            continue;
-        }
-        pair<UnitigEnd, UnitigEnd> ends{{from->second, !link.from_reverse},
-                                        {to->second, link.to_reverse}};
-        if (named(ends.second) < named(ends.first)) {
-            std::swap(ends.first, ends.second);
-        }
-        size_t& longest = overlaps[ends];
-        longest = std::max(longest, link.overlap);
-    }
-    vector<tuple<size_t, UnitigEnd, UnitigEnd>> longest_first;
-    for (const auto& [ends, overlap] : overlaps) {
-        longest_first.emplace_back(overlap, ends.first, ends.second);
-    }
-    std::ranges::sort(longest_first, [&](const auto& a, const auto& b) {
-        if (get<0>(a) != get<0>(b)) {
-            return get<0>(a) > get<0>(b);
-        }
-        return tuple(named(get<1>(a)), named(get<2>(a))) < tuple(named(get<1>(b)), named(get<2>(b)));
-    });
-    map<UnitigEnd, pair<UnitigEnd, size_t>> joined;
-    for (const auto& [overlap, x, y] : longest_first) {
-        if (!joined.contains(x) && !joined.contains(y)) {
-            joined[x] = {y, overlap};
-            joined[y] = {x, overlap};
-        }
-    }
-    auto number = [](const string& name) {
-        string number = name.size() > 3 ? name.substr(3) : string();
-        number.erase(0, std::min(number.find_first_not_of('0'), number.size()));
-        while (!number.empty() && number.back() == 'l') {
-            number.pop_back();
-        }
-        return number;
-    };
-    vector<size_t> order(unitigs.size());
-    std::iota(order.begin(), order.end(), 0);
-    std::ranges::stable_sort(order, std::greater<>(),
-                             [&](size_t u) { return unitigs[u].second.size(); });
-    vector<char> taken(unitigs.size(), 0);
-    vector<NamedBases> pieces;
-    for (const size_t start : order) {
-        if (taken[start]) {
-            continue;
-        }
-        // Go back to the first unitig of the piece, or once round where it is a circle, and then
-        // read it out.
-        UnitigEnd at{start, false};
-        set<size_t> passed{start};
-        for (auto on = joined.find(at); on != joined.end(); on = joined.find(at)) {
-            const auto [unitig, stop] = on->second.first;
-            if (!passed.insert(unitig).second) {
-                break;
-            }
-            at = {unitig, !stop};
-        }
-        NamedBases piece{"j", ""};
-        for (size_t skip = 0;;) {
-            const auto [unitig, reverse] = at;
-            taken[unitig] = 1;
-            const string& bases = unitigs[unitig].second;
-            const string read = reverse ? reverse_complement(bases) : bases;
-            piece.first += "_" + number(unitigs[unitig].first) + (reverse ? "-" : "+");
-            piece.second += read.substr(std::min(skip, read.size()));
-            const auto on = joined.find({unitig, !reverse});
-            if (on == joined.end() || taken[on->second.first.first]) {
-                break;
-            }
-            tie(at, skip) = on->second;
-        }
-        pieces.push_back(std::move(piece));
-    }
-    return pieces;
 }
 
 PathAligner minimap2_aligner(const string& directory, int threads) {
@@ -234,58 +123,162 @@ PathAligner minimap2_aligner(const string& directory, int threads) {
 
 namespace {
 
-/// A way from the end of one oriented piece to the start of another.
+/// The most times the paths take one unitig, both together: once each, or one of them twice.
+constexpr int MOST_USES = 2;
+
+/// Tells apart choices that cost the same.
+constexpr double TIE = 1e-3;
+
+/// A cost below which two choices are the same.
+constexpr double EVEN = 1e-6;
+
+/// The least a unitig left out or shared costs for the flow to be tried without that.
+constexpr double WORTH_A_TRY = 5.0;
+
+/// Return the oriented sequence of `at`, twice a sequence's place and one more where it is reversed,
+/// read the other way.
+constexpr size_t flip(size_t at) {
+    return at ^ 1;
+}
+
+/// A step from one oriented unitig to another.
 struct Step {
-    double cost = 0.0;
-    /// The piece it goes to.
-    size_t to = 0;
-    /// The contig that bridges the two, as oriented in `UnitTracer::contigs`, and the stretch of it
-    /// between them; or none where the pieces overlap.
-    optional<size_t> contig;
-    size_t contig_from = 0;
-    size_t contig_to = 0;
-    /// The bases left off the end of the first piece and off the start of the second.
-    size_t trim = 0;
-    size_t skip = 0;
-};
-
-/// Where a strand's flank ends on an oriented piece, and what its fit costs.
-struct FlankFit {
-    size_t piece = 0;
-    double cost = 0.0;
-    size_t at = 0;
-    /// The contig that bridges the flank and the piece, as oriented in `UnitTracer::contigs`, and
-    /// the stretch of it between them; or none where the piece holds the flank.
-    optional<size_t> contig;
-    size_t contig_from = 0;
-    size_t contig_to = 0;
-};
-
-/// A strand's path from flank to flank.
-struct Path {
-    double cost = 0.0;
-    /// Where it starts on its first piece, the steps from there, and where it stops on its last.
-    const FlankFit* start = nullptr;
-    vector<const Step*> steps;
-    const FlankFit* stop = nullptr;
-};
-
-/// The stretch of a piece that a path takes, on the piece read forwards.
-struct Taken {
-    size_t piece = 0;
     size_t from = 0;
     size_t to = 0;
+    double cost = 0.0;
+    /// The bases at the start of the second that the first has too.
+    size_t overlap = 0;
+    /// The contig that gives the bases between the two, oriented, and the stretch of it; or none
+    /// where they overlap.
+    optional<size_t> contig;
+    size_t contig_from = 0;
+    size_t contig_to = 0;
 };
 
-/// Where a piece's end stops, or its start begins, on a target: the place, the bases of the piece
-/// beyond it, the differences, and the piece.
-using Landing = tuple<size_t, size_t, size_t, size_t>;
+/// Where a strand's flank ends on an oriented unitig, and what its fit costs. With a contig, that
+/// gives the bases between the flank and the unitig.
+struct FlankFit {
+    size_t unitig = 0;
+    double cost = 0.0;
+    size_t at = 0;
+    optional<size_t> contig;
+    size_t contig_from = 0;
+    size_t contig_to = 0;
+};
 
-/// The work of `trace_unit`. An oriented piece, or contig, is twice its place, and one more where
+/// A strand's path: the flank fits it starts and stops at, and the steps between.
+struct Path {
+    const FlankFit* start = nullptr;
+    vector<Step> steps;
+    const FlankFit* stop = nullptr;
+
+    /// Return the oriented unitigs it takes, in order.
+    vector<size_t> unitigs() const {
+        vector<size_t> taken{start->unitig};
+        for (const Step& step : steps) {
+            taken.push_back(step.to);
+        }
+        return taken;
+    }
+};
+
+/// The cheapest flow through a graph where what an arc costs is a convex function of its flow.
+class ConvexFlow {
+public:
+    explicit ConvexFlow(size_t nodes) : least(nodes), by(nodes), seen(nodes) {}
+
+    /// Add an arc for up to `most` units, the k-th of which costs `price(k)`, never less than the
+    /// one before. Return its number.
+    size_t add(size_t from, size_t to, vector<double> prices, int flow = 0) {
+        arcs.push_back(Arc{from, to, std::move(prices), flow});
+        return arcs.size() - 1;
+    }
+
+    /// Move units round cycles of arcs for as long as that saves. No flow with as much from and to
+    /// each node is cheaper then.
+    void improve() {
+        while (move_round_a_cycle()) {
+        }
+    }
+
+    int flow(size_t arc) const { return arcs[arc].flow; }
+
+private:
+    struct Arc {
+        size_t from = 0;
+        size_t to = 0;
+        vector<double> prices;
+        int flow = 0;
+    };
+
+    /// One more unit along an arc, or one fewer.
+    struct Move {
+        size_t from, to, arc;
+        int change;
+        double cost;
+    };
+
+    bool move_round_a_cycle();
+
+    vector<Arc> arcs;
+    vector<double> least;
+    vector<size_t> by;
+    vector<size_t> seen;
+};
+
+bool ConvexFlow::move_round_a_cycle() {
+    vector<Move> moves;
+    for (size_t a = 0; a < arcs.size(); ++a) {
+        const Arc& arc = arcs[a];
+        if (arc.flow < (int)arc.prices.size()) {
+            moves.push_back(Move{arc.from, arc.to, a, 1, arc.prices[arc.flow]});
+        }
+        if (arc.flow > 0) {
+            moves.push_back(Move{arc.to, arc.from, a, -1, -arc.prices[arc.flow - 1]});
+        }
+    }
+    // Bellman and Ford's search from everywhere at once. The moves that last lowered each node
+    // form a cycle only where it costs less than nothing.
+    constexpr size_t none = numeric_limits<size_t>::max();
+    std::ranges::fill(least, 0.0);
+    std::ranges::fill(by, none);
+    for (bool lowered = true; lowered;) {
+        lowered = false;
+        for (size_t m = 0; m < moves.size(); ++m) {
+            const Move& move = moves[m];
+            if (least[move.from] + move.cost < least[move.to] - EVEN) {
+                least[move.to] = least[move.from] + move.cost;
+                by[move.to] = m;
+                lowered = true;
+            }
+        }
+        std::ranges::fill(seen, none);
+        for (size_t start = 0; start < by.size(); ++start) {
+            size_t at = start;
+            while (by[at] != none && seen[at] == none) {
+                seen[at] = start;
+                at = moves[by[at]].from;
+            }
+            if (by[at] == none || seen[at] != start) {
+                continue;
+            }
+            const size_t first = at;
+            do {
+                const Move& move = moves[by[at]];
+                arcs[move.arc].flow += move.change;
+                at = move.from;
+            } while (at != first);
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The work of `trace_unit`. An oriented unitig, or contig, is twice its place, and one more where
 /// it is reversed.
 class UnitTracer {
 public:
-    UnitTracer(const vector<NamedBases>& pieces, const vector<NamedBases>& contigs,
+    UnitTracer(const UnitigGraph& graph, const vector<NamedBases>& contigs,
                const array<ScaffoldGuide, 2>& guides, const PathAligner& align,
                const UnitPathOptions& options);
 
@@ -295,54 +288,88 @@ private:
     /// Return `sequences`, each forwards and then reversed, its name with `+` or `-` after it.
     static vector<NamedBases> both_ways(const vector<NamedBases>& sequences);
 
-    /// Find the steps between the pieces.
+    /// Find the steps between the unitigs.
     void find_steps();
 
-    /// Find where the strands' flanks are on the pieces, or on contigs that hold an end of one.
+    /// Find where the strands' flanks are on the unitigs, or on contigs that hold an end of one.
     void find_flanks();
 
-    /// Return which pieces a path that starts on a piece of `from` (`side` 0) goes on to, or a path
-    /// that stops on one (`side` 1) comes from.
-    vector<char> led_to_from(const vector<FlankFit>& from, int side) const;
+    /// Return what it costs for neither path to take each unitig: the reads it is made of, and the
+    /// differences it alone has, its sampled 31-mers in no other and not in the flanks over 31.
+    vector<double> own_evidence() const;
+
+    /// The cheapest flow of the two paths.
+    struct Flow {
+        double cost = 0.0;
+        /// How often it takes each step, and each unitig.
+        vector<int> steps;
+        vector<int> unitigs;
+        /// Each strand's fit of its flank before the unit and of that after it.
+        array<array<const FlankFit*, 2>, 2> ends{};
+        /// The dearest step that it takes more often one way round than the other, so that it is
+        /// not two paths, if any.
+        optional<size_t> uneven;
+    };
+
+    /// Return the cheapest flow without the steps that are `closed` and that takes each unitig
+    /// `most` times or less, or nothing where there is none.
+    optional<Flow> cheapest_flow(const vector<char>& closed, const vector<int>& most) const;
 
     /// Return where the end of `flank` at the unit is on `target`, where `hit` aligns the two up to
     /// near it. `side` is 0 for a flank before the unit and 1 for one after it.
     static size_t bound_on(const string& target, const string& flank, const PathHit& hit, int side);
 
-    /// Return the stretches of contigs that `path` takes, in order.
-    vector<string> bridges_of(const Path& path) const;
+    /// Find the cheapest two paths, one from each strand's flank before the unit and one to each
+    /// strand's after it, and the flow that they are. Return whether there are two.
+    bool find_paths(array<Path, 2>& paths, Flow& flow) const;
 
-    /// Return the paths of strand `strand`, the cheapest first.
-    vector<Path> paths_of(int strand) const;
+    /// Return how much more than `flow` the cheapest one costs that takes some unitig less often.
+    double margin_of(const Flow& flow) const;
 
-    /// Return what `path` takes of each piece, in order.
-    vector<Taken> taken_by(const Path& path) const;
+    /// Return the two paths that `flow` is. Where it is none, return nothing and set `astray` to the
+    /// steps of which it should not take one.
+    optional<array<Path, 2>> join_steps(const Flow& flow, vector<size_t>& astray) const;
 
-    /// Return the allele `path` spells for strand `strand`.
-    ScaffoldedAllele spell(const Path& path, int strand) const;
+    /// Change the two paths' tails where they meet, for as long as that is better.
+    void change_tails(array<Path, 2>& paths) const;
 
-    const vector<NamedBases> pieces;
+    /// Return the bases of the unitigs that the path takes more than once.
+    size_t repeated(const Path& path) const;
+
+    /// Return `step` read the other way.
+    Step reverse_of(const Step& step) const;
+
+    /// Return the allele `path` spells for strand `strand`, or nothing where it stops before it
+    /// starts.
+    optional<ScaffoldedAllele> spell(const Path& path, int strand) const;
+
+    const vector<NamedBases> unitigs;
     const vector<NamedBases> contigs;
     const array<ScaffoldGuide, 2>& guides;
     const PathAligner& align;
     const UnitPathOptions& options;
-    unordered_map<string, size_t> piece_named;
-    /// The steps from each piece, the cheapest first, one to each other piece.
-    vector<vector<Step>> steps;
-    /// Where a piece's end stops (0), or its start begins (1), on each contig.
-    vector<array<vector<Landing>, 2>> on_contigs;
+    const vector<UnitigLink>& links;
+    const vector<size_t>& reads;
+    /// The starts of one haplotype's reads a base.
+    const double read_starts;
+    vector<Step> steps;
+    /// `own_evidence` of each unitig.
+    vector<double> own;
+    /// The longest overlap of each oriented unitig's end.
+    vector<size_t> longest;
+    /// Where a unitig ends (0), or starts (1), on each contig: the place, the bases of the unitig
+    /// beyond it, the differences, and the unitig.
+    vector<array<vector<tuple<size_t, size_t, size_t, size_t>>, 2>> on_contigs;
     /// Each strand's fits of its flank before the unit and of that after it.
     array<array<vector<FlankFit>, 2>, 2> fits;
 };
 
-UnitTracer::UnitTracer(const vector<NamedBases>& pieces, const vector<NamedBases>& contigs,
+UnitTracer::UnitTracer(const UnitigGraph& graph, const vector<NamedBases>& contigs,
                        const array<ScaffoldGuide, 2>& guides, const PathAligner& align,
                        const UnitPathOptions& options)
-    : pieces(both_ways(pieces)), contigs(both_ways(contigs)), guides(guides), align(align),
-      options(options), steps(this->pieces.size()) {
-    for (size_t p = 0; p < this->pieces.size(); ++p) {
-        piece_named.emplace(this->pieces[p].first, p);
-    }
+    : unitigs(both_ways(graph.unitigs)), contigs(both_ways(contigs)), guides(guides), align(align),
+      options(options), links(graph.links), reads(graph.reads), read_starts(graph.read_starts),
+      longest(unitigs.size(), 0) {
 }
 
 vector<NamedBases> UnitTracer::both_ways(const vector<NamedBases>& sequences) {
@@ -355,87 +382,101 @@ vector<NamedBases> UnitTracer::both_ways(const vector<NamedBases>& sequences) {
 }
 
 void UnitTracer::find_steps() {
-    // The two ends of each piece, to be aligned to the pieces and the contigs.
-    vector<NamedBases> tips;
-    for (const auto& [name, bases] : pieces) {
-        tips.emplace_back(name + "|E",
-                          bases.substr(bases.size() - std::min(options.tip, bases.size())));
-        tips.emplace_back(name + "|S", bases.substr(0, options.tip));
+    unordered_map<string, size_t> named;
+    for (size_t x = 0; x < unitigs.size(); ++x) {
+        named.emplace(unitigs[x].first, x);
     }
-    auto landings = [&](const vector<NamedBases>& targets, bool on_pieces) {
-        unordered_map<string, size_t> named;
-        for (size_t t = 0; t < targets.size(); ++t) {
-            named.emplace(targets[t].first, t);
+    // The links, each both ways round, the longest of each pair.
+    map<pair<size_t, size_t>, Step> between;
+    for (const UnitigLink& link : links) {
+        const auto from = named.find(link.from + (link.from_reverse ? "-" : "+"));
+        const auto to = named.find(link.to + (link.to_reverse ? "-" : "+"));
+        if (from == named.end() || to == named.end()
+            || link.overlap >= std::min(unitigs[from->second].second.size(),
+                                        unitigs[to->second].second.size())) {
+            continue;
         }
-        vector<array<vector<Landing>, 2>> found(targets.size());
-        if (targets.empty()) {
-            return found;
+        for (const auto& [x, y] : {pair(from->second, to->second),
+                                   pair(flip(to->second), flip(from->second))}) {
+            Step& step = between[{x, y}];
+            step.from = x;
+            step.to = y;
+            step.overlap = std::max(step.overlap, link.overlap);
+            longest[x] = std::max(longest[x], step.overlap);
         }
-        for (const PathHit& hit : align(tips, targets)) {
-            const size_t target = named.at(hit.target);
-            const size_t piece = piece_named.at(hit.query.substr(0, hit.query.size() - 2));
-            if (hit.target_to - hit.target_from < options.min_overlap
-                || (on_pieces && target / 2 == piece / 2)) {
-                continue;
-            }
-            const size_t before = hit.query_from;
-            const size_t after = hit.query_length - hit.query_to;
-            const size_t slack = options.end_slack;
-            if (hit.query.back() == 'E') {
-                if (after < slack && (before < slack || hit.target_from < slack)) {
-                    found[target][0].emplace_back(hit.target_to, after, hit.differences, piece);
-                }
-            } else if (before < slack
-                       && (after < slack || hit.target_length - hit.target_to < slack)) {
-                found[target][1].emplace_back(hit.target_from, before, hit.differences, piece);
-            }
-        }
-        return found;
+    }
+    // The end of a unitig is that of its reverse's start.
+    auto passed_over = [&](size_t x, size_t y, double overlap) {
+        return read_starts * (std::max((double)longest[x], (double)longest[flip(y)]) - overlap);
     };
-    const vector<array<vector<Landing>, 2>> on_pieces = landings(pieces, true);
-    for (size_t y = 0; y < pieces.size(); ++y) {
-        for (const auto& [to, trim, differences, x] : on_pieces[y][0]) {
-            // The start of the one has to be on the other as far from its end.
-            const size_t length = pieces[x].second.size();
-            const bool agreed = std::ranges::any_of(on_pieces[x][1], [&, to = to](const Landing& start) {
-                const int64_t overlap = (int64_t)length - (int64_t)get<0>(start);
-                return get<3>(start) == y
-                       && std::abs(overlap - (int64_t)to) <= (int64_t)(options.end_slack + to / 100);
-            });
-            if (!agreed || to >= length || to + options.end_slack >= pieces[y].second.size()) {
+    for (auto& [ends, step] : between) {
+        step.cost = passed_over(step.from, step.to, (double)step.overlap);
+    }
+    // Where the unitigs' ends are on the contigs.
+    on_contigs.resize(contigs.size());
+    if (!contigs.empty()) {
+        vector<NamedBases> tips;
+        for (const auto& [name, bases] : unitigs) {
+            tips.emplace_back(name, bases.substr(bases.size() - std::min(options.tip, bases.size())));
+        }
+        unordered_map<string, size_t> contig_named;
+        for (size_t t = 0; t < contigs.size(); ++t) {
+            contig_named.emplace(contigs[t].first, t);
+        }
+        for (const PathHit& hit : align(tips, contigs)) {
+            const size_t beyond = hit.query_length - hit.query_to;
+            if (hit.target_to - hit.target_from < options.min_overlap || beyond > options.end_slack) {
                 continue;
             }
-            const double cost = differences_between(pieces[x].second.substr(length - to),
-                                                    pieces[y].second.substr(0, to))
-                                + LENGTH_COST / (double)to;
-            steps[x].push_back(Step{.cost = cost, .to = y, .trim = trim, .skip = to});
+            // The end of a unitig on a contig is where its reverse starts on the contig's.
+            const size_t t = contig_named.at(hit.target);
+            const size_t x = named.at(hit.query);
+            on_contigs[t][0].emplace_back(hit.target_to, beyond, hit.differences, x);
+            on_contigs[flip(t)][1].emplace_back(hit.target_length - hit.target_to, beyond,
+                                                hit.differences, flip(x));
         }
     }
-    on_contigs = landings(contigs, false);
+    map<pair<size_t, size_t>, Step> bridges;
     for (size_t t = 0; t < contigs.size(); ++t) {
-        for (vector<Landing>& side : on_contigs[t]) {
-            std::ranges::sort(side, {}, [&](const Landing& landing) {
-                const auto& [at, beyond, differences, piece] = landing;
-                return tuple(at, beyond, differences, pieces[piece].first);
-            });
+        for (auto& side : on_contigs[t]) {
+            std::ranges::sort(side);
         }
         for (const auto& [from, trim, end_differences, x] : on_contigs[t][0]) {
             for (const auto& [to, skip, start_differences, y] : on_contigs[t][1]) {
-                if (to >= from && to - from <= options.max_bridge && x / 2 != y / 2) {
-                    steps[x].push_back(Step{.cost = (double)(end_differences + start_differences) + 1.0,
-                                            .to = y, .contig = t, .contig_from = from,
-                                            .contig_to = to, .trim = trim, .skip = skip});
+                const double gap = (double)to + (double)trim + (double)skip - (double)from;
+                if (x / 2 == y / 2 || gap > (double)options.max_bridge
+                    || gap < -(double)options.tip) {
+                    continue;
+                }
+                const size_t end = from + trim;
+                const size_t start = to - std::min(to, skip);
+                Step step{.from = x, .to = y,
+                          .cost = passed_over(x, y, (double)end - (double)start)
+                                  + (double)(end_differences + start_differences) + 1.0,
+                          .overlap = end > start ? end - start : 0};
+                if (step.overlap >= std::min(unitigs[x].second.size(), unitigs[y].second.size())) {
+                    continue;
+                }
+                if (end < start) {
+                    step.contig = t;
+                    step.contig_from = end;
+                    step.contig_to = start;
+                }
+                const auto [known, fresh] = bridges.try_emplace({x, y}, step);
+                if (!fresh && step.cost < known->second.cost) {
+                    known->second = step;
                 }
             }
         }
     }
-    // Of several ways from one piece to another, the cheapest, and an overlap over a bridge.
-    for (vector<Step>& from : steps) {
-        std::ranges::stable_sort(from, {}, [&](const Step& step) {
-            return tuple(step.cost, pieces[step.to].first, !step.contig);
-        });
-        set<size_t> reached;
-        std::erase_if(from, [&](const Step& step) { return !reached.insert(step.to).second; });
+    // The contigs' steps are for unitigs that the assembler does not link.
+    between.merge(bridges);
+    for (const auto& [ends, step] : between) {
+        // Each is there both ways round. One is enough, and none leads back along its own unitig.
+        const pair<size_t, size_t> reverse(flip(step.to), flip(step.from));
+        if (ends <= reverse && step.to != flip(step.from)) {
+            steps.push_back(step);
+        }
     }
 }
 
@@ -455,41 +496,17 @@ size_t UnitTracer::bound_on(const string& target, const string& flank, const Pat
     return side == 0 ? hit.target_to + further : hit.target_from - further;
 }
 
-vector<char> UnitTracer::led_to_from(const vector<FlankFit>& from, int side) const {
-    vector<vector<size_t>> next(pieces.size());
-    for (size_t x = 0; x < pieces.size(); ++x) {
-        for (const Step& step : steps[x]) {
-            side == 0 ? next[x].push_back(step.to) : next[step.to].push_back(x);
-        }
-    }
-    vector<char> reached(pieces.size(), 0);
-    vector<size_t> open;
-    for (const FlankFit& fit : from) {
-        open.push_back(fit.piece);
-    }
-    while (!open.empty()) {
-        const size_t piece = open.back();
-        open.pop_back();
-        for (const size_t to : next[piece]) {
-            if (!reached[to]) {
-                reached[to] = 1;
-                open.push_back(to);
-            }
-        }
-    }
-    return reached;
-}
-
 void UnitTracer::find_flanks() {
-    // The pieces and then the contigs, which `FlankFit::piece` counts on through here.
-    vector<NamedBases> targets = pieces;
+    // The unitigs and then the contigs, which `FlankFit::unitig` counts on through here.
+    vector<NamedBases> targets = unitigs;
     targets.insert(targets.end(), contigs.begin(), contigs.end());
     unordered_map<string, size_t> named;
     for (size_t t = 0; t < targets.size(); ++t) {
         named.emplace(targets[t].first, t);
     }
-    // Each strand's flank before the unit and after it: the bases nearest the unit, and all.
-    array<array<array<vector<FlankFit>, 2>, 2>, 2> found;
+    // Each strand's flank before the unit and after it: the bases nearest the unit, and all. The
+    // cheapest fit on each target.
+    array<array<array<map<size_t, FlankFit>, 2>, 2>, 2> found;
     for (int whole = 0; whole < 2; ++whole) {
         const size_t most = whole ? string::npos : options.near_flank;
         vector<NamedBases> flanks;
@@ -509,219 +526,61 @@ void UnitTracer::find_flanks() {
                 continue;
             }
             const size_t target = named.at(hit.target);
-            found[whole][strand][side].push_back(FlankFit{
-                .piece = target, .cost = (double)hit.differences + LENGTH_COST / (double)aligned,
-                .at = bound_on(targets[target].second, flanks[2 * strand + side].second, hit, side)});
-        }
-    }
-    auto cheapest_on = [](const vector<FlankFit>& on, size_t target) {
-        const FlankFit* cheapest = nullptr;
-        for (const FlankFit& fit : on) {
-            if (fit.piece == target
-                && (!cheapest || pair(fit.cost, fit.at) < pair(cheapest->cost, cheapest->at))) {
-                cheapest = &fit;
+            const FlankFit fit{
+                .unitig = target, .cost = (double)hit.differences + LENGTH_COST / (double)aligned,
+                .at = bound_on(targets[target].second, flanks[2 * strand + side].second, hit, side)};
+            const auto [known, fresh] = found[whole][strand][side].try_emplace(target, fit);
+            if (!fresh && pair(fit.cost, fit.at) < pair(known->second.cost, known->second.at)) {
+                known->second = fit;
             }
         }
-        return cheapest;
-    };
+    }
     for (int strand = 0; strand < 2; ++strand) {
         for (int side = 0; side < 2; ++side) {
-            // Of several ways onto a piece, the cheapest, and one with no bridge over a bridge.
-            auto add = [&](const FlankFit& fit) {
-                vector<FlankFit>& on = fits[strand][side];
-                const auto known = std::ranges::find(on, fit.piece, &FlankFit::piece);
-                if (known == on.end()) {
-                    on.push_back(fit);
-                } else if (tuple(fit.cost, fit.contig.has_value(), fit.at)
-                           < tuple(known->cost, known->contig.has_value(), known->at)) {
-                    *known = fit;
-                }
-            };
-            // The flank on contigs, for the pieces that no piece holding it leads to.
+            map<size_t, FlankFit> on;
             vector<FlankFit> on_contig;
-            for (FlankFit fit : found[0][strand][side]) {
-                const FlankFit* to_own = cheapest_on(found[1][strand][side], fit.piece);
-                const FlankFit* to_other = cheapest_on(found[1][1 - strand][side], fit.piece);
-                if (to_own && to_other) {
-                    fit.cost += std::max(0.0, to_own->cost - to_other->cost);
+            for (auto [target, fit] : found[0][strand][side]) {
+                const auto to_own = found[1][strand][side].find(target);
+                const auto to_other = found[1][1 - strand][side].find(target);
+                if (to_own != found[1][strand][side].end() && to_other != found[1][1 - strand][side].end()) {
+                    fit.cost += std::max(0.0, to_own->second.cost - to_other->second.cost);
                 }
-                if (fit.piece < pieces.size()) {
-                    add(fit);
+                if (target < unitigs.size()) {
+                    on.emplace(target, fit);
                 } else {
                     on_contig.push_back(fit);
                 }
             }
-            const vector<char> led_to = led_to_from(fits[strand][side], side);
             for (const FlankFit& fit : on_contig) {
-                // The contig goes on from the flank to each piece whose near end it holds.
-                const size_t contig = fit.piece - pieces.size();
-                for (const auto& [at, beyond, differences, piece] : on_contigs[contig][1 - side]) {
+                // The contig goes on from the flank to each unitig whose near end it holds.
+                const size_t contig = fit.unitig - unitigs.size();
+                for (const auto& [at, beyond, differences, x] : on_contigs[contig][1 - side]) {
                     const size_t from = side == 0 ? fit.at : at;
                     const size_t to = side == 0 ? at : fit.at;
-                    if (!led_to[piece] && from <= to && to - from <= options.max_bridge) {
-                        add(FlankFit{.piece = piece, .cost = fit.cost + (double)differences + 1.0,
-                                     .at = side == 0 ? beyond : pieces[piece].second.size() - beyond,
-                                     .contig = contig, .contig_from = from, .contig_to = to});
+                    if (from > to || to - from > options.max_bridge) {
+                        continue;
+                    }
+                    const size_t passed = longest[side == 0 ? flip(x) : x];
+                    const FlankFit bridged{
+                        .unitig = x,
+                        .cost = fit.cost + (double)differences + 1.0
+                                + read_starts * (double)(passed + to - from),
+                        .at = side == 0 ? beyond : unitigs[x].second.size() - beyond,
+                        .contig = contig, .contig_from = from, .contig_to = to};
+                    const auto [known, fresh] = on.try_emplace(x, bridged);
+                    if (!fresh && bridged.cost < known->second.cost) {
+                        known->second = bridged;
                     }
                 }
             }
-        }
-    }
-}
-
-vector<Path> UnitTracer::paths_of(int strand) const {
-    /// A path so far, and the piece it is at from `from` on, or no piece where it is whole.
-    struct Reached {
-        Path path;
-        optional<size_t> piece;
-        size_t from = 0;
-        size_t order = 0;
-    };
-    // The cheapest first, and of equals the one found first.
-    auto later = [](const Reached& a, const Reached& b) {
-        return pair(a.path.cost, a.order) > pair(b.path.cost, b.order);
-    };
-    std::priority_queue<Reached, vector<Reached>, decltype(later)> open(later);
-    size_t made = 0;
-    for (const FlankFit& fit : fits[strand][0]) {
-        open.push(Reached{.path = Path{.cost = fit.cost, .start = &fit},
-                          .piece = fit.piece, .from = fit.at, .order = made++});
-    }
-    vector<size_t> passed(pieces.size(), 0);
-    vector<Path> paths;
-    while (!open.empty() && paths.size() < 10 * options.paths_through_piece) {
-        const Reached at = open.top();
-        open.pop();
-        if (!at.piece) {
-            paths.push_back(at.path);
-            continue;
-        }
-        if (++passed[*at.piece] > options.paths_through_piece) {
-            continue;
-        }
-        // Two bridges are never next to each other with a flank's one of them: the piece between
-        // them would be all that says the two contigs go together.
-        const bool flank_bridged = at.path.steps.empty() && at.path.start->contig;
-        const bool bridged = flank_bridged
-                             || (!at.path.steps.empty() && at.path.steps.back()->contig);
-        const auto stop = std::ranges::find(fits[strand][1], *at.piece, &FlankFit::piece);
-        if (stop != fits[strand][1].end() && stop->at >= at.from && !(bridged && stop->contig)) {
-            Reached whole{.path = at.path, .order = made++};
-            whole.path.cost += stop->cost;
-            whole.path.stop = &*stop;
-            open.push(std::move(whole));
-        }
-        for (const Step& step : steps[*at.piece]) {
-            // A path takes a piece once, whichever way round.
-            if ((flank_bridged && step.contig) || step.to / 2 == at.path.start->piece / 2
-                || std::ranges::any_of(at.path.steps, [&](const Step* taken) {
-                       return taken->to / 2 == step.to / 2;
-                   })) {
-                continue;
+            for (const auto& [target, fit] : on) {
+                fits[strand][side].push_back(fit);
             }
-            Reached next{.path = at.path, .piece = step.to, .from = step.skip, .order = made++};
-            next.path.cost += step.cost;
-            next.path.steps.push_back(&step);
-            open.push(std::move(next));
         }
     }
-    return paths;
 }
 
-vector<Taken> UnitTracer::taken_by(const Path& path) const {
-    vector<Taken> taken;
-    size_t piece = path.start->piece;
-    size_t from = path.start->at;
-    for (size_t s = 0; s <= path.steps.size(); ++s) {
-        const size_t length = pieces[piece].second.size();
-        const size_t to = std::max(from, s < path.steps.size() ? length - path.steps[s]->trim
-                                                               : path.stop->at);
-        taken.push_back(piece % 2 == 0 ? Taken{piece / 2, from, to}
-                                       : Taken{piece / 2, length - to, length - from});
-        if (s < path.steps.size()) {
-            piece = path.steps[s]->to;
-            from = path.steps[s]->skip;
-        }
-    }
-    return taken;
-}
-
-vector<string> UnitTracer::bridges_of(const Path& path) const {
-    vector<string> bridges;
-    auto add = [&](const auto& way) {
-        if (way.contig) {
-            bridges.push_back(contigs[*way.contig].second.substr(way.contig_from,
-                                                                 way.contig_to - way.contig_from));
-        }
-    };
-    add(*path.start);
-    for (const Step* step : path.steps) {
-        add(*step);
-    }
-    add(*path.stop);
-    return bridges;
-}
-
-ScaffoldedAllele UnitTracer::spell(const Path& path, int strand) const {
-    ScaffoldedAllele allele;
-    allele.start = guides[strand].before.size();
-    allele.end = allele.start + guides[strand].called.size();
-    auto add = [&](const NamedBases& source, size_t from, size_t to) {
-        const size_t at = allele.bases.size();
-        if (from < to) {
-            allele.bases.append(source.second, from, to - from);
-            allele.provenance.push_back(ScaffoldInterval{
-                .from = at, .to = allele.bases.size(), .from_contig = true, .source = source.first,
-                .source_from = (int64_t)from, .source_to = (int64_t)to});
-        }
-        allele.contigs.push_back(source.first);
-    };
-    allele.junctions.push_back(ScaffoldJunction::flank);
-    if (path.start->contig) {
-        add(contigs[*path.start->contig], path.start->contig_from, path.start->contig_to);
-        allele.junctions.push_back(ScaffoldJunction::dovetail);
-    }
-    size_t piece = path.start->piece;
-    size_t from = path.start->at;
-    for (const Step* step : path.steps) {
-        add(pieces[piece], from, pieces[piece].second.size() - step->trim);
-        if (step->contig) {
-            add(contigs[*step->contig], step->contig_from, step->contig_to);
-            allele.junctions.push_back(ScaffoldJunction::dovetail);
-        }
-        allele.junctions.push_back(ScaffoldJunction::dovetail);
-        piece = step->to;
-        from = step->skip;
-    }
-    add(pieces[piece], from, path.stop->at);
-    if (path.stop->contig) {
-        allele.junctions.push_back(ScaffoldJunction::dovetail);
-        add(contigs[*path.stop->contig], path.stop->contig_from, path.stop->contig_to);
-    }
-    allele.junctions.push_back(ScaffoldJunction::flank);
-    allele.contig_bases = allele.bases.size();
-    return allele;
-}
-
-UnitPaths UnitTracer::run() {
-    find_steps();
-    find_flanks();
-    const array<vector<Path>, 2> paths{paths_of(0), paths_of(1)};
-    UnitPaths best;
-    if (paths[0].empty() || paths[1].empty()) {
-        best.declined = "nopath";
-        return best;
-    }
-    // The sampled 31-mers of the pieces, less those in the flanks: what lies past the unit's ends
-    // is not for the alleles to account for.
-    vector<vector<pair<size_t, uint64_t>>> kmers;
-    vector<uint64_t> inside;
-    for (size_t p = 0; p < pieces.size(); p += 2) {
-        kmers.push_back(sampled_kmers(pieces[p].second));
-        for (const auto& [at, hash] : kmers.back()) {
-            inside.push_back(hash);
-        }
-    }
+vector<double> UnitTracer::own_evidence() const {
     vector<uint64_t> outside;
     for (const ScaffoldGuide& guide : guides) {
         for (const string* flank : {&guide.before, &guide.after}) {
@@ -730,130 +589,459 @@ UnitPaths UnitTracer::run() {
             }
         }
     }
-    for (vector<uint64_t>* hashes : {&inside, &outside}) {
-        std::ranges::sort(*hashes);
-        hashes->erase(std::unique(hashes->begin(), hashes->end()), hashes->end());
-    }
-    vector<uint64_t> every;
-    std::ranges::set_difference(inside, outside, std::back_inserter(every));
-    // What each path takes, and which of those 31-mers it has, a bit for each.
-    array<vector<vector<Taken>>, 2> taken;
-    array<vector<vector<uint64_t>>, 2> has;
-    array<vector<size_t>, 2> bridged;
-    auto count = [](const vector<uint64_t>& bits) {
-        return std::transform_reduce(bits.begin(), bits.end(), size_t(0), std::plus<>(),
-                                     [](uint64_t word) { return (size_t)std::popcount(word); });
-    };
-    for (int strand = 0; strand < 2; ++strand) {
-        for (const Path& path : paths[strand]) {
-            vector<uint64_t> bits(every.size() / 64 + 1, 0);
-            auto set = [&](uint64_t hash) {
-                const auto on = std::ranges::lower_bound(every, hash);
-                if (on != every.end() && *on == hash) {
-                    const size_t k = (size_t)(on - every.begin());
-                    bits[k / 64] |= uint64_t(1) << (k % 64);
-                }
-            };
-            taken[strand].push_back(taken_by(path));
-            for (const Taken& one : taken[strand].back()) {
-                const vector<pair<size_t, uint64_t>>& on = kmers[one.piece];
-                for (auto k = std::ranges::lower_bound(on, one.from, {}, &pair<size_t, uint64_t>::first);
-                     k != on.end() && k->first + PATH_KMER <= one.to; ++k) {
-                    set(k->second);
-                }
-            }
-            bridged[strand].push_back(0);
-            for (const string& bridge : bridges_of(path)) {
-                bridged[strand].back() += bridge.size();
-                for (const auto& [at, hash] : sampled_kmers(bridge)) {
-                    set(hash);
-                }
-            }
-            has[strand].push_back(std::move(bits));
+    std::ranges::sort(outside);
+    // Each unitig's 31-mers, one of each.
+    vector<pair<uint64_t, size_t>> inside;
+    for (size_t x = 0; x < unitigs.size(); x += 2) {
+        for (const auto& [at, hash] : sampled_kmers(unitigs[x].second)) {
+            inside.emplace_back(hash, x / 2);
         }
     }
-    // Every pair of paths by its cost.
-    struct Pair {
-        double cost = 0.0;
-        /// The bases that bridges give the two.
-        size_t bridged = 0;
-        size_t first = 0;
-        size_t second = 0;
-        size_t unused = 0;
+    std::ranges::sort(inside);
+    inside.erase(std::unique(inside.begin(), inside.end()), inside.end());
+    vector<double> evidence(reads.begin(), reads.end());
+    evidence.resize(unitigs.size() / 2, 0.0);
+    for (size_t k = 0; k < inside.size(); ++k) {
+        const uint64_t hash = inside[k].first;
+        if ((k == 0 || inside[k - 1].first != hash)
+            && (k + 1 == inside.size() || inside[k + 1].first != hash)
+            && !std::ranges::binary_search(outside, hash)) {
+            evidence[inside[k].second] += (double)KMER_SAMPLE / (double)PATH_KMER;
+        }
+    }
+    return evidence;
+}
+
+Step UnitTracer::reverse_of(const Step& step) const {
+    Step reverse = step;
+    reverse.from = flip(step.to);
+    reverse.to = flip(step.from);
+    if (step.contig) {
+        const size_t length = contigs[*step.contig].second.size();
+        reverse.contig = flip(*step.contig);
+        reverse.contig_from = length - step.contig_to;
+        reverse.contig_to = length - step.contig_from;
+    }
+    return reverse;
+}
+
+size_t UnitTracer::repeated(const Path& path) const {
+    set<size_t> once;
+    size_t bases = 0;
+    for (const size_t x : path.unitigs()) {
+        bases += once.insert(x / 2).second ? 0 : unitigs[x].second.size();
+    }
+    return bases;
+}
+
+optional<UnitTracer::Flow> UnitTracer::cheapest_flow(const vector<char>& closed,
+                                                       const vector<int>& most) const {
+    // The flow is of the two paths and of the same two read the other way, so that a unitig has as
+    // much flow each way round as the paths take it, whichever way they do. Each oriented unitig is
+    // an arc from its start, twice its number, to its end. Then come the flanks before the unit and
+    // those after it, each strand's as they are and reversed.
+    const size_t flanks = 2 * unitigs.size();
+    auto flank = [&](int strand, int side, bool reverse) {
+        return flanks + 4 * side + 2 * strand + reverse;
     };
-    vector<Pair> pairs;
-    vector<uint64_t> either(every.size() / 64 + 1);
-    for (size_t i = 0; i < paths[0].size(); ++i) {
-        for (size_t j = 0; j < paths[1].size(); ++j) {
-            std::ranges::transform(has[0][i], has[1][j], either.begin(), std::bit_or<>());
-            const size_t unused = every.size() - count(either);
-            size_t shared = 0;
-            for (const Taken& a : taken[0][i]) {
-                for (const Taken& b : taken[1][j]) {
-                    if (a.piece == b.piece) {
-                        const size_t from = std::max(a.from, b.from);
-                        const size_t to = std::min(a.to, b.to);
-                        shared += from < to ? to - from : 0;
+    double all = std::accumulate(own.begin(), own.end(), 1.0);
+    ConvexFlow flow(flanks + 8);
+    for (size_t x = 0; x < unitigs.size(); ++x) {
+        vector<double> prices(most[x / 2], 0.0);
+        if (!prices.empty()) {
+            prices[0] = -own[x / 2];
+        }
+        flow.add(2 * x, 2 * x + 1, prices);
+    }
+    // An arc each way round. The number of the first tells ties apart.
+    size_t number = 0;
+    auto add_both = [&](size_t from, size_t to, size_t to_reverse, size_t from_reverse, double cost,
+                        int uses) {
+        const double price = cost + TIE * (double)(++number * 7919 % 1009) / 1009.0;
+        all += uses * price;
+        const size_t arc = flow.add(from, to, vector<double>(uses, price));
+        flow.add(to_reverse, from_reverse, vector<double>(uses, price));
+        return arc;
+    };
+    vector<size_t> step_arcs;
+    for (size_t s = 0; s < steps.size(); ++s) {
+        const Step& step = steps[s];
+        step_arcs.push_back(add_both(2 * step.from + 1, 2 * step.to, 2 * flip(step.to) + 1,
+                                     2 * flip(step.from), step.cost, closed[s] ? 0 : MOST_USES));
+    }
+    vector<tuple<size_t, int, int, const FlankFit*>> fit_arcs;
+    for (int strand = 0; strand < 2; ++strand) {
+        for (int side = 0; side < 2; ++side) {
+            for (const FlankFit& fit : fits[strand][side]) {
+                const size_t x = fit.unitig;
+                fit_arcs.emplace_back(
+                    side == 0 ? add_both(flank(strand, 0, false), 2 * x, 2 * flip(x) + 1,
+                                         flank(strand, 0, true), fit.cost, 1)
+                              : add_both(2 * x + 1, flank(strand, 1, false), flank(strand, 1, true),
+                                         2 * flip(x), fit.cost, 1),
+                    strand, side, &fit);
+            }
+        }
+    }
+    // Start from paths straight from flank to flank, dearer than any others.
+    for (int strand = 0; strand < 2; ++strand) {
+        flow.add(flank(strand, 0, false), flank(strand, 1, false), {all}, 1);
+        flow.add(flank(strand, 1, true), flank(strand, 0, true), {all}, 1);
+    }
+    flow.improve();
+    Flow found;
+    for (const auto& [arc, strand, side, fit] : fit_arcs) {
+        if (flow.flow(arc) > 0) {
+            found.ends[strand][side] = fit;
+            found.cost += fit->cost;
+        }
+    }
+    for (const auto& ends : found.ends) {
+        if (ends[0] == nullptr || ends[1] == nullptr) {
+            return nullopt;
+        }
+    }
+    for (size_t s = 0; s < steps.size(); ++s) {
+        found.steps.push_back(flow.flow(step_arcs[s]));
+        found.cost += found.steps[s] * steps[s].cost;
+        if (found.steps[s] != flow.flow(step_arcs[s] + 1)
+            && (!found.uneven || steps[s].cost > steps[*found.uneven].cost)) {
+            found.uneven = s;
+        }
+    }
+    for (size_t x = 0; x < unitigs.size(); x += 2) {
+        found.unitigs.push_back(flow.flow(x));
+        found.cost += found.unitigs.back() == 0 ? own[x / 2] : 0.0;
+    }
+    return found;
+}
+
+bool UnitTracer::find_paths(array<Path, 2>& paths, Flow& flow) const {
+    vector<char> closed(steps.size(), 0);
+    const vector<int> most(own.size(), MOST_USES);
+    optional<Flow> found = cheapest_flow(closed, most);
+    while (found) {
+        if (found->uneven) {
+            closed[*found->uneven] = 1;
+            found = cheapest_flow(closed, most);
+            continue;
+        }
+        vector<size_t> astray;
+        if (optional<array<Path, 2>> joined = join_steps(*found, astray)) {
+            paths = std::move(*joined);
+            flow = std::move(*found);
+            return true;
+        }
+        // Close the one that costs least to do without.
+        found.reset();
+        optional<size_t> close;
+        for (const size_t s : astray) {
+            closed[s] = 1;
+            optional<Flow> without = cheapest_flow(closed, most);
+            closed[s] = 0;
+            if (without && (!found || without->cost < found->cost)) {
+                found = std::move(without);
+                close = s;
+            }
+        }
+        if (close) {
+            closed[*close] = 1;
+        }
+    }
+    return false;
+}
+
+double UnitTracer::margin_of(const Flow& flow) const {
+    double margin = numeric_limits<double>::infinity();
+    const vector<char> closed(steps.size(), 0);
+    vector<int> most(own.size(), MOST_USES);
+    for (size_t u = 0; u < own.size(); ++u) {
+        if (flow.unitigs[u] > 0) {
+            most[u] = flow.unitigs[u] - 1;
+            if (const optional<Flow> other = cheapest_flow(closed, most)) {
+                margin = std::min(margin, std::max(0.0, other->cost - flow.cost));
+            }
+            most[u] = MOST_USES;
+        }
+    }
+    return margin;
+}
+
+optional<array<Path, 2>> UnitTracer::join_steps(const Flow& flow, vector<size_t>& astray) const {
+    // A walk along steps, each with the way round it is taken, from one flank to another.
+    struct Walk {
+        size_t first;
+        vector<pair<size_t, bool>> taken;
+        int from;
+        int to;
+    };
+    // The flanks, numbered as twice the side and the strand, are at these unitigs' ends.
+    array<size_t, 4> flank_at;
+    for (int f = 0; f < 4; ++f) {
+        const size_t x = flow.ends[f % 2][f / 2]->unitig;
+        flank_at[f] = f < 2 ? x : flip(x);
+    }
+    vector<vector<size_t>> out(unitigs.size());
+    vector<int> left = flow.steps;
+    for (size_t s = 0; s < steps.size(); ++s) {
+        if (left[s] > 0) {
+            out[steps[s].from].push_back(s);
+            out[flip(steps[s].to)].push_back(s);
+        }
+    }
+    auto go_on = [&](size_t x, vector<pair<size_t, bool>>& taken) {
+        while (true) {
+            const auto next = std::ranges::find_if(out[x], [&](size_t s) { return left[s] > 0; });
+            if (next == out[x].end()) {
+                return x;
+            }
+            --left[*next];
+            const bool reverse = steps[*next].from != x;
+            taken.emplace_back(*next, reverse);
+            x = reverse ? flip(steps[*next].from) : steps[*next].to;
+        }
+    };
+    auto passed = [&](const Walk& walk) {
+        vector<size_t> at{walk.first};
+        for (const auto& [s, reverse] : walk.taken) {
+            at.push_back(reverse ? flip(steps[s].from) : steps[s].to);
+        }
+        return at;
+    };
+    vector<Walk> walks;
+    array<bool, 4> ended{};
+    for (int f = 0; f < 4; ++f) {
+        if (ended[f]) {
+            continue;
+        }
+        ended[f] = true;
+        Walk walk{.first = flank_at[f], .taken = {}, .from = f, .to = -1};
+        const size_t last = go_on(walk.first, walk.taken);
+        for (int g = 3; g >= 0 && walk.to < 0; --g) {
+            if (!ended[g] && flank_at[g] == flip(last)) {
+                walk.to = g;
+                ended[g] = true;
+            }
+        }
+        if (walk.to < 0) {
+            return nullopt;
+        }
+        walks.push_back(std::move(walk));
+    }
+    // What none took is loops from unitigs that one of them passes, or by themselves.
+    for (bool found = true; found;) {
+        found = false;
+        for (Walk& walk : walks) {
+            const vector<size_t> at = passed(walk);
+            for (size_t i = 0; i < at.size() && !found; ++i) {
+                vector<pair<size_t, bool>> loop;
+                go_on(at[i], loop);
+                found = !loop.empty();
+                walk.taken.insert(walk.taken.begin() + i, loop.begin(), loop.end());
+            }
+        }
+    }
+    for (size_t s = 0; s < steps.size(); ++s) {
+        if (left[s] > 0) {
+            astray.push_back(s);
+        }
+    }
+    if (!astray.empty()) {
+        return nullopt;
+    }
+    auto reverse = [&](Walk& walk) {
+        walk.first = flip(passed(walk).back());
+        std::ranges::reverse(walk.taken);
+        for (auto& [s, reversed] : walk.taken) {
+            reversed = !reversed;
+        }
+        std::swap(walk.from, walk.to);
+    };
+    if (walks[0].to < 2) {
+        // Both flanks before the unit are on one walk and those after it on the other. They change
+        // tails where they meet.
+        const vector<size_t> at = passed(walks[0]);
+        bool met = false;
+        for (int way = 0; way < 2 && !met; ++way) {
+            reverse(walks[1]);
+            const vector<size_t> other = passed(walks[1]);
+            for (size_t i = 0; i < at.size() && !met; ++i) {
+                const auto here = std::ranges::find(other, at[i]);
+                if (here == other.end()) {
+                    continue;
+                }
+                const size_t j = here - other.begin();
+                const vector<pair<size_t, bool>> tail(walks[0].taken.begin() + i, walks[0].taken.end());
+                walks[0].taken.resize(i);
+                walks[0].taken.insert(walks[0].taken.end(), walks[1].taken.begin() + j, walks[1].taken.end());
+                walks[1].taken.resize(j);
+                walks[1].taken.insert(walks[1].taken.end(), tail.begin(), tail.end());
+                std::swap(walks[0].to, walks[1].to);
+                reverse(walks[1]);
+                met = true;
+            }
+        }
+        if (!met) {
+            for (size_t s = 0; s < steps.size(); ++s) {
+                if (flow.steps[s] > 0) {
+                    astray.push_back(s);
+                }
+            }
+            return nullopt;
+        }
+    }
+    array<Path, 2> paths;
+    for (const Walk& walk : walks) {
+        Path& path = paths[walk.from];
+        path.start = flow.ends[walk.from][0];
+        path.stop = flow.ends[walk.to - 2][1];
+        for (const auto& [s, reversed] : walk.taken) {
+            path.steps.push_back(reversed ? reverse_of(steps[s]) : steps[s]);
+        }
+    }
+    return paths;
+}
+
+void UnitTracer::change_tails(array<Path, 2>& paths) const {
+    // Where both take a unitig nothing says which goes on which way. So they change tails there
+    // where that leaves less that one path takes twice, and then where each strand's flank after
+    // the unit is the better fit.
+    auto changed = [&](size_t i, size_t j) {
+        array<Path, 2> other = paths;
+        other[0].steps.assign(paths[0].steps.begin(), paths[0].steps.begin() + i);
+        other[0].steps.insert(other[0].steps.end(), paths[1].steps.begin() + j, paths[1].steps.end());
+        other[1].steps.assign(paths[1].steps.begin(), paths[1].steps.begin() + j);
+        other[1].steps.insert(other[1].steps.end(), paths[0].steps.begin() + i, paths[0].steps.end());
+        std::swap(other[0].stop, other[1].stop);
+        return other;
+    };
+    auto stop_cost = [&](int strand, const FlankFit* stop) {
+        const auto own = std::ranges::find(fits[strand][1], stop->unitig, &FlankFit::unitig);
+        return own == fits[strand][1].end() ? numeric_limits<double>::infinity() : own->cost;
+    };
+    auto worth = [&](const array<Path, 2>& two) {
+        return pair(repeated(two[0]) + repeated(two[1]),
+                    stop_cost(0, two[0].stop) + stop_cost(1, two[1].stop));
+    };
+    for (bool better = true; better;) {
+        better = false;
+        const array<vector<size_t>, 2> passed{paths[0].unitigs(), paths[1].unitigs()};
+        auto least = worth(paths);
+        array<Path, 2> best = paths;
+        for (size_t i = passed[0].size(); i-- > 0;) {
+            for (size_t j = passed[1].size(); j-- > 0;) {
+                if (passed[0][i] == passed[1][j]) {
+                    array<Path, 2> other = changed(i, j);
+                    if (const auto now = worth(other); now < least) {
+                        least = now;
+                        best = std::move(other);
+                        better = true;
                     }
                 }
             }
-            pairs.push_back(Pair{.cost = paths[0][i].cost + paths[1][j].cost
-                                         + (double)(unused * KMER_SAMPLE) / (double)PATH_KMER
-                                         + options.shared_base * (double)shared,
-                                 .bridged = bridged[0][i] + bridged[1][j],
-                                 .first = i, .second = j, .unused = unused});
         }
+        paths = std::move(best);
     }
-    // Of pairs that cost the same, the one that takes most from pieces.
-    const Pair least = std::ranges::min(pairs, {}, [](const Pair& one) {
-        return tuple(one.cost, one.bridged, one.first, one.second);
-    });
-    // The pieces of a pair, whichever strand takes which.
-    auto pieces_of = [&](const Pair& one) {
-        set<set<size_t>> of_strands;
-        for (int strand = 0; strand < 2; ++strand) {
-            set<size_t> of_strand;
-            for (const Taken& part : taken[strand][strand == 0 ? one.first : one.second]) {
-                of_strand.insert(part.piece);
-            }
-            of_strands.insert(std::move(of_strand));
-        }
-        return of_strands;
+}
+
+optional<ScaffoldedAllele> UnitTracer::spell(const Path& path, int strand) const {
+    // The stretches of unitigs and contigs from the start of the first unitig to the end of the
+    // last, each from where the one before stops.
+    struct Stretch {
+        const NamedBases* source;
+        size_t from;
+        size_t to;
     };
-    const set<set<size_t>> chosen = pieces_of(least);
-    std::ranges::sort(pairs, {}, &Pair::cost);
-    for (const Pair& one : pairs) {
-        if (pieces_of(one) != chosen) {
-            best.margin = one.cost - least.cost;
-            break;
-        }
+    vector<Stretch> stretches;
+    if (path.start->contig) {
+        stretches.push_back({&contigs[*path.start->contig], path.start->contig_from, path.start->contig_to});
     }
-    const array<const Path*, 2> path{&paths[0][least.first], &paths[1][least.second]};
-    // A flank fit counts here as what the end is worth to either strand, whichever takes it.
-    auto fit_cost = [&](int side, size_t piece, optional<size_t> at) {
-        double least_cost = numeric_limits<double>::infinity();
-        for (int strand = 0; strand < 2; ++strand) {
-            for (const FlankFit& fit : fits[strand][side]) {
-                if (fit.piece == piece && (!at || fit.at == *at)) {
-                    least_cost = std::min(least_cost, fit.cost);
-                }
+    stretches.push_back({&unitigs[path.start->unitig], path.start->at,
+                         unitigs[path.start->unitig].second.size()});
+    // Take `bases` off the end, over as many stretches as that is. The start is not passed.
+    auto take_off = [&](size_t bases) {
+        while (bases > 0 && !stretches.empty()) {
+            Stretch& last = stretches.back();
+            const size_t here = std::min(bases, last.to - last.from);
+            last.to -= here;
+            bases -= here;
+            if (bases > 0) {
+                stretches.pop_back();
             }
         }
-        return least_cost;
+        return bases == 0;
     };
-    for (const Path* one : path) {
-        best.worst = std::max({best.worst, fit_cost(0, one->start->piece, std::nullopt),
-                               fit_cost(1, one->stop->piece, one->stop->at)});
-        for (const Step* step : one->steps) {
-            best.worst = std::max(best.worst, step->cost);
+    for (const Step& step : path.steps) {
+        const NamedBases& next = unitigs[step.to];
+        if (step.contig) {
+            stretches.push_back({&contigs[*step.contig], step.contig_from, step.contig_to});
         }
+        stretches.push_back({&next, step.overlap, next.second.size()});
     }
-    best.unused = (double)least.unused / (double)std::max<size_t>(every.size(), 1);
+    const NamedBases& last = unitigs[path.stop->unitig];
+    if (!take_off(last.second.size() - path.stop->at)) {
+        return nullopt;
+    }
+    if (path.stop->contig) {
+        stretches.push_back({&contigs[*path.stop->contig], path.stop->contig_from, path.stop->contig_to});
+    }
+    ScaffoldedAllele allele;
+    allele.start = guides[strand].before.size();
+    allele.end = allele.start + guides[strand].called.size();
+    allele.junctions.push_back(ScaffoldJunction::flank);
+    for (const Stretch& one : stretches) {
+        if (one.from >= one.to) {
+            continue;
+        }
+        const size_t at = allele.bases.size();
+        allele.bases.append(one.source->second, one.from, one.to - one.from);
+        allele.provenance.push_back(ScaffoldInterval{
+            .from = at, .to = allele.bases.size(), .from_contig = true, .source = one.source->first,
+            .source_from = (int64_t)one.from, .source_to = (int64_t)one.to});
+        if (!allele.contigs.empty()) {
+            allele.junctions.push_back(ScaffoldJunction::dovetail);
+        }
+        allele.contigs.push_back(one.source->first);
+    }
+    allele.junctions.push_back(ScaffoldJunction::flank);
+    allele.contig_bases = allele.bases.size();
+    return allele;
+}
+
+UnitPaths UnitTracer::run() {
+    UnitPaths best;
+    find_steps();
+    find_flanks();
+    own = own_evidence();
+    array<Path, 2> paths;
+    Flow flow;
+    if (!find_paths(paths, flow)) {
+        best.declined = "nopath";
+        return best;
+    }
+    change_tails(paths);
+    best.margin = margin_of(flow);
     for (int strand = 0; strand < 2; ++strand) {
-        best.alleles[strand] = spell(*path[strand], strand);
+        best.alleles[strand] = spell(paths[strand], strand);
+        best.worst = std::max({best.worst, paths[strand].start->cost, paths[strand].stop->cost});
+        for (const Step& step : paths[strand].steps) {
+            best.worst = std::max(best.worst, step.cost);
+        }
     }
-    best.one_path = path[0]->start->piece == path[1]->start->piece && path[0]->steps == path[1]->steps;
+    if (!best.alleles[0] || !best.alleles[1]) {
+        best.alleles = {};
+        best.declined = "nopath";
+        return best;
+    }
+    double all = 0.0;
+    for (size_t u = 0; u < own.size(); ++u) {
+        all += own[u];
+        best.unused += flow.unitigs[u] == 0 ? own[u] : 0.0;
+    }
+    best.unused /= std::max(all, 1.0);
+    best.one_path = paths[0].unitigs() == paths[1].unitigs();
     if (best.one_path && std::isinf(best.margin)) {
+        best.alleles = {};
         best.declined = "one-path";
     }
     return best;
@@ -861,13 +1049,13 @@ UnitPaths UnitTracer::run() {
 
 }
 
-UnitPaths trace_unit(const vector<NamedBases>& pieces, const vector<NamedBases>& contigs,
+UnitPaths trace_unit(const UnitigGraph& graph, const vector<NamedBases>& contigs,
                      const array<ScaffoldGuide, 2>& guides, const PathAligner& align,
                      const UnitPathOptions& options) {
-    if (pieces.empty()) {
+    if (graph.unitigs.empty()) {
         return UnitPaths{.declined = "nopath"};
     }
-    return UnitTracer(pieces, contigs, guides, align, options).run();
+    return UnitTracer(graph, contigs, guides, align, options).run();
 }
 
 

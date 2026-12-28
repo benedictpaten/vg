@@ -432,26 +432,63 @@ static vector<pair<string, string>> gfa_contigs(const string& file) {
     return contigs;
 }
 
-/// Return the overlaps between the unitigs of the GFA `file`, those given as a match alone.
-static vector<UnitigLink> gfa_links(const string& file) {
-    vector<UnitigLink> links;
+/// Return the unitig graph in the GFA `file`: its unitigs, the overlaps between them that are given as
+/// a match alone, and what its reads (the A lines) and their depth (`rd:i:`) say.
+static UnitigGraph gfa_unitigs(const string& file) {
+    UnitigGraph graph;
+    unordered_map<string, size_t> place;
+    vector<pair<double, size_t>> depths;
+    size_t bases = 0, reads = 0, read_bases = 0;
     ifstream in(file);
     for (string line; getline(in, line);) {
-        if (!line.starts_with("L\t")) {
-            continue;
-        }
         std::istringstream fields(line);
-        string kind, from_strand, to_strand;
-        UnitigLink link;
-        char match = 0;
-        if (fields >> kind >> link.from >> from_strand >> link.to >> to_strand >> link.overlap >> match
-            && match == 'M') {
-            link.from_reverse = from_strand == "-";
-            link.to_reverse = to_strand == "-";
-            links.push_back(std::move(link));
+        string kind, name;
+        fields >> kind >> name;
+        if (kind == "S") {
+            string sequence, tag;
+            double depth = 0.0;
+            fields >> sequence;
+            while (fields >> tag) {
+                if (tag.starts_with("rd:i:")) {
+                    depth = std::stod(tag.substr(5));
+                }
+            }
+            depths.emplace_back(depth, sequence.size());
+            bases += sequence.size();
+            place.emplace(name, graph.unitigs.size());
+            graph.unitigs.emplace_back(name, std::move(sequence));
+            graph.reads.push_back(0);
+        } else if (kind == "A") {
+            string strand, read;
+            size_t at = 0, from = 0, to = 0;
+            const auto unitig = place.find(name);
+            if (fields >> at >> strand >> read >> from >> to && unitig != place.end()) {
+                ++graph.reads[unitig->second];
+                ++reads;
+                read_bases += to - from;
+            }
+        } else if (kind == "L") {
+            string from_strand, to_strand;
+            UnitigLink link{.from = name};
+            char match = 0;
+            if (fields >> from_strand >> link.to >> to_strand >> link.overlap >> match && match == 'M') {
+                link.from_reverse = from_strand == "-";
+                link.to_reverse = to_strand == "-";
+                graph.links.push_back(std::move(link));
+            }
         }
     }
-    return links;
+    // The depth of half of the bases or more is that of one haplotype's reads.
+    std::ranges::sort(depths);
+    size_t shallower = 0;
+    for (const auto& [depth, length] : depths) {
+        shallower += length;
+        if (2 * shallower >= bases) {
+            graph.read_starts = read_bases == 0 ? 0.0 : depth * (double)reads / (double)read_bases;
+            break;
+        }
+    }
+    return graph;
 }
 
 optional<string> HifiasmAssembler::missing() const {
@@ -510,10 +547,11 @@ ReadAssembler::Contigs HifiasmAssembler::assemble(const string& directory, const
                                                   int threads, bool haplotypes, size_t genome_size,
                                                   const std::atomic<bool>* stop) const {
     Contigs contigs;
-    vector<string> arguments = {program, "-t", std::to_string(threads), "-f0"};
+    vector<string> arguments = {program};
     if (!hifi) {
         arguments.emplace_back("--ont");
     }
+    arguments.insert(arguments.end(), {"-t", std::to_string(threads), "-f0"});
     if (genome_size > 0) {
         // hifiasm reads a genome size only with a suffix such as k. Given one, it takes the k-mer
         // coverage peak nearest the reads' bases over the genome size.
@@ -535,8 +573,7 @@ ReadAssembler::Contigs HifiasmAssembler::assemble(const string& directory, const
     if (haplotypes) {
         contigs.haplotypes[0] = gfa_contigs(directory + "/asm.bp.hap1.p_ctg.gfa");
         contigs.haplotypes[1] = gfa_contigs(directory + "/asm.bp.hap2.p_ctg.gfa");
-        contigs.unitigs = UnitigGraph{gfa_contigs(directory + "/asm.bp.p_utg.gfa"),
-                                      gfa_links(directory + "/asm.bp.p_utg.gfa")};
+        contigs.unitigs = gfa_unitigs(directory + "/asm.bp.p_utg.gfa");
     } else {
         contigs.primary = gfa_contigs(directory + "/asm.bp.p_ctg.gfa");
     }
@@ -3515,7 +3552,7 @@ optional<AssemblyProposer::Scaffolding> AssemblyProposer::trace(
             named.emplace_back(contig.name, contig.bases);
         }
         try {
-            paths = trace_unit(join_unitigs(unit.assemblies.front().result.unitigs), named, guides,
+            paths = trace_unit(unit.assemblies.front().result.unitigs, named, guides,
                                minimap2_aligner(unit.directory, omp_get_max_threads()));
         } catch (const std::runtime_error& error) {
             report << "[vg call] assembly unit " << unit.name << ": " << error.what() << endl;
