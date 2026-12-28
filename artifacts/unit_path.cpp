@@ -350,13 +350,18 @@ private:
     /// starts.
     optional<ScaffoldedAllele> spell(const Path& path, int strand, vector<size_t>& gaps) const;
 
-    /// Whether both strands end on this side with too little flank to place a path by, as at the end
-    /// of a chromosome. One alone may only be called in pieces.
+    /// Whether the reference path ends on this side, too near for either strand's flank to place a
+    /// path by.
     bool at_end(int side) const {
         return std::ranges::all_of(guides, [&](const ScaffoldGuide& guide) {
-            return (side == 0 ? guide.before : guide.after).size() < options.min_overlap;
+            return (side == 0 ? guide.path_starts : guide.path_ends)
+                   && (side == 0 ? guide.before : guide.after).size() < options.min_overlap;
         });
     }
+
+    /// Take off the end of each allele at the end of a chromosome (`at_end`) the flank there, and
+    /// what is past it, where it holds it. The strand has its flank already.
+    void drop_flanks(array<optional<ScaffoldedAllele>, 2>& alleles) const;
 
     /// Add a gap, as a unitig with no bases that any unitig's end is joined to, either way round, for
     /// the reads that go on past that end, and 1.
@@ -368,7 +373,9 @@ private:
     /// At the end of a chromosome (`at_end`), where a path stops short of the
     /// strand's end, put what is called from there on to it, as fill. It is placed by the allele's
     /// end on the called strand, and is `UnitPathOptions::max_bridge` bases or fewer.
-    void fill_ends(array<optional<ScaffoldedAllele>, 2>& alleles) const;
+    /// Return how much of what is called of each strand there is neither in its allele nor put on to
+    /// it.
+    array<size_t, 2> fill_ends(array<optional<ScaffoldedAllele>, 2>& alleles) const;
 
     vector<NamedBases> unitigs;
     const vector<NamedBases> contigs;
@@ -1134,7 +1141,65 @@ optional<ScaffoldedAllele> UnitTracer::spell(const Path& path, int strand, vecto
     return allele;
 }
 
-void UnitTracer::fill_ends(array<optional<ScaffoldedAllele>, 2>& alleles) const {
+/// Return how many of the first bases of `allele` are up to the end of `flank`, or 0 where it does not
+/// hold that. The alignment is of any start of the flank with the allele's first bases, or of any
+/// first bases of the allele with the flank's. A flank that ends in a repeat, as a telomere, could
+/// end at many places in the allele's, which may be the longer. So no more than its length is taken.
+static size_t bases_to_end_of(const string& flank, const string& allele) {
+    constexpr int WORSE = -3;
+    // The best score of an alignment that ends at each place on the allele.
+    vector<int> score(allele.size() + 1, 0);
+    for (const char base : flank) {
+        int diagonal = score[0];
+        for (size_t j = 1; j <= allele.size(); ++j) {
+            const int matched = diagonal + (allele[j - 1] == base ? 1 : WORSE);
+            diagonal = score[j];
+            score[j] = std::max({matched, score[j] + WORSE, score[j - 1] + WORSE});
+        }
+    }
+    const auto best = std::ranges::max_element(score);
+    if (*best < (int)PATH_KMER) {
+        return 0;
+    }
+    const string last = flank.substr(flank.size() - PATH_KMER);
+    const bool repeats = flank.find(last) + PATH_KMER < flank.size();
+    const size_t bases = best - score.begin();
+    return repeats ? std::min(bases, flank.size()) : bases;
+}
+
+void UnitTracer::drop_flanks(array<optional<ScaffoldedAllele>, 2>& alleles) const {
+    for (int side = 0; side < 2; ++side) {
+        for (int strand = 0; strand < 2 && at_end(side); ++strand) {
+            ScaffoldedAllele& allele = *alleles[strand];
+            const size_t most = std::min(options.tip, allele.bases.size());
+            string flank = side == 0 ? guides[strand].before : guides[strand].after;
+            string tip = side == 0 ? allele.bases.substr(0, most) : allele.bases.substr(allele.bases.size() - most);
+            if (side == 1) {
+                std::ranges::reverse(flank);
+                std::ranges::reverse(tip);
+            }
+            const size_t bases = bases_to_end_of(flank, tip);
+            const size_t from = side == 0 ? bases : 0;
+            const size_t to = allele.bases.size() - (side == 0 ? 0 : bases);
+            allele.bases = allele.bases.substr(from, to - from);
+            allele.contig_bases = allele.bases.size();
+            for (ScaffoldInterval& stretch : allele.provenance) {
+                const size_t starts = std::clamp(stretch.from, from, to);
+                const size_t ends = std::clamp(stretch.to, from, to);
+                stretch.source_from += (int64_t)(starts - stretch.from);
+                stretch.source_to -= (int64_t)(stretch.to - ends);
+                stretch.from = starts - from;
+                stretch.to = ends - from;
+            }
+            std::erase_if(allele.provenance, [](const ScaffoldInterval& stretch) {
+                return stretch.from == stretch.to;
+            });
+        }
+    }
+}
+
+array<size_t, 2> UnitTracer::fill_ends(array<optional<ScaffoldedAllele>, 2>& alleles) const {
+    array<size_t, 2> left_out{};
     vector<NamedBases> tips;
     vector<NamedBases> called;
     for (int strand = 0; strand < 2; ++strand) {
@@ -1150,7 +1215,7 @@ void UnitTracer::fill_ends(array<optional<ScaffoldedAllele>, 2>& alleles) const 
         called.emplace_back(name, guides[strand].called);
     }
     if (tips.empty()) {
-        return;
+        return left_out;
     }
     // The longest hit of each allele's end on what is called of its strand.
     array<array<optional<PathHit>, 2>, 2> placed;
@@ -1167,14 +1232,24 @@ void UnitTracer::fill_ends(array<optional<ScaffoldedAllele>, 2>& alleles) const 
     }
     for (int strand = 0; strand < 2; ++strand) {
         for (int side = 0; side < 2; ++side) {
+            if (!at_end(side)) {
+                continue;
+            }
             if (!placed[strand][side]) {
+                const size_t called_bases = guides[strand].called.size();
+                left_out[strand] = std::max(called_bases, alleles[strand]->bases.size())
+                                   - alleles[strand]->bases.size();
                 continue;
             }
             const PathHit& hit = *placed[strand][side];
             // What is called from the strand's end to where the allele's end is on it.
             const size_t short_of = side == 0 ? hit.query_from : hit.query_length - hit.query_to;
             const size_t beyond = side == 0 ? hit.target_from : hit.target_length - hit.target_to;
-            if (beyond <= short_of || beyond - short_of > options.max_bridge) {
+            if (beyond <= short_of) {
+                continue;
+            }
+            if (beyond - short_of > options.max_bridge) {
+                left_out[strand] += beyond - short_of;
                 continue;
             }
             const size_t bases = beyond - short_of;
@@ -1200,6 +1275,7 @@ void UnitTracer::fill_ends(array<optional<ScaffoldedAllele>, 2>& alleles) const 
             allele.fill_bases += bases;
         }
     }
+    return left_out;
 }
 
 void UnitTracer::add_gap() {
@@ -1270,7 +1346,8 @@ UnitPaths UnitTracer::run() {
         best.alleles = {};
         return best;
     }
-    fill_ends(best.alleles);
+    drop_flanks(best.alleles);
+    best.left_out = fill_ends(best.alleles);
     return best;
 }
 
@@ -1286,6 +1363,13 @@ UnitPaths trace_unit(const UnitigGraph& graph, const vector<NamedBases>& contigs
 }
 
 
+RunLengthCounts& RunLengthCounts::operator-=(const RunLengthCounts& other) {
+    same -= other.same;
+    taken -= other.taken;
+    left -= other.left;
+    return *this;
+}
+
 RunLengthCounts& RunLengthCounts::operator+=(const RunLengthCounts& other) {
     same += other.same;
     taken += other.taken;
@@ -1295,7 +1379,7 @@ RunLengthCounts& RunLengthCounts::operator+=(const RunLengthCounts& other) {
 
 string keep_called_run_lengths(const string& allele, const array<string, 2>& called,
                                const array<vector<AlignmentRun>, 2>& alignments, size_t min_run,
-                               RunLengthCounts& counts) {
+                               RunLengthCounts& counts, vector<size_t>* places) {
     constexpr size_t nowhere = string::npos;
     // Each allele base's place on each called strand that matches it, and the allele bases that
     // the strand has another base at.
@@ -1345,6 +1429,7 @@ string keep_called_run_lengths(const string& allele, const array<string, 2>& cal
     };
     string result;
     result.reserve(allele.size());
+    size_t placed = 0;
     for (size_t from = 0, to = 0; from < allele.size(); from = to) {
         while (to < allele.size() && allele[to] == allele[from]) {
             ++to;
@@ -1361,7 +1446,14 @@ string keep_called_run_lengths(const string& allele, const array<string, 2>& cal
             }
             ++(length == 0 ? counts.left : length == to - from ? counts.same : counts.taken);
         }
-        result.append(length == 0 ? to - from : length, allele[from]);
+        length = length == 0 ? to - from : length;
+        for (; places != nullptr && placed < places->size() && (*places)[placed] < to; ++placed) {
+            (*places)[placed] = result.size() + std::min((*places)[placed] - from, length);
+        }
+        result.append(length, allele[from]);
+    }
+    for (; places != nullptr && placed < places->size(); ++placed) {
+        (*places)[placed] = result.size();
     }
     return result;
 }

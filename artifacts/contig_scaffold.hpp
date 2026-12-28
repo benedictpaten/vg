@@ -26,6 +26,10 @@ struct ScaffoldGuide {
     string before;
     string called;
     string after;
+    /// Whether `before` starts where the reference path does, as at the start of a chromosome, and
+    /// `after` ends where it does.
+    bool path_starts = false;
+    bool path_ends = false;
 };
 
 /// A contig given to the scaffolder: its name, its bases, and the strand it serves where that

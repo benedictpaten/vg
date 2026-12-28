@@ -98,6 +98,9 @@ struct AssemblyProposer::Window {
     /// bound node, `flank_bases` of each where its called walk has them: the scaffolder's guide.
     string guide_before;
     string guide_after;
+    /// Whether the guide has all of the strand from the start of the reference path, and to its end.
+    bool path_starts = false;
+    bool path_ends = false;
     /// The start bound node of each top-level site before the site, read forwards, that the
     /// guide spells as the node's own bases, and where it ends on the guide.
     unordered_map<handle_t, size_t> start_ends;
@@ -196,7 +199,7 @@ static string called_on(const HandleGraph& graph, const AlleleSplicer& splicer,
     return splicer.node_sequence(node, on_node->second, strand);
 }
 
-void walk_on(const PathPositionHandleGraph& graph, const AlleleSplicer& splicer,
+bool walk_on(const PathPositionHandleGraph& graph, const AlleleSplicer& splicer,
              const unordered_map<handle_t, pair<const StagedSite*, bool>>& entered,
              const unordered_map<nid_t, vector<const StagedSite*>>& edits_on, path_handle_t path,
              handle_t from, int strand, const StagedSite* left,
@@ -222,7 +225,7 @@ void walk_on(const PathPositionHandleGraph& graph, const AlleleSplicer& splicer,
                     bases = reverse_complement(bases);
                 }
                 if (!visit(node, bases)) {
-                    return;
+                    return false;
                 }
                 at = node;
             }
@@ -242,19 +245,19 @@ void walk_on(const PathPositionHandleGraph& graph, const AlleleSplicer& splicer,
             return true;
         });
         if (!on_path) {
-            return;
+            return false;
         }
         const bool along = graph.get_is_reverse(graph.get_handle_of_step(*on_path))
                            == graph.get_is_reverse(at);
         if (along ? !graph.has_next_step(*on_path) : !graph.has_previous_step(*on_path)) {
-            return;
+            return true;
         }
         const handle_t step_node = graph.get_handle_of_step(
             along ? graph.get_next_step(*on_path) : graph.get_previous_step(*on_path));
         const handle_t node = along ? step_node : graph.flip(step_node);
         if (!visit(node, called_on(graph, splicer, edits_on, node, graph.get_sequence(node),
                                    strand))) {
-            return;
+            return false;
         }
         at = node;
         left = nullptr;
@@ -305,7 +308,7 @@ optional<AssemblyProposer::Window> AssemblyProposer::window_of(const Parts& part
     // guide goes on as far as the strand's called walk does.
     bool off_walk = false;
     int64_t at = (int64_t)step_length(window.walk.size() - 1);
-    walk_on(graph, splicer, walks.entered, walks.edits_on, path, window.walk.back(), strand,
+    const bool path_ends = walk_on(graph, splicer, walks.entered, walks.edits_on, path, window.walk.back(), strand,
             &site, [&](handle_t node, const string& bases) {
                 if (window.after.size() < flank_max) {
                     window.after += bases;
@@ -328,6 +331,7 @@ optional<AssemblyProposer::Window> AssemblyProposer::window_of(const Parts& part
                 at += (int64_t)bases.size();
                 return true;
             }, &off_walk);
+    window.path_ends = path_ends && !off_walk;
     // Before the start bound: the nodes that start no more than `flank` bases before it ends.
     // The bases before it are gathered read leftwards, and turned at the end.
     off_walk = false;
@@ -336,7 +340,8 @@ optional<AssemblyProposer::Window> AssemblyProposer::window_of(const Parts& part
     string guide_leftwards;
     // The start bound nodes on the guide, read forwards, and the guide bases after their ends.
     vector<pair<handle_t, size_t>> start_ends;
-    walk_on(graph, splicer, walks.entered, walks.edits_on, path, graph.flip(window.walk.front()),
+    const bool path_starts = walk_on(
+            graph, splicer, walks.entered, walks.edits_on, path, graph.flip(window.walk.front()),
             strand, &site, [&](handle_t node, const string& bases) {
                 if (leftwards.size() + window.start_bound < flank_max) {
                     leftwards += bases;
@@ -362,6 +367,7 @@ optional<AssemblyProposer::Window> AssemblyProposer::window_of(const Parts& part
                 at -= (int64_t)bases.size();
                 return true;
             }, &off_walk);
+    window.path_starts = path_starts && !off_walk;
     window.before = reverse_complement(leftwards) + window.before;
     if (window.before.size() > flank_max) {
         window.before.erase(0, window.before.size() - flank_max);
@@ -1916,6 +1922,7 @@ unique_ptr<AssemblyProposer::Span> AssemblyProposer::make_span(
         across.after = last.after;
         across.end_bound = last.end_bound;
         across.guide_after = last.guide_after;
+        across.path_ends = last.path_ends;
         across.end_starts = last.end_starts;
         // Its nodes are those of every site's window and of the walk, each once.
         unordered_set<nid_t> seen;
@@ -3015,8 +3022,11 @@ struct AssemblyProposer::Scaffolding {
     /// be made; or, where `traced`, the alleles of its paths through the contig graph.
     ScaffoldResult result;
     bool traced = false;
-    /// The share of the assembly that is in neither path (`UnitPaths::unused`), where traced.
-    double unused = 0.0;
+    /// Where traced, what was counted of it and which of the marks is its own, to take back where
+    /// its alleles are not used.
+    bool one_path = false;
+    RunLengthCounts run_lengths;
+    optional<size_t> mark;
     /// Its sides whose candidate list stops at the bound of another site or run the proposer
     /// assembles.
     size_t candidates_stopped = 0;
@@ -3534,7 +3544,7 @@ string AssemblyProposer::surely_called(const Parts& parts, const Selected& selec
     return called;
 }
 
-optional<AssemblyProposer::Scaffolding> AssemblyProposer::trace(
+AssemblyProposer::Scaffolding AssemblyProposer::trace(
         const Parts& parts, const Selected& selected, const Unit& unit,
         const vector<ScaffoldContig>& contigs, const string& label, const vector<size_t>& members,
         const unordered_set<size_t>& crossed, const array<optional<Window>, 2>& windows,
@@ -3550,7 +3560,8 @@ optional<AssemblyProposer::Scaffolding> AssemblyProposer::trace(
         for (int strand = 0; strand < 2; ++strand) {
             const Window& window = *windows[strand];
             guides[strand] = ScaffoldGuide{window.guide_before, called_bases(window.steps),
-                                           window.guide_after};
+                                           window.guide_after, window.path_starts,
+                                           window.path_ends};
         }
         vector<NamedBases> named;
         for (const ScaffoldContig& contig : contigs) {
@@ -3564,19 +3575,48 @@ optional<AssemblyProposer::Scaffolding> AssemblyProposer::trace(
             paths.declined = "not_aligned";
         }
     }
+    // Where the graph has gaps that paths do not cross, contigs placed by the flanks and what is
+    // called may hold more, on both strands. What is filled in is no evidence.
+    optional<Scaffolding> placed;
+    if (paths.declined.empty() && paths.unused > most_unused) {
+        placed = scaffold(parts, selected, contigs, label, members, windows);
+        size_t by_scaffolder = 0, by_paths = 0;
+        bool both = true;
+        for (int strand = 0; strand < 2; ++strand) {
+            const optional<ScaffoldedAllele>& allele = placed->result.alleles[strand];
+            both = both && allele && allele->contig_bases > 0;
+            by_scaffolder += allele ? allele->contig_bases : 0;
+            by_paths += paths.alleles[strand]->contig_bases;
+        }
+        const bool more = both && by_scaffolder > by_paths;
+        report << "[vg call] assembly: contig graph at " << label << (more ? " left to" : " taken over")
+               << " the scaffolder: " << by_scaffolder << " assembled bases against " << by_paths
+               << (both ? "" : ", not on both strands") << endl;
+        if (more) {
+            paths.declined = "less_assembled";
+        }
+    }
     const bool taken = paths.declined.empty();
     if (taken && options.homopolymer_min_run > 0) {
-        // The assembler's reads miscount long runs, and nothing after this corrects them. The
-        // provenance stays that of the allele as assembled.
+        // The assembler's reads miscount long runs, and nothing after this corrects them.
         array<string, 2> called;
         for (int strand = 0; strand < 2; ++strand) {
             called[strand] = surely_called(parts, selected, crossed, *windows[strand]);
         }
         for (optional<ScaffoldedAllele>& allele : paths.alleles) {
+            // Where each stretch ends, before and after.
+            vector<size_t> ends;
+            for (const ScaffoldInterval& stretch : allele->provenance) {
+                ends.push_back(stretch.to);
+            }
             allele->bases = keep_called_run_lengths(
                 allele->bases, called,
                 {align_anchored(called[0], allele->bases), align_anchored(called[1], allele->bases)},
-                options.homopolymer_min_run, lengths);
+                options.homopolymer_min_run, lengths, &ends);
+            for (size_t k = 0; k < ends.size(); ++k) {
+                allele->provenance[k].from = k == 0 ? 0 : ends[k - 1];
+                allele->provenance[k].to = ends[k];
+            }
         }
     }
     if (taken) {
@@ -3591,18 +3631,26 @@ optional<AssemblyProposer::Scaffolding> AssemblyProposer::trace(
            << (!taken ? paths.declined : paths.one_path ? "one-path" : "taken")
            << ";worst=" << paths.worst << ";unused="
            << std::setprecision(3) << paths.unused;
+    if (taken && (paths.left_out[0] > 0 || paths.left_out[1] > 0)) {
+        detail << ";left-out=" << paths.left_out[0] << ',' << paths.left_out[1];
+    }
     report << "[vg call] assembly: contig graph at " << label << (unit.repeat ? " (repeat unit)" : "")
            << ' ' << detail.str() << ";runs=" << lengths.same << ',' << lengths.taken << ','
            << lengths.left << endl;
+    const size_t marks = counts.unused.size();
     mark(parts, *selected.top_level[members.front()], *selected.top_level[members.back()],
          MarkKind::unit_path, detail.str(), counts);
     if (!taken) {
-        return nullopt;
+        return placed ? std::move(*placed) : scaffold(parts, selected, contigs, label, members, windows);
     }
     Scaffolding traced{.label = label, .members = members, .windows = &windows};
     traced.result.alleles = std::move(paths.alleles);
     traced.traced = true;
-    traced.unused = paths.unused;
+    traced.one_path = paths.one_path;
+    traced.run_lengths = lengths;
+    if (counts.unused.size() > marks) {
+        traced.mark = marks;
+    }
     return traced;
 }
 
@@ -3657,13 +3705,6 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
         counts.candidates_stopped += candidates_stopped;
         add_counters(counts.scaffolder, scaffolded);
     };
-    auto assembled_bases = [](const Scaffolding& one) {
-        size_t bases = 0;
-        for (const optional<ScaffoldedAllele>& allele : one.result.alleles) {
-            bases += allele ? allele->contig_bases : 0;
-        }
-        return bases;
-    };
     auto alleles_of = [&](const string& label, const vector<size_t>& members,
                           const unordered_set<size_t>& crossed,
                           const array<optional<Window>, 2>& windows, bool by_graph) {
@@ -3671,24 +3712,8 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
             return Scaffolding{.label = label, .members = members, .windows = &windows};
         }
         if (by_graph) {
-            if (optional<Scaffolding> traced = trace(parts, selected, unit, contigs, label, members,
-                                                     crossed, windows, counts, report)) {
-                if (traced->unused <= most_unused) {
-                    return std::move(*traced);
-                }
-                // The graph has gaps that paths do not cross, and contigs placed by the flanks
-                // and what is called may hold more. What is filled in is no evidence.
-                Scaffolding placed = scaffold(parts, selected, contigs, label, members, windows);
-                if (assembled_bases(placed) <= assembled_bases(*traced)) {
-                    return std::move(*traced);
-                }
-                --counts.traced;
-                ++counts.untraced["less_assembled"];
-                report << "[vg call] assembly: contig graph at " << label << " left to the scaffolder: "
-                       << assembled_bases(placed) << " assembled bases against "
-                       << assembled_bases(*traced) << endl;
-                return placed;
-            }
+            return trace(parts, selected, unit, contigs, label, members, crossed, windows, counts,
+                         report);
         }
         return scaffold(parts, selected, contigs, label, members, windows);
     };
@@ -3700,6 +3725,12 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
         }
         --counts.traced;
         ++counts.untraced[why];
+        counts.one_path -= one.one_path;
+        counts.run_lengths -= one.run_lengths;
+        if (one.mark) {
+            string& reason = counts.unused[*one.mark].reason;
+            reason = "result=" + string(why) + reason.substr(std::min(reason.find(';'), reason.size()));
+        }
         return true;
     };
     const bool graph_first = options.builder == AlleleBuilder::graph;

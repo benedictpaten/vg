@@ -641,8 +641,9 @@ array<bool, 2> strands_to_propose(const array<optional<Placement>, 2>& placed,
 /// until `visit` returns false or the path ends. Each node's bases carry the strand's changes at
 /// the edit sites on it, however the node is reached and read. A site the strand has no walk
 /// across is followed along
-/// the path; where `off_walk` is given, it is set before the first such step.
-void walk_on(const PathPositionHandleGraph& graph, const AlleleSplicer& splicer,
+/// the path; where `off_walk` is given, it is set before the first such step. Return whether the
+/// path ended, rather than `visit` or a node that is not on it.
+bool walk_on(const PathPositionHandleGraph& graph, const AlleleSplicer& splicer,
              const unordered_map<handle_t, pair<const StagedSite*, bool>>& entered,
              const unordered_map<nid_t, vector<const StagedSite*>>& edits_on, path_handle_t path,
              handle_t from, int strand, const StagedSite* left,
@@ -1007,14 +1008,15 @@ private:
 
     /// Return the alleles that the paths through the contig graph of `unit`'s assembly give the site
     /// or run `label` of the top-level sites `members` with `windows` (`trace_unit`), their long runs
-    /// of one base as called (`keep_called_run_lengths`), or nothing where there is no pair of paths.
+    /// of one base as called (`keep_called_run_lengths`), or the scaffolder's where there is no pair of
+    /// paths, or where the paths leave most of the assembly out and the scaffolder places more of it.
     /// `contigs` are the unit's haplotype contigs, and `crossed` the sites with no call the run
     /// crosses. Mark it with how good the paths are, and count and report what was made of it.
-    optional<Scaffolding> trace(const Parts& parts, const Selected& selected, const Unit& unit,
-                                const vector<ScaffoldContig>& contigs, const string& label,
-                                const vector<size_t>& members, const unordered_set<size_t>& crossed,
-                                const array<optional<Window>, 2>& windows, AssemblyCounts& counts,
-                                ostream& report) const;
+    Scaffolding trace(const Parts& parts, const Selected& selected, const Unit& unit,
+                      const vector<ScaffoldContig>& contigs, const string& label,
+                      const vector<size_t>& members, const unordered_set<size_t>& crossed,
+                      const array<optional<Window>, 2>& windows, AssemblyCounts& counts,
+                      ostream& report) const;
 
     /// Place each strand's allele of `built` on its called walk in `both`, from `start` to
     /// `end`, keep those `strands_to_propose` keeps, align the reads scored at `scored` to them

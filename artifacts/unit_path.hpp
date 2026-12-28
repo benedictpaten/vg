@@ -128,6 +128,10 @@ struct UnitPaths {
     double worst = 0.0;
     /// The share of what the unitigs hold, reads and differences, that is in neither allele.
     double unused = 0.0;
+    /// At the end of a chromosome, how much of what is called of each strand past its allele's end was
+    /// neither assembled nor filled in, because it is more than `UnitPathOptions::max_bridge` or the
+    /// allele's end is on nothing that is called.
+    array<size_t, 2> left_out{};
     /// Whether both strands take the same path, as at a homozygous site.
     bool one_path = false;
     /// Why there are no alleles, or empty where there are: `nopath` where a strand has no path,
@@ -186,6 +190,9 @@ struct RunLengthCounts {
 
     /// Add `other`'s counts to these.
     RunLengthCounts& operator+=(const RunLengthCounts& other);
+
+    /// Take `other`'s counts off these.
+    RunLengthCounts& operator-=(const RunLengthCounts& other);
 };
 
 /**
@@ -199,11 +206,11 @@ struct RunLengthCounts {
  * the allele is of there: the one it has the base of, and not the other's, at the nearest such place
  * on each side of the run, the same strand on both. Any other run stays as assembled. So neither the
  * number of the strand the allele is for, nor how the called strands are phased across the unit,
- * matters.
+ * matters. Each of `places`, places in `allele` in order, is set to where it is in what is returned.
  */
 string keep_called_run_lengths(const string& allele, const array<string, 2>& called,
                                const array<vector<AlignmentRun>, 2>& alignments, size_t min_run,
-                               RunLengthCounts& counts);
+                               RunLengthCounts& counts, vector<size_t>* places = nullptr);
 
 }
 

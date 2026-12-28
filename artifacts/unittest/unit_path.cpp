@@ -229,37 +229,94 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         REQUIRE(paths.gaps[0] == vector<size_t>{30'000});
         REQUIRE(paths.alleles[0]->bases == alleles[0].substr(0, 30'000) + alleles[0].substr(40'000));
     }
-    SECTION("Where the strands end with too little flank a path starts at a unitig's end") {
-        // Of strand 0, an inner unitig is linked on to the one that the strand starts in.
-        for (ScaffoldGuide& guide : guides) {
-            guide.before = guide.before.substr(guide.before.size() - 2'000);
+    SECTION("At the end of a chromosome a path starts at a unitig's end, without the flank") {
+        // The chromosome starts 2 kb before the unit, or ends as far after it.
+        const int side = GENERATE(0, 1);
+        CAPTURE(side);
+        const array<string, 2> whole = strands;
+        for (int strand = 0; strand < 2; ++strand) {
+            if (side == 0) {
+                strands[strand] = whole[strand].substr(38'000);
+                guides[strand].before = flanks_before[strand].substr(38'000);
+                guides[strand].path_starts = true;
+            } else {
+                strands[strand] = whole[strand].substr(0, whole[strand].size() - 38'000);
+                guides[strand].after = flanks_after[strand].substr(0, 2'000);
+                guides[strand].path_ends = true;
+            }
         }
-        const vector<NamedBases> unitigs{{"a", strands[1]}, {"b", strands[0].substr(0, 75'000)},
-                                         {"c", strands[0].substr(65'000)}};
+        // Of strand 0, an inner unitig is linked on to the one that the strand starts in, or ends in.
+        const size_t cut = side == 0 ? 37'000 : 75'000;
+        const vector<NamedBases> unitigs{{"a", strands[1]}, {"b", strands[0].substr(0, cut)},
+                                         {"c", strands[0].substr(cut - 10'000)}};
         const UnitPaths paths = trace(unitigs, {}, {{"b", false, "c", false, 10'000}}, {20, 20, 20});
         REQUIRE(paths.declined.empty());
+        REQUIRE(right_alleles(paths));
+        REQUIRE(paths.left_out == array<size_t, 2>{});
         for (int strand = 0; strand < 2; ++strand) {
-            REQUIRE(paths.alleles[strand]);
-            REQUIRE(paths.alleles[strand]->bases == flanks_before[strand] + alleles[strand]);
+            size_t at = 0;
+            for (const ScaffoldInterval& stretch : paths.alleles[strand]->provenance) {
+                REQUIRE(stretch.from == at);
+                REQUIRE(stretch.source_to - stretch.source_from == (int64_t)(stretch.to - stretch.from));
+                at = stretch.to;
+            }
+            REQUIRE(at == alleles[strand].size());
+            REQUIRE(paths.alleles[strand]->contig_bases == at);
         }
-        // One strand alone that ends is not the end of a chromosome.
+        // A flank that is all repeat, which the unitig has more of, says no more than its own length.
+        string telomere;
+        while (telomere.size() < 3'000) {
+            telomere += "CCCTAA";
+        }
+        array<ScaffoldGuide, 2> repeated = guides;
+        vector<NamedBases> longer;
+        for (int strand = 0; strand < 2; ++strand) {
+            (side == 0 ? repeated[strand].before : repeated[strand].after) = telomere.substr(0, 1'200);
+            longer.emplace_back(std::to_string(strand),
+                                side == 0 ? telomere + strands[strand].substr(2'000)
+                                          : strands[strand].substr(0, strands[strand].size() - 2'000) + telomere);
+        }
+        const UnitPaths ends = trace_unit(UnitigGraph{longer, {}, {20, 20}, 5e-4}, {}, repeated, align_by_diagonals);
+        REQUIRE(ends.declined.empty());
+        for (int strand = 0; strand < 2; ++strand) {
+            REQUIRE(ends.alleles[strand]->bases.size() == alleles[strand].size() + telomere.size() - 1'200);
+        }
+        // Short flanks alone, as where a site has no call, are not the end of a chromosome.
         array<ScaffoldGuide, 2> broken = guides;
-        broken[1].before = flanks_before[1];
-        REQUIRE(trace_unit(UnitigGraph{{{"a", strands[1]}, {"b", strands[0]}}, {}, {20, 20}, 5e-4}, {},
-                           broken, align_by_diagonals).declined == "nopath");
-        // Strand 0's unitig starts late. What is called up to there is filled in.
-        guides[0].called = flanks_before[0] + alleles[0];
-        const UnitPaths late = trace({{"a", strands[1]}, {"b", strands[0].substr(12'000)}});
+        for (ScaffoldGuide& guide : broken) {
+            guide.path_starts = guide.path_ends = false;
+        }
+        const UnitigGraph both{{{"a", strands[1]}, {"b", strands[0]}}, {}, {20, 20}, 5e-4};
+        REQUIRE(trace_unit(both, {}, broken, align_by_diagonals).declined == "nopath");
+        // Nor is one strand alone that ends.
+        broken = guides;
+        (side == 0 ? broken[1].before : broken[1].after) = side == 0 ? flanks_before[1] : flanks_after[1];
+        REQUIRE(trace_unit(both, {}, broken, align_by_diagonals).declined == "nopath");
+        // Strand 0's unitig stops 12 kb inside the unit. What is called from there on is filled in.
+        const string& own = strands[0];
+        guides[0].called = alleles[0];
+        const UnitPaths late = trace({{"a", strands[1]},
+                                      {"b", side == 0 ? own.substr(14'000) : own.substr(0, own.size() - 14'000)}});
         REQUIRE(late.declined.empty());
-        REQUIRE(late.alleles[0]->bases == flanks_before[0] + alleles[0]);
+        REQUIRE(right_alleles(late));
         REQUIRE(late.alleles[0]->fill_bases == 12'000);
-        REQUIRE(late.alleles[0]->provenance.front().to == 12'000);
+        const vector<ScaffoldInterval>& stretches = late.alleles[0]->provenance;
+        const ScaffoldInterval& fill = side == 0 ? stretches.front() : stretches.back();
+        REQUIRE(!fill.from_contig);
+        REQUIRE(fill.to - fill.from == 12'000);
         REQUIRE(late.alleles[1]->fill_bases == 0);
-        // Called of it is far more than the unitigs hold.
-        guides[0].called = sequences.make(500'000);
-        const UnitigGraph graph{{{"a", strands[1]}, {"b", strands[0]}}, {}, {20, 20}, 5e-4};
-        REQUIRE(trace_unit(graph, {}, guides, align_by_diagonals).declined.empty());
-        REQUIRE(trace_unit(graph, {}, guides, align_by_diagonals, {.short_arms = false}).declined == "short-arm");
+        // Called of it is far more than the unitigs hold. That is said, whether or not the allele's end is
+        // on what is called.
+        const string more = sequences.make(500'000);
+        guides[0].called = side == 0 ? more + alleles[0] : alleles[0] + more;
+        UnitPaths far = trace_unit(both, {}, guides, align_by_diagonals);
+        REQUIRE(far.declined.empty());
+        REQUIRE(far.left_out == array<size_t, 2>{500'000, 0});
+        guides[0].called = more;
+        far = trace_unit(both, {}, guides, align_by_diagonals);
+        REQUIRE(far.declined.empty());
+        REQUIRE(far.left_out == array<size_t, 2>{500'000 - alleles[0].size(), 0});
+        REQUIRE(trace_unit(both, {}, guides, align_by_diagonals, {.short_arms = false}).declined == "short-arm");
     }
     SECTION("A circle of unitigs is no part of a path that does not reach it") {
         const string circle = sequences.make(30'000);
@@ -341,6 +398,14 @@ TEST_CASE("Long runs of one base take the length called on the strand the allele
                                         {aligned(12, 10, true, false), aligned(12, 10, false, true)}, 9, counts)
                 == spelled("C", 12, "G"));
         REQUIRE(counts.taken == 1);
+        // Places in the allele before the run, in it, right after it, and at the end move with it.
+        const string allele = spelled("C", 10, "G");
+        const size_t run = allele.find(string(10, 'A'));
+        vector<size_t> places{0, run, run + 4, run + 10, allele.size()};
+        const string kept = keep_called_run_lengths(allele, {spelled("C", 12, "T"), spelled("G", 12, "G")},
+                                                    {aligned(12, 10, true, false), aligned(12, 10, false, true)}, 9,
+                                                    counts, &places);
+        REQUIRE(places == vector<size_t>{0, run, run + 4, run + 12, kept.size()});
     }
     SECTION("Where they do not, that of the one the allele is of on both sides") {
         const array<string, 2> called{spelled("C", 12, "T"), spelled("G", 9, "G")};

@@ -308,6 +308,18 @@ TEST_CASE("A strand walks the reference path and its walk across a site it enter
     SECTION("The walk stops where the visitor says") {
         REQUIRE(walked(start, 0, nullptr, 2).first == vector<nid_t>{2, 3});
     }
+    SECTION("It says whether the path ended") {
+        auto ends = [&](handle_t from, size_t most) {
+            size_t steps = 0;
+            return walk_on(positioned, fixture.splicer, entered, no_edits, ref, from, 0, nullptr,
+                           [&](handle_t, const string&) { return ++steps < most; });
+        };
+        REQUIRE(ends(start, 100));
+        REQUIRE(ends(graph.flip(end), 100));
+        REQUIRE(!ends(start, 2));
+        // Node 6 is not on the path.
+        REQUIRE(!ends(fixture.nested.handle(6), 100));
+    }
 }
 
 TEST_CASE("A strand's bases on a node carry its edits whichever way the node is reached",
