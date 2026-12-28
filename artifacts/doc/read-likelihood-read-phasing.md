@@ -212,6 +212,14 @@ leaves the fewest sites off the chain apart from their run. The sites inside one
 together, whatever their runs. A phase set with no phase chain is not divided, and neither is any
 with `--phase-panel-join`.
 
+A phase set also ends after an assembled site that nothing links across. The reads at its two ends
+are different reads where it is longer than a read, and each end is phased with its own flank, so the
+chain runs through it although only the fit of its alleles to the flanks pairs the ends. The phase
+set goes on where a read links one of the `--phase-relink` chain sites before it to one of those
+after it, or where the assembly links the flanks: each strand's allele is then one piece of the
+contig graph from flank to flank. The site itself stays in the phase set before it, or, where none
+is linked to it, in the one after.
+
 ### The panel's errors
 
 The panel's phase is weighed by how often it is wrong. It errs in two ways. A **switch** reverses

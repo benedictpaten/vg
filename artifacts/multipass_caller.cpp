@@ -1146,7 +1146,8 @@ void MultiPassCaller::add_header_lines() {
         output.add_format_line(
             "##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Phase set: the phase of a "
             "genotype is comparable only with others carrying the same PS. With --read-phasing, "
-            "a phase set ends where no read links the heterozygous sites on either side, unless "
+            "a phase set ends where no read links the heterozygous sites on either side, nor the "
+            "assembly the sides of an assembled site, unless "
             "--phase-panel-join is given. Otherwise there is one per chain, so blocks are "
             "chromosome-scale, because the phase comes from the haplotype panel. Not the INFO/PS "
             "emitted under -A, which is a parent snarl pointer\">");

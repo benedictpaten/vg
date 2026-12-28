@@ -41,6 +41,10 @@ struct AlleleProposal {
     /// Of an assembled allele, where it keeps the bases the strand was called as because no
     /// contig is placed there.
     AlleleFill fill;
+    /// Whether an assembled allele is one piece of the contig graph, its unitigs joined end to end
+    /// along the graph's links, from the flank before the site to the one after it. A piece is on
+    /// one strand only.
+    bool one_piece = false;
     /// The allele in the graph: a walk from the site's first bound node to its last, and
     /// changes to the bases of its steps so that it spells `allele` between the bounds (see
     /// `CandidateAlleles::edits`). The changes are empty where the walk spells `allele`. There

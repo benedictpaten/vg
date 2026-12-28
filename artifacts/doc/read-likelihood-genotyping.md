@@ -802,7 +802,7 @@ set also ends at each break of the phase chain that no read links across, where 
 is little better than a guess, and the next is named by the position of its first top-level site
 (see [Runs](read-likelihood-read-phasing.md#runs)). `--phase-panel-join` keeps the panel's phase and
 one phase set there. The `illumina` preset gives it, since few neighbouring sites share a short read
-and the panel's phase is good over the distances between them.
+and the panel's phase is good over the distances between them; `--no-phase-panel-join` undoes that.
 
 At some phaseable sites the panel does not order the two alleles: the two strands' haplotypes carry
 the same allele there, or neither carries either chosen allele, so either strand could carry either
@@ -1459,7 +1459,8 @@ With `--check-output` and `--graph-out` or `--gaf-out`, `vg call` checks those o
 site's start bound node and then its end bound node, the output graph's bases between the two
 must be what the splicer spells across the site for the path's strand. Each moved record must lie
 on nodes of the output graph, within their bases, and align as many read bases as its alignment to
-the allele. A `[vg call] graph-out check:` line counts the paths, the sites compared, the records
+the allele. Every call with `--graph-out` also counts, on a `[vg call] called paths:` line, the
+strands of top-level sites that lie on a path of another phase set. A `[vg call] graph-out check:` line counts the paths, the sites compared, the records
 checked and the failures.
 
 ### Marked stretches (`--marks-out`)

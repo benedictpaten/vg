@@ -246,6 +246,16 @@ struct MosaicCounters {
     /// Nodes that a strand's edit sites change where no row could say so: the strand's walk
     /// does not visit the node, or visits it inside a top-level snarl.
     std::atomic<size_t> node_changes_unwritten{0};
+    /// Strands of top-level sites whose place on the called paths was compared with their `PS`.
+    std::atomic<size_t> path_sites{0};
+    /// Of those, the ones inside the walk of another site, whose alleles are the path's there,
+    /// and of these the ones whose `PS` is not that of the path there.
+    std::atomic<size_t> path_sites_covered{0};
+    std::atomic<size_t> path_sites_covered_apart{0};
+    /// Of those, the ones on a called path of another `PS`.
+    std::atomic<size_t> path_sites_apart{0};
+    /// Strands of top-level sites the strand's walk does not cross from start to end.
+    std::atomic<size_t> path_sites_not_crossed{0};
 };
 
 /**

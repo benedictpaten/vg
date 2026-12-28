@@ -746,6 +746,7 @@ void ContigRowWriter::add_called_paths(vector<Put>& puts) {
             continue;
         }
         const bool left_out = strand == 1 && call.ploidy == 1;
+        const size_t cuts_before = cuts.size();
         for (bool reversed : {false, true}) {
             const gbwt::node_type start = gbwt::Node::encode(reversed ? call.end_node : call.start_node, reversed);
             const gbwt::node_type end = gbwt::Node::encode(reversed ? call.start_node : call.end_node, reversed);
@@ -754,17 +755,47 @@ void ContigRowWriter::add_called_paths(vector<Put>& puts) {
                                   left_out ? no_phase : call.phase_set, call.position);
             }
         }
+        counters.path_sites_not_crossed += cuts.size() == cuts_before ? 1 : 0;
+    }
+    const size_t crossed = cuts.size();
+    // The sites a walk replaced, each at the last step before it, with its PS.
+    vector<pair<size_t, size_t>> covered;
+    for (const auto& [start, end, phase_set, position] : cuts) {
+        if (phase_set != no_phase
+            && (step_of_visit[start] == NONE || step_of_visit[end] == NONE)) {
+            uint32_t visit = start;
+            while (visit > 0 && step_of_visit[visit] == NONE) {
+                --visit;
+            }
+            covered.emplace_back(step_of_visit[visit] == NONE ? 0 : step_of_visit[visit], phase_set);
+        }
     }
     // A bound that the walk of another site replaced is no step of the strand.
     std::erase_if(cuts, [&](const auto& c) {
         return step_of_visit[get<0>(c)] == NONE || step_of_visit[get<1>(c)] == NONE;
     });
+    counters.path_sites += crossed;
+    counters.path_sites_covered += crossed - cuts.size();
     std::ranges::sort(cuts);
     vector<PathCut> at_steps;
     for (const auto& [start, end, phase_set, position] : cuts) {
         at_steps.push_back(PathCut{step_of_visit[start], step_of_visit[end], phase_set, position});
     }
-    for (const PathStretch& stretch : cut_into_stretches(step_fragment, at_steps)) {
+    const vector<PathStretch> stretches = cut_into_stretches(step_fragment, at_steps);
+    // A site is on the path of its PS if that path takes both its bounds.
+    auto held = [&](size_t from, size_t to, size_t phase_set) {
+        const auto after = std::ranges::upper_bound(stretches, from, {}, &PathStretch::from);
+        return after != stretches.begin() && (after - 1)->to >= to
+               && (after - 1)->phase_set == phase_set;
+    };
+    for (const PathCut& site : at_steps) {
+        counters.path_sites_apart +=
+            site.phase_set != no_phase && !held(site.start_step, site.end_step, site.phase_set) ? 1 : 0;
+    }
+    for (const auto& [step, phase_set] : covered) {
+        counters.path_sites_covered_apart += held(step, step, phase_set) ? 0 : 1;
+    }
+    for (const PathStretch& stretch : stretches) {
         CalledPath path{sites.front().contig, strand, stretch.phase_set, stretch.phase_block,
                         vector<CalledPath::Step>(steps.begin() + (ptrdiff_t)stretch.from,
                                                  steps.begin() + (ptrdiff_t)stretch.to + 1)};
@@ -1393,6 +1424,14 @@ void report_allele_rows(const MosaicCounters& counters, const StrandAlleles& all
          << counters.node_changes_unwritten.load()
          << " nodes an edit site changes inside a site or off the walk; "
          << alleles.unphased_parents << " sites with sites under them have no phase" << endl;
+    if (counters.path_sites > 0) {
+        cerr << "[vg call] called paths: " << counters.path_sites.load()
+             << " strands of top-level sites compared with the phase set of their path, "
+             << counters.path_sites_apart.load() << " in another; "
+             << counters.path_sites_covered.load() << " inside the walk of another site, "
+             << counters.path_sites_covered_apart.load() << " of them in another phase set; "
+             << counters.path_sites_not_crossed.load() << " more not crossed" << endl;
+    }
 }
 
 }

@@ -134,6 +134,9 @@ struct PhaseSite {
     /// reliability, since that is a mean over all its reads, and at a site far longer than a read
     /// most reads lie where its alleles are equal.
     bool assembled = false;
+    /// Whether the assembly links the strands on the two sides of an assembled site
+    /// (`StagedSite::assembly_links_flanks`).
+    bool assembly_links_flanks = false;
     /// Where the site ended up: off the phase chain (`OFF_CHAIN`), on it (`ON_CHAIN`), or put on
     /// it and then removed for low coherence (`INCOHERENT`). `read_phase_flips` fills it.
     enum ChainState : uint8_t { OFF_CHAIN, ON_CHAIN, INCOHERENT };
@@ -328,12 +331,20 @@ unordered_set<size_t> read_phase_flips(vector<PhaseSite>& sites, const ReadPhasi
  * the places between the two runs' chain sites, it takes the one that leaves the fewest sites off
  * the chain apart from their run, and the last such one.
  *
+ * A new one also starts at the first chain site after an assembled site that neither reads nor the
+ * assembly link across. The reads at the two ends of such a site are different reads, and each end
+ * is phased with its own flank, but only the fit of the alleles to the flanks pairs the ends. It
+ * is linked across where a read links one of the `reach` chain sites before it, in its phase set,
+ * to one of the `reach` after it, or where `PhaseSite::assembly_links_flanks`. The site stays in
+ * the phase set before it.
+ *
  * `sites` are as `read_phase_flips` left them, and `placed` gives the place of a site, which must
  * not fall along a phase set. Sites with one place are never divided, as those inside one
  * top-level site: there the new phase set starts at the next place.
  */
 unordered_map<size_t, vector<size_t>> phase_set_starts(
-    const vector<PhaseSite>& sites, const std::function<size_t(const PhaseSite&)>& placed);
+    const vector<PhaseSite>& sites, const std::function<size_t(const PhaseSite&)>& placed,
+    size_t reach = ReadPhasingParams().relink);
 
 }
 

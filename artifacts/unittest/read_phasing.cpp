@@ -149,6 +149,40 @@ TEST_CASE("a phase set is divided where no read links its chain", "[read_phasing
         REQUIRE(starts({made(100, 0), made(110, 0), made(120, 1), made(210, 1), made(310, 1)}, 100)
                 == Starts{{0, {200}}});
     }
+    SECTION("after an assembled site that neither a read nor the assembly links across") {
+        // Reads 0 to 9 link the site to its left flank and 10 to 19 to its right.
+        auto flank = [&](size_t position, vector<uint64_t> reads) {
+            PhaseSite s = made(position, 0);
+            for (uint64_t read : reads) {
+                s.read_key.push_back(read);
+                s.q0.push_back(read % 2 == 0 ? 1.0f : 0.0f);
+                s.c.push_back(0.95f);
+            }
+            return s;
+        };
+        vector<PhaseSite> sites{flank(10, {0, 1, 2}), flank(20, {0, 1, 2, 10, 11, 12}),
+                                flank(30, {10, 11, 12}), flank(40, {10, 11, 12})};
+        REQUIRE(starts(sites).empty());
+        sites[1].assembled = true;
+        REQUIRE(starts(sites) == Starts{{0, {30}}});
+        // Sites inside it are no more linked across than it is.
+        vector<PhaseSite> nested = sites;
+        nested.insert(nested.begin() + 2, flank(25, {0, 1, 10, 11}));
+        REQUIRE(phase_set_starts(nested, [](const PhaseSite& s) {
+                    return s.position == 25 ? size_t(20) : s.position;
+                }) == Starts{{0, {30}}});
+        // The assembly links its sides.
+        sites[1].assembly_links_flanks = true;
+        REQUIRE(starts(sites).empty());
+        sites[1].assembly_links_flanks = false;
+        // One read links its sides, at the second site after it.
+        vector<PhaseSite> linked = sites;
+        linked[3] = flank(40, {2, 10, 11, 12});
+        REQUIRE(starts(linked).empty());
+        // Nothing before the site, so its phase is that of what follows.
+        sites.erase(sites.begin());
+        REQUIRE(starts(sites).empty());
+    }
     SECTION("read phasing gives sites no read links runs of their own") {
         auto reads = [&](size_t position, uint64_t from, uint64_t to) {
             PhaseSite s = made(position, NO_RUN, false);

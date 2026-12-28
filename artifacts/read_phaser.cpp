@@ -62,6 +62,7 @@ static bool pair_evidence(const StagedSite& rec, const LinkageCollector::PhaseCa
     site.position = pc.position;
     site.panel_ordered = !pc.order_arbitrary;
     site.assembled = rec.has_assembled_alleles();
+    site.assembly_links_flanks = rec.assembly_links_flanks;
     return true;
 }
 
@@ -306,7 +307,8 @@ void ReadPhaser::split_phase_sets(
         return position;
     };
     const unordered_map<size_t, vector<size_t>> starts =
-        phase_set_starts(sites, [&](const PhaseSite& site) { return placed(site.record_key); });
+        phase_set_starts(sites, [&](const PhaseSite& site) { return placed(site.record_key); },
+                         params.relink);
     if (starts.empty()) {
         return;
     }
@@ -347,7 +349,7 @@ void ReadPhaser::split_phase_sets(
         apart += all - most;
     }
     cerr << "[vg call] phase sets: " << added << " more, one from each place where no read links"
-         << " the phase on; " << apart << " het sites are in one whose other sites no read"
+         << " the phase on, nor the assembly across an assembled site; " << apart << " het sites are in one whose other sites no read"
          << " links them to" << endl;
 }
 

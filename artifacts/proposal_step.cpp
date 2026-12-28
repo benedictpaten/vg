@@ -261,6 +261,9 @@ void ProposalStep::build_site(const Parts& parts, const AlleleSplicer& splicer,
         if (assembled) {
             proposed.site->assembled_fill = std::move(fills);
             proposed.site->assembly_refused = proposed.refused;
+            proposed.site->assembly_links_flanks =
+                proposed.proposals.size() == 2
+                && std::ranges::all_of(proposed.proposals, &AlleleProposal::one_piece);
         }
     }
     if (proposed.site && assembled && pin && proposed.site->score != nullptr) {
