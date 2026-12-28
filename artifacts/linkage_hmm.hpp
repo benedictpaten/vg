@@ -122,6 +122,10 @@ public:
         /// candidate alleles make it an SV site (see `sv_site`), or 0 for none.
         double sv_prior = 0.0;
 
+        /// Minimum new GQN required for linkage to override a direct SNV call (after rescoring),
+        /// or <= -1.0 to disable.
+        double snv_min_override_gqn = -1.0;
+
         /// Sites per window of exact inference.
         ///
         /// A long linkage chain is decoded as overlapping windows, each on its own, and only the

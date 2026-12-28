@@ -143,6 +143,8 @@ struct CallOptions {
     bool off_panel = true;
     EditCallBar off_panel_bar;
     ReadPhasingParams read_phasing_params;
+    // Built-in name ("ont"), shasta2 CSV/CSV.gz path, or "none" for the homopolymer error model.
+    string hp_model;
     // The preset, which sets the options the command line does not give.
     string preset;
     double min_confidence = 0.0;

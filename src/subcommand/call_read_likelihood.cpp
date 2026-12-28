@@ -17,6 +17,8 @@
 #include "../../artifacts/open_read_source.hpp"
 #include "../../artifacts/output_file.hpp"
 #include "../../artifacts/panel_lookup.hpp"
+#include "../../artifacts/hp_likelihood.hpp"
+#include "../../artifacts/hp_models_data.hpp"
 #include "../../artifacts/plegma_consensus.hpp"
 #include "../../artifacts/tabix_gaf_read_source.hpp"
 
@@ -186,15 +188,37 @@ static void resolve_phasing_settings(CallOptions& opts, const gbwt::GBWT* gbwt_i
         logger.error() << "--consensus-method plegma needs a vg built with plegma "
                        << "(make plegma=on)" << endl;
     }
-    if (!opts.read_consensus.consensus.hp_model_path.empty()) {
-        if (opts.read_consensus.consensus.method != ConsensusMethod::plegma) {
-            logger.error() << "--consensus-hp-model needs --consensus-method plegma" << endl;
-        }
+    shared_ptr<const HomopolymerModel> active_hp_model;
+    if (!opts.hp_model.empty() && opts.hp_model != "none") {
         string model_error;
-        opts.read_consensus.consensus.hp_model =
-            load_plegma_model(opts.read_consensus.consensus.hp_model_path, model_error);
-        if (!opts.read_consensus.consensus.hp_model) {
+        if (find_builtin_hp_model(opts.hp_model) != nullptr) {
+            active_hp_model = HomopolymerModel::builtin(opts.hp_model, model_error);
+        } else {
+            active_hp_model = HomopolymerModel::load(opts.hp_model, model_error);
+        }
+        if (!active_hp_model) {
             logger.error() << model_error << endl;
+        }
+        if (opts.read_consensus.enabled
+            && opts.read_consensus.consensus.method == ConsensusMethod::plegma) {
+            const string csv_text = active_hp_model->to_shasta2_csv();
+            opts.read_consensus.consensus.hp_model = parse_plegma_model(csv_text, model_error);
+            if (!opts.read_consensus.consensus.hp_model) {
+                logger.error() << model_error << endl;
+            }
+        }
+        if (!opts.is_explicit("insertion-nats")
+            && (opts.preset == "ont" || opts.preset == "hifi")) {
+            opts.likelihood.insertion_gap_nats = 0.0;
+        }
+        if (opts.preset == "ont") {
+            if (!opts.is_explicit("hp-prior")) {
+                opts.linkage.hp_prior = 8.0;
+            }
+            if (!opts.is_explicit("hp-prior-run")) {
+                opts.linkage.hp_prior_run = 15;
+            }
+            opts.linkage.snv_min_override_gqn = -0.5;
         }
     }
     if (opts.read_consensus.enabled) {
@@ -344,6 +368,18 @@ void build_read_likelihood_genotyper(ReadLikelihoodCaller& rl, CallOptions& opts
     // The likelihood calculator and the anchor writer count into the same counters.
     likelihood_params.anchor_counters = &rl.anchor_counters;
     opts.anchor_params.counters = &rl.anchor_counters;
+    if (!opts.hp_model.empty() && opts.hp_model != "none") {
+        string model_error;
+        if (find_builtin_hp_model(opts.hp_model) != nullptr) {
+            likelihood_params.hp_model = HomopolymerModel::builtin(opts.hp_model, model_error);
+        } else {
+            likelihood_params.hp_model = HomopolymerModel::load(opts.hp_model, model_error);
+        }
+        if (!likelihood_params.hp_model) {
+            logger.error() << model_error << endl;
+        }
+        likelihood_params.align_panel_indels = true;
+    }
     likelihood_params.collect_read_phasing = opts.read_phasing;
     if (opts.read_consensus.enabled || opts.assembly.enabled) {
         // Dispatch gives the assembly proposer the sites too few reads span, as these

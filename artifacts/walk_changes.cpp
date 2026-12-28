@@ -112,6 +112,42 @@ GraphAlignedAlleleLikelihoodCalculator::WalkChanges::WalkChanges(
         }
     }
     window_scored = window_scored || (resized && own_alleles > 1);
+    hp_model = params.hp_model.get();
+    if (hp_model != nullptr && resized && traversals.size() >= 2 && changed_lo >= 0
+        && changed_hi >= changed_lo && (size_t)changed_hi <= walk_spelling.size()) {
+        const size_t suffix_len = walk_spelling.size() - (size_t)changed_hi;
+        vector<string> windows;
+        windows.reserve(traversals.size());
+        bool ok = true;
+        for (size_t a = 0; a < traversals.size(); ++a) {
+            const string spelled = site.alleles.sequence(graph, a);
+            if (spelled.size() < (size_t)changed_lo + suffix_len) {
+                ok = false;
+                break;
+            }
+            windows.push_back(spelled.substr((size_t)changed_lo,
+                                             spelled.size() - (size_t)changed_lo - suffix_len));
+        }
+        if (ok) {
+            const string before_flank = walk_spelling.substr(0, (size_t)changed_lo);
+            const string after_flank = walk_spelling.substr((size_t)changed_hi);
+            PureHomopolymerSite candidate =
+                detect_pure_homopolymer_site(windows, before_flank, after_flank, *hp_model);
+            if (candidate.active()) {
+                const int64_t lo =
+                    changed_lo + (int64_t)candidate.prefix - (int64_t)candidate.prefix_b;
+                const int64_t hi =
+                    changed_hi - (int64_t)candidate.suffix + (int64_t)candidate.suffix_b;
+                if (lo >= 1 && hi < (int64_t)walk_spelling.size() && hi >= lo) {
+                    hp_site = std::move(candidate);
+                    hp_run_lo = lo;
+                    hp_run_hi = hi;
+                }
+            }
+        }
+    }
+    // Always cut windows when `window_scored` so reads with non-HP substitutions inside a pure HP
+    // site fall back cleanly to `charge_window` rather than keeping equal scores (Bug #2 fix).
     if (window_scored) {
         const AlleleSequences sequences = site.alleles.all_step_sequences(graph);
         cut_windows(graph, traversals, sequences);
@@ -270,7 +306,7 @@ void GraphAlignedAlleleLikelihoodCalculator::WalkChanges::observe_indels(
 void GraphAlignedAlleleLikelihoodCalculator::WalkChanges::adjust_row(
     const vector<ReadStep>& read_steps, const string& sequence,
     const EditAlignmentScorer& read_scorer, const EditAlignmentScorer& plain_scorer,
-    double insertion_gap_nats, vector<double>& row) const {
+    double insertion_gap_nats, int strand, vector<double>& row) const {
     vector<const Mapping*> mappings;
     vector<int64_t> starts;
     size_t first = 0;
@@ -281,6 +317,28 @@ void GraphAlignedAlleleLikelihoodCalculator::WalkChanges::adjust_row(
     WalkAlignment walked = walk_alignment(mappings, starts, read_steps.front().read_offset,
                                           sequence);
     left_align(walked, base_lookup());
+    if (hp_site.active()) {
+        const int64_t r0 = walked.read_offset_at(hp_run_lo - 1);
+        const int64_t r1 = walked.read_offset_at(hp_run_hi);
+        if (r0 >= 0 && r1 > r0 && (size_t)r1 <= sequence.size()) {
+            bool pure = true;
+            for (int64_t k = r0 + 1; k < r1; ++k) {
+                if (hp_base_code(sequence[(size_t)k]) != hp_site.base) {
+                    pure = false;
+                    break;
+                }
+            }
+            if (pure) {
+                const int obs_m = (int)(r1 - r0 - 1);
+                for (size_t a = 0; a < row.size(); ++a) {
+                    row[a] = hp_model->ln_prob(hp_site.base, hp_site.left, hp_site.right,
+                                               hp_site.allele_lengths[a], obs_m, strand);
+                }
+                return;
+            }
+        }
+        // Fall through to charge_window when the read run is impure (Bug #2 fix).
+    }
     if (window_scored) {
         charge_window(walked, sequence, plain_scorer, row);
     }

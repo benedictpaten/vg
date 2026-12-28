@@ -125,6 +125,10 @@ public:
         /// difference between a stand-in and another position is a distance only within one
         /// chain, or to the parent of the chain.
         bool unpositioned = false;
+        /// Number of reads in the site's likelihood matrix, clamped to uint16_t.
+        uint16_t read_depth = 0;
+        /// Length difference between longest and shortest candidate alleles (bp), clamped to uint16_t.
+        uint16_t max_allele_diff = 0;
         /// For a nested site, the record key of its parent site.
         size_t parent_record_key = 0;
         /// The crossing set (`SiteContext::parent_crossing`), as `crossing_words` words of

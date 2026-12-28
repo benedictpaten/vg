@@ -548,10 +548,12 @@ static const vector<ReadLikelihoodOption>& read_likelihood_options() {
          "[plegma if built with plegma, else vote; plegma on ont/hifi]",
          {{"ont", "plegma", NOT_LISTED, read_consensus_on},
           {"hifi", "plegma", NOT_LISTED, read_consensus_on}}},
-        {"consensus-hp-model=FILE", Tier::calling, READ_CONSENSUS_HELP, &READ_CONSENSUS,
-         text(FIELD(read_consensus.consensus.hp_model_path)),
-         "shasta2 CSV homopolymer model for plegma consensus\n"
-         "(needs --consensus-method plegma)"},
+        {"hp-model=NAME|FILE|none", Tier::calling, READ_SCORING, &READ_LIKELIHOOD,
+         text(FIELD(hp_model)),
+         "homopolymer error model for likelihood scoring and\n"
+         "plegma consensus: a built-in name (ont), a shasta2\n"
+         "CSV/CSV.gz file, or none to disable [ont on --preset ont]",
+         {{"ont", "ont", NOT_LISTED}}},
         {"consensus-min-gain=N", Tier::advanced, READ_CONSENSUS_HELP, &READ_CONSENSUS,
          number(FIELD(read_consensus.min_gain)),
          string()

@@ -12,7 +12,7 @@ PATH=../bin:$PATH # for vg
 
 # Never index a FORMAT sub-field by position; find it by name in column 9 first.
 
-plan tests 393
+plan tests 397
 
 ## Read-level genotyping (--read-likelihood)
 # Uses the same HGSVC fixture: the GAM is already present, so no new test data.
@@ -2610,17 +2610,17 @@ vg call rcn.gbz --read-likelihood --gam rcn.gam -t 1 -s samp --phased --read-con
 is "$(grep -c -- '--consensus-method must be vote or plegma' rcn.refuse.txt)" "1" \
    "--consensus-method is refused with a name it does not know"
 RCN_DEF_METHOD=vote
-if ! vg call rcn.gbz --read-likelihood --gam rcn.gam -t 1 -s samp --phased --read-consensus --consensus-method plegma --consensus-hp-model nonexistent.csv 2>&1 >/dev/null | grep -qE 'built with plegma|without plegma'; then
+if ! vg call rcn.gbz --read-likelihood --gam rcn.gam -t 1 -s samp --phased --read-consensus --consensus-method plegma --hp-model nonexistent.csv 2>&1 >/dev/null | grep -qE 'built with plegma|without plegma'; then
     RCN_DEF_METHOD=plegma
 fi
 is "$($RCN_CALL --read-consensus --consensus-method "$RCN_DEF_METHOD" 2>/dev/null | grep -v '^#' | md5sum)" "$($RCN_CALL --read-consensus 2>/dev/null | grep -v '^#' | md5sum)" \
    "--consensus-method defaults to $RCN_DEF_METHOD for this build"
-vg call rcn.gbz --read-likelihood --gam rcn.gam -t 1 -s samp --phased --read-consensus --consensus-method vote --consensus-hp-model nonexistent.csv >/dev/null 2>rcn.refuse.txt
-is "$(grep -c -- '--consensus-hp-model needs --consensus-method plegma' rcn.refuse.txt)" "1" \
-   "--consensus-hp-model is refused without --consensus-method plegma"
-vg call rcn.gbz --read-likelihood --gam rcn.gam -t 1 -s samp --phased --read-consensus --consensus-method plegma --consensus-hp-model nonexistent.csv >/dev/null 2>rcn.refuse.txt
+vg call rcn.gbz --read-likelihood --gam rcn.gam -t 1 -s samp --phased --read-consensus --consensus-method vote --hp-model nonexistent.csv >/dev/null 2>rcn.refuse.txt
+is "$(grep -cE 'failed to open homopolymer model' rcn.refuse.txt)" "1" \
+   "--hp-model fails cleanly on a missing file with --consensus-method vote"
+vg call rcn.gbz --read-likelihood --gam rcn.gam -t 1 -s samp --phased --read-consensus --consensus-method plegma --hp-model nonexistent.csv >/dev/null 2>rcn.refuse.txt
 is "$(grep -cE 'failed|nonexistent|built with plegma|without plegma' rcn.refuse.txt)" "1" \
-   "--consensus-hp-model fails cleanly on a missing file"
+   "--hp-model fails cleanly on a missing file with --consensus-method plegma"
 vg call rcn.gbz --read-likelihood --gam rcn.gam -t 1 -s samp --phased --read-consensus --consensus-hp-min-run -1 >/dev/null 2>rcn.refuse.txt
 is "$(grep -c -- '--consensus-hp-min-run must be 0 or more' rcn.refuse.txt)" "1" \
    "--consensus-hp-min-run is refused when negative"
@@ -2851,3 +2851,48 @@ vg call acp.gbz --read-likelihood --assemble-chain-predecessors many > /dev/null
 is "$?/$(grep -c 'could not parse .* from argument "many"' acp.err)" "1/1" \
    "--assemble-chain-predecessors with a value that is not a number is an error, not a crash"
 rm -f acp.err
+
+# --hp-model loads built-in names, CSV/CSV.gz files, or 'none', and scores actual reads.
+printf 'H\tVN:Z:1.0\nS\t1\tGCGTACGT\nS\t2\tAAAA\nS\t3\tAAAAA\nS\t4\tTCGATGCA\nL\t1\t+\t2\t+\t0M\nL\t1\t+\t3\t+\t0M\nL\t2\t+\t4\t+\t0M\nL\t3\t+\t4\t+\t0M\nP\tref\t1+,2+,4+\t*\nW\th1\t0\tchr1\t0\t20\t>1>2>4\nW\th2\t0\tchr1\t0\t21\t>1>3>4\n' > hpm.gfa
+vg convert -g hpm.gfa -p > hpm.vg
+vg gbwt -G hpm.gfa --gbz-format -g hpm.gbz 2>/dev/null
+vg snarls -A integrated hpm.vg > hpm.snarls
+python3 -c '
+import json
+for i in range(6):
+    rec = {
+        "name": f"r{i}",
+        "sequence": "GCGTACGTAAAAATCGATGCA",
+        "mapping_quality": 60,
+        "path": {
+            "mapping": [
+                {"position": {"node_id": 1, "offset": 0}, "edit": [{"from_length": 8, "to_length": 8}]},
+                {"position": {"node_id": 3, "offset": 0}, "edit": [{"from_length": 5, "to_length": 5}]},
+                {"position": {"node_id": 4, "offset": 0}, "edit": [{"from_length": 8, "to_length": 8}]}
+            ]
+        }
+    }
+    print(json.dumps(rec))
+' > hpm.json
+vg view -JaG hpm.json > hpm.gam
+vg pack -x hpm.vg -g hpm.gam -o hpm.pack
+is "$(vg call hpm.gbz --read-likelihood --hp-model no_such_model.csv --gam hpm.gam -s S 2>&1 >/dev/null | grep -c 'failed to open homopolymer model')" 1 "call: --hp-model fails cleanly when file is missing"
+vg call hpm.gbz --read-likelihood --linkage-weight 0 --hp-model ont --gam hpm.gam -s S > hpm_ont.vcf 2>/dev/null
+is "$?/$(grep -v '^#' hpm_ont.vcf | awk -F'\t' '{split($10,a,":"); if (a[1]=="1|1" || a[1]=="1/1") n++} END {print n+0}')" "0/1" \
+   "call: --hp-model ont scores non-empty reads and calls the 5-A allele"
+vg call hpm.gbz --read-likelihood --linkage-weight 0 --hp-model none --gam hpm.gam -s S 2>/dev/null | grep -v '^#' > hpm_none.vcf
+vg call hpm.gbz --read-likelihood --linkage-weight 0 --preset ont --gam hpm.gam -s S 2>/dev/null | grep -v '^#' > hpm_preset_ont.vcf
+is "$(if cmp -s hpm_none.vcf hpm_preset_ont.vcf; then echo same; else echo diff; fi)" "diff" \
+   "call: --preset ont changes likelihoods on non-empty HP reads relative to --hp-model none"
+python3 -c '
+print("base,strand,left,right,n,m,count,probability,logProbabilityDb")
+for b in "ACGT":
+    for s in (0, 1):
+        for n in range(2, 6):
+            for m in range(0, 7):
+                p, db = (0.9, -0.45757) if m == n else (0.0166, -17.79)
+                print(f"{b},{s},*,*,{n},{m},100,{p},{db}")
+' > hpm.csv
+vg call hpm.gbz --read-likelihood --preset ont --hp-model hpm.csv --phased --read-consensus --gam hpm.gam -s S > hpm_csv.vcf 2>/dev/null
+is $? 0 "call: --hp-model accepts a valid shasta2 CSV file with non-empty reads and --read-consensus"
+rm -f hpm.gfa hpm.vg hpm.gbz hpm.snarls hpm.json hpm.gam hpm.pack hpm.csv hpm_ont.vcf hpm_none.vcf hpm_preset_ont.vcf hpm_csv.vcf

@@ -53,7 +53,8 @@ size_t GraphAlignedAlleleLikelihoodCalculator::spelled_length(const vector<Allel
     return length;
 }
 
-Alignment site_span_of(const SiteRead& read, const unordered_set<nid_t>& site_nodes) {
+Alignment site_span_of(const SiteRead& read, const unordered_set<nid_t>& site_nodes,
+                       const unordered_set<nid_t>* extra_span_nodes) {
     const Alignment& aln = *read.aln;
     const Path& path = aln.path();
     int first = -1;
@@ -94,6 +95,31 @@ Alignment site_span_of(const SiteRead& read, const unordered_set<nid_t>& site_no
         // The caller has already found that the read visits the site, so this cannot happen.
         // Flipping the whole alignment would still give the same scores.
         return aln;
+    }
+
+    if (extra_span_nodes != nullptr && !extra_span_nodes->empty()) {
+        size_t steps_left = 0;
+        while (first > 0 && steps_left < 48
+               && extra_span_nodes->count(path.mapping(first - 1).position().node_id())) {
+            const int prev = first - 1;
+            const size_t to_len = (size_t)mapping_to_length(path.mapping(prev));
+            if (read.indexed()) {
+                from = read.read_offsets[prev];
+            } else if (to_len <= from) {
+                from -= to_len;
+            } else {
+                break;
+            }
+            first = prev;
+            ++steps_left;
+        }
+        size_t steps_right = 0;
+        while (last + 1 < path.mapping_size() && steps_right < 48
+               && extra_span_nodes->count(path.mapping(last + 1).position().node_id())) {
+            ++last;
+            to += (size_t)mapping_to_length(path.mapping(last));
+            ++steps_right;
+        }
     }
 
     Alignment span;

@@ -146,6 +146,10 @@ public:
         /// The site's frequency exponent, such as `Params::hp_prior` at a run-length site, or
         /// negative for the model's `freq_prior`.
         double freq_prior = -1.0;
+        /// Number of reads in the site's likelihood matrix, clamped to uint16_t.
+        uint16_t read_depth = 0;
+        /// Length difference between longest and shortest candidate alleles (bp), clamped to uint16_t.
+        uint16_t max_allele_diff = 0;
     };
 
     /**
@@ -333,6 +337,10 @@ private:
     /// they can run on several threads at once. Every other method uses it without the lock, so it
     /// must not run while any other method does.
     EntryTable entries;
+    /// Number of re-scoring rounds completed before the current `resolve_level(0, ...)` pass.
+    size_t rescore_rounds = 0;
+    /// True once `rescore()` has been called since the last `resolve_level(0, ...)`.
+    bool rescored_since_resolve = false;
 
     /// The quality of each live site whose genotype the model changed when its level was last
     /// resolved, by record key.
