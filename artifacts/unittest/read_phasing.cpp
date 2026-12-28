@@ -112,6 +112,8 @@ TEST_CASE("a relink weighs the sites before the last piece too", "[read_phasing]
                             made(4, 47, 100, 100)};
     ReadPhasingParams params;
     params.coherence_min = 0.0;
+    // Above the link of sites 3 and 4, so that the relink decides it.
+    params.break_threshold = 20.0;
     ReadPhasingCounters counters;
     const auto flips = read_phase_flips(sites, params, counters);
     REQUIRE(counters.breaks == 2);

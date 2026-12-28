@@ -557,7 +557,7 @@ void help_call(char** argv) {
          << "                            [9.5, or 8.5 under --optimal-pairing]" << endl
          << "      --phase-break N       break the phase chain where the reads linking two" << endl
          << "                            neighbouring sites give under N log10 units of" << endl
-         << "                            evidence [20]" << endl
+         << "                            evidence [10]" << endl
          << "      --phase-relink N      sites of the chain used on each side of a break to" << endl
          << "                            decide how to rejoin it [10]" << endl
          << "      --phase-hang N        sites of the chain used to phase a site outside" << endl

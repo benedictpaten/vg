@@ -185,8 +185,10 @@ struct ReadPhasingParams {
     double reliability = 9.5;
     /// The size of a link, in log10 units, below which the phase chain breaks.
     ///
-    /// Every break is then decided by the relink, which weighs several links.
-    double break_threshold = 20.0;
+    /// Every break is then decided by the relink, which weighs several links. One read gives
+    /// about 1.3 units at most, and short reads leave few of them on a link of sites far apart, so
+    /// a large threshold breaks links that all of their reads support.
+    double break_threshold = 10.0;
     /// The number of phase-chain sites on each side of a break whose links decide it.
     size_t relink = 10;
     /// The number of phase-chain sites a site off the chain is hung from.
