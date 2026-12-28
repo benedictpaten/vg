@@ -17,7 +17,9 @@
  * The shorter the reads, the more often the two strands' unitigs meet in one that both have. Nothing
  * here says which strand goes on which way from there. That is a matter of phase and not of what the
  * alleles hold, so all such pairs of paths are one answer, the flow of two through the graph, and
- * the cheapest flow is found exactly rather than among paths listed one by one.
+ * the cheapest flow is found, rather than the best among paths listed one by one. Where the
+ * cheapest is not two paths, as with a circle apart from them, it is the cheapest found by settling
+ * one step at a time whether it is taken.
  */
 
 #include <array>
@@ -103,9 +105,6 @@ struct UnitPaths {
     /// Each strand's allele, as the scaffolder gives one, all of it from unitigs and contigs. Both
     /// are set where there is a pair of paths.
     array<optional<ScaffoldedAllele>, 2> alleles;
-    /// How much more than the pair of paths the best one costs that takes some unitig less often.
-    /// Which strand goes on which way past a unitig that both take is not in it.
-    double margin = numeric_limits<double>::infinity();
     /// The cost of the pair's dearest step or flank fit.
     double worst = 0.0;
     /// The share of what the unitigs hold, reads and differences, that is in neither allele.
@@ -125,8 +124,9 @@ struct UnitPaths {
  * only the flanks are used. The two paths are those that cost least in all. A cost is a number of
  * differences, or of reads that should be there and are not:
  *
- * - A unitig that neither path takes costs the reads it is made of, and the differences that it
- *   alone has: its 31-mers in no other unitig and not in the flanks, over 31. Together the paths take
+ * - A unitig that neither path takes costs the reads it is made of, in proportion to how much of it
+ *   is unlike the flanks, and the differences that it alone has: its 31-mers in no other unitig and
+ *   not in the flanks, over 31. Together the paths take
  *   a unitig twice at most.
  * - An overlap costs the reads that should have made it as long as the longest of either end: where
  *   an end has a longer overlap, reads that span it are lacking.

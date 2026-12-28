@@ -348,7 +348,7 @@ struct AssemblyCounts {
     /// allele, as an `assembly_dropped` mark, with why: `refused` (no strand's allele placed),
     /// `dropped` (no strand's allele kept), `realign_failed` (the reads could not be aligned to
     /// those kept) or `not_made` (the site could not be made with them). And each site or run whose
-    /// alleles were sought in the contig graph, as a `unit_path` mark, with the margin, worst step
+    /// alleles were sought in the contig graph, as a `unit_path` mark, with the worst step
     /// and unused share of its paths (`UnitPaths`) and their result: `taken`, `one-path` where both strands take the same one, or why it was left to
     /// the scaffolder (`untraced`).
     vector<RegionMark> unused;

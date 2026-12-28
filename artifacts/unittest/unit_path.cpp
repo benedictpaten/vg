@@ -209,6 +209,15 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         REQUIRE(right_alleles(paths));
         REQUIRE(paths.alleles[0]->contigs == vector<string>{"b+", "r+", "c+"});
     }
+    SECTION("Reads of the flanks draw no path into them") {
+        // The unitig that goes on along the flank is linked back to the unit's end.
+        const string far = strands[0].substr(130'000);
+        const vector<NamedBases> unitigs{{"a", strands[1]}, {"b", strands[0]}, {"f", far}};
+        const UnitPaths paths = trace(unitigs, {}, {{"b", false, "f", false, 5'000}, {"f", false, "b", false, 5'000}},
+                                      {20, 20, 500});
+        REQUIRE(right_alleles(paths));
+        REQUIRE(paths.unused < 0.001);
+    }
     SECTION("A circle of unitigs is no part of a path that does not reach it") {
         const string circle = sequences.make(30'000);
         const UnitPaths paths = trace({{"a", strands[1]}, {"b", strands[0]}, {"o", circle}, {"p", circle.substr(20'000) + circle.substr(0, 10'000)}},
@@ -245,15 +254,14 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         const string second = flanks_before[0] + alleles[1] + flanks_after[0];
         REQUIRE(!trace({{"a", strands[0]}, {"b", second}}).one_path);
     }
-    SECTION("Of two unitigs that would do about as well one is taken, with a small margin") {
+    SECTION("Of two unitigs that would do about as well one is taken") {
         string rival = strands[0];
         rival[80'000] = rival[80'000] == 'A' ? 'C' : 'A';
         const UnitPaths paths = trace({{"a", strands[1]}, {"b", strands[0]}, {"c", rival}});
         REQUIRE(paths.declined.empty());
         REQUIRE(paths.alleles[1]->bases == alleles[1]);
         REQUIRE(paths.alleles[0]->bases.size() == alleles[0].size());
-        // The two are as good but for the reads that one of them is of.
-        REQUIRE(paths.margin < 1.0);
+        REQUIRE(paths.unused > 0.0);
     }
     SECTION("A unitig unlike the flank it has to hold is taken, at a dear step") {
         const string unlike = sequences.changed(before, 100) + alleles[0] + after;

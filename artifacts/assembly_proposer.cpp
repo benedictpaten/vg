@@ -3584,7 +3584,7 @@ optional<AssemblyProposer::Scaffolding> AssemblyProposer::trace(
     std::ostringstream detail;
     detail << std::fixed << std::setprecision(1) << "result="
            << (!taken ? paths.declined : paths.one_path ? "one-path" : "taken")
-           << ";margin=" << paths.margin << ";worst=" << paths.worst << ";unused="
+           << ";worst=" << paths.worst << ";unused="
            << std::setprecision(3) << paths.unused;
     report << "[vg call] assembly: contig graph at " << label << (unit.repeat ? " (repeat unit)" : "")
            << ' ' << detail.str() << ";runs=" << lengths.same << ',' << lengths.taken << ','
