@@ -737,9 +737,9 @@ void ContigRowWriter::add_called_paths(vector<Put>& puts) {
     take((uint32_t)visits.size());
 
     // Where the stretches are cut: at the start bound of a top-level site whose PS differs from
-    // the one before it, and around a top-level site with no phase, or, on strand 1, one copy.
-    // Each is (visit of the start bound, visit of the end bound, PS or NONE to leave it out, the
-    // site's position).
+    // the one before it, at the end bound of one with no phase, and, on strand 1, around one with
+    // one copy. Each is (visit of the start bound, visit of the end bound, PS or what stands for
+    // it in a PathCut, the site's position).
     vector<tuple<uint32_t, uint32_t, size_t, size_t>> cuts;
     const size_t no_phase = std::numeric_limits<size_t>::max();
     for (size_t t : strand_sites) {
@@ -747,14 +747,14 @@ void ContigRowWriter::add_called_paths(vector<Put>& puts) {
         if (call.level > 0) {
             continue;
         }
-        const bool left_out = exact->unphased->contains(call.record_key)
-                              || (strand == 1 && call.ploidy == 1);
+        const size_t phase_set = strand == 1 && call.ploidy == 1 ? no_phase
+                                 : exact->unphased->contains(call.record_key) ? PathCut::NO_ORDER
+                                                                              : call.phase_set;
         for (bool reversed : {false, true}) {
             const gbwt::node_type start = gbwt::Node::encode(reversed ? call.end_node : call.start_node, reversed);
             const gbwt::node_type end = gbwt::Node::encode(reversed ? call.start_node : call.end_node, reversed);
             for (const RowVisits::Crossing& crossing : visits.crossings(start, end)) {
-                cuts.emplace_back(crossing.first, crossing.second,
-                                  left_out ? no_phase : call.phase_set, call.position);
+                cuts.emplace_back(crossing.first, crossing.second, phase_set, call.position);
             }
         }
     }
@@ -1405,7 +1405,8 @@ vector<PathStretch> cut_into_stretches(const vector<size_t>& step_fragment,
     vector<PathStretch> stretches;
     const size_t no_phase = PathCut::NO_PHASE;
     // A stretch runs over steps [from, to]. One with no PS yet takes that of the next phased
-    // site, and is dropped where none follows in its fragment.
+    // site. Where none follows in its fragment, it joins the stretch it was cut from, or is
+    // dropped if there is none.
     size_t from = 0;
     size_t open_ps = no_phase;
     // A stretch's phase block is its PS if it is the first stretch of its phase set, and otherwise
@@ -1417,8 +1418,14 @@ vector<PathStretch> cut_into_stretches(const vector<size_t>& step_fragment,
         open_block = named.insert(open_ps).second ? open_ps : at.position;
     };
     auto close = [&](size_t to) {
-        if (open_ps != no_phase && to >= from && to < step_fragment.size()) {
-            stretches.push_back(PathStretch{from, to, open_ps, open_block});
+        if (to >= from && to < step_fragment.size()) {
+            if (open_ps != no_phase) {
+                stretches.push_back(PathStretch{from, to, open_ps, open_block});
+            } else if (!stretches.empty() && stretches.back().to == from
+                       && step_fragment[from] == step_fragment[to]) {
+                // No phased site follows the last cut, so nothing is out of phase across it.
+                stretches.back().to = to;
+            }
         }
         open_ps = no_phase;
     };
@@ -1435,6 +1442,15 @@ vector<PathStretch> cut_into_stretches(const vector<size_t>& step_fragment,
             if (cut->phase_set == no_phase) {
                 close(step);
                 from = cut->end_step;
+            } else if (cut->phase_set == PathCut::NO_ORDER) {
+                // The stretch before the site keeps its bases. One with no phased site yet
+                // goes on instead, to take the PS of the next phased site.
+                const size_t end = cut->end_step;
+                if (open_ps != no_phase && end < step_fragment.size()
+                    && step_fragment[end] == step_fragment[step]) {
+                    close(end);
+                    from = end;
+                }
             } else if (open_ps == no_phase) {
                 open(*cut);
             } else if (open_ps != cut->phase_set) {

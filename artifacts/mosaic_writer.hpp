@@ -77,10 +77,11 @@ struct CalledPath {
 };
 
 /// A top-level site on a strand's steps, where the steps are cut into called paths: the steps of
-/// its start and end bound nodes, its `PS`, or `NO_PHASE` to leave it out of every path, and its
-/// position.
+/// its start and end bound nodes, its `PS`, `NO_ORDER` where nothing orders its two alleles, or
+/// `NO_PHASE` to leave it out of every path, and its position.
 struct PathCut {
     static constexpr size_t NO_PHASE = std::numeric_limits<size_t>::max();
+    static constexpr size_t NO_ORDER = NO_PHASE - 1;
     size_t start_step;
     size_t end_step;
     size_t phase_set;
@@ -99,10 +100,11 @@ struct PathStretch {
 /**
  * Cut a strand's steps, each on fragment `step_fragment[i]`, into the stretches that are its
  * called paths, at `cuts`, in step order. A stretch is cut at the start bound of a site whose PS
- * differs from the one before it, which both stretches take; around a site left out, the stretch
- * before it ending at its start bound and the next starting at its end bound; and where the
- * fragment changes. A stretch takes the PS of its first phased site, and one with none is left
- * out. Its phase block is its PS where it is the first stretch of its PS, and otherwise the
+ * differs from the one before it, which both stretches take; at the end bound of a site with no
+ * order, which both stretches take, so that the stretch before it keeps its bases; around a site
+ * left out, the stretch before it ending at its start bound and the next starting at its end
+ * bound; and where the fragment changes. A stretch takes the PS of its first phased site. One with
+ * none joins the stretch a site with no order cut it from, and is left out if there is none. Its phase block is its PS where it is the first stretch of its PS, and otherwise the
  * position of its first phased site.
  */
 vector<PathStretch> cut_into_stretches(const vector<size_t>& step_fragment,
@@ -268,9 +270,10 @@ public:
     /// strand's walk, once `write` has run with `MosaicParams::called_paths`.
     ///
     /// A strand's walk is cut into stretches where the `PS` of its top-level sites changes, and
-    /// around a top-level site whose record has no phase, or which has one copy, on strand 1.
-    /// Two stretches cut at a site share the visit of its start bound node; the stretch before
-    /// an unphased site ends at its start bound and the next one starts at its end bound.
+    /// after a top-level site whose record has no phase, and around one which has one copy, on
+    /// strand 1. Two stretches cut where the `PS` changes share the visit of the site's start
+    /// bound node, and two cut at an unphased site that of its end bound node: the stretch before
+    /// it holds the site's bases, in an arbitrary order of the strands.
     /// Stretches of one strand have different phase blocks (see `CalledPath::phase_block`).
     vector<CalledPath>& called_paths() { return paths; }
 
