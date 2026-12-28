@@ -407,14 +407,16 @@ void UnitTracer::find_steps() {
     }
     // The end of a unitig is that of its reverse's start.
     auto passed_over = [&](size_t x, size_t y, double overlap) {
-        return read_starts * (std::max((double)longest[x], (double)longest[flip(y)]) - overlap);
+        return read_starts * std::max(0.0, (double)std::max(longest[x], longest[flip(y)]) - overlap);
     };
     for (auto& [ends, step] : between) {
         step.cost = passed_over(step.from, step.to, (double)step.overlap);
     }
-    // Where the unitigs' ends are on the contigs.
+    // Where the unitigs' ends are on the contigs, and on each other: the overlap there, and the
+    // differences.
     on_contigs.resize(contigs.size());
-    if (!contigs.empty()) {
+    map<pair<size_t, size_t>, vector<pair<size_t, size_t>>> ends_on;
+    {
         vector<NamedBases> tips;
         for (const auto& [name, bases] : unitigs) {
             tips.emplace_back(name, bases.substr(bases.size() - std::min(options.tip, bases.size())));
@@ -423,20 +425,34 @@ void UnitTracer::find_steps() {
         for (size_t t = 0; t < contigs.size(); ++t) {
             contig_named.emplace(contigs[t].first, t);
         }
-        for (const PathHit& hit : align(tips, contigs)) {
+        vector<NamedBases> targets = unitigs;
+        targets.insert(targets.end(), contigs.begin(), contigs.end());
+        for (const PathHit& hit : align(tips, targets)) {
             const size_t beyond = hit.query_length - hit.query_to;
             if (hit.target_to - hit.target_from < options.min_overlap || beyond > options.end_slack) {
                 continue;
             }
             // The end of a unitig on a contig is where its reverse starts on the contig's.
-            const size_t t = contig_named.at(hit.target);
             const size_t x = named.at(hit.query);
+            if (const auto y = named.find(hit.target); y != named.end()) {
+                if (std::min(hit.query_from, hit.target_from) <= options.end_slack && x / 2 != y->second / 2) {
+                    ends_on[{x, y->second}].emplace_back(hit.target_to + beyond, hit.differences);
+                }
+                continue;
+            }
+            const size_t t = contig_named.at(hit.target);
             on_contigs[t][0].emplace_back(hit.target_to, beyond, hit.differences, x);
             on_contigs[flip(t)][1].emplace_back(hit.target_length - hit.target_to, beyond,
                                                 hit.differences, flip(x));
         }
     }
     map<pair<size_t, size_t>, Step> bridges;
+    auto bridge = [&](const Step& step) {
+        const auto [known, fresh] = bridges.try_emplace({step.from, step.to}, step);
+        if (!fresh && step.cost < known->second.cost) {
+            known->second = step;
+        }
+    };
     for (size_t t = 0; t < contigs.size(); ++t) {
         for (auto& side : on_contigs[t]) {
             std::ranges::sort(side);
@@ -462,14 +478,36 @@ void UnitTracer::find_steps() {
                     step.contig_from = end;
                     step.contig_to = start;
                 }
-                const auto [known, fresh] = bridges.try_emplace({x, y}, step);
-                if (!fresh && step.cost < known->second.cost) {
-                    known->second = step;
-                }
+                bridge(step);
             }
         }
     }
-    // The contigs' steps are for unitigs that the assembler does not link.
+    for (const auto& [ends, overlaps] : ends_on) {
+        // Overlaps that the assembler gives no link for: no shorter than those it does, as reads
+        // link the longest, and not so long that the two ends' alignments leave some of it out.
+        const auto& [x, y] = ends;
+        const auto back = ends_on.find({flip(y), flip(x)});
+        if (back == ends_on.end()) {
+            continue;
+        }
+        const size_t least = std::max(longest[x], longest[flip(y)]);
+        const size_t most = std::min({2 * options.tip, unitigs[x].second.size() - 1,
+                                      unitigs[y].second.size() - 1});
+        for (const auto& [overlap, differences] : overlaps) {
+            for (const auto& [other, other_differences] : back->second) {
+                if (overlap < least || overlap > most
+                    || std::max(overlap, other) - std::min(overlap, other) > options.end_slack) {
+                    continue;
+                }
+                bridge(Step{.from = x, .to = y,
+                            .cost = 1.0 + (double)(overlap <= options.tip
+                                                       ? std::max(differences, other_differences)
+                                                       : differences + other_differences),
+                            .overlap = overlap});
+            }
+        }
+    }
+    // These are for unitigs that the assembler does not link.
     between.merge(bridges);
     for (const auto& [ends, step] : between) {
         // Each is there both ways round. One is enough, and none leads back along its own unitig.

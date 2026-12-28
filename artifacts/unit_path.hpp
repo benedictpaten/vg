@@ -89,7 +89,7 @@ struct UnitPathOptions {
     size_t min_overlap = 5'000;
     /// The most bases beyond an alignment at an end it should reach.
     size_t end_slack = 1'000;
-    /// The bases of a unitig's end that are aligned to place it on a contig.
+    /// The bases of a unitig's end that are aligned to place it on contigs and other unitigs.
     size_t tip = 20'000;
     /// The bases of a flank by which a unitig is judged to hold it. The whole flank then says which
     /// strand's it is.
@@ -130,6 +130,9 @@ struct UnitPaths {
  *   a unitig twice at most.
  * - An overlap costs the reads that should have made it as long as the longest of either end: where
  *   an end has a longer overlap, reads that span it are lacking.
+ * - An overlap that the assembler does not give, found by aligning the unitigs' ends, costs its
+ *   differences, and 1. It has to be as long as any the assembler gives for either end, and no longer
+ *   than two `UnitPathOptions::tip`, which are what is aligned.
  * - A bridge, where a contig holds the end of a unitig and, further on, the start of the next, costs
  *   the same for its overlap, or for its gap as an overlap of less than nothing, the differences of
  *   the two ends to the contig, and 1. The contig's bases go in the gap. There is none between

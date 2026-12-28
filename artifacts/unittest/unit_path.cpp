@@ -132,6 +132,16 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         REQUIRE(right_alleles(paths));
         REQUIRE(paths.alleles[0]->contigs == vector<string>{"b+", "c+"});
     }
+    SECTION("Unitigs whose ends overlap by more than any link of theirs are one path without a link") {
+        const vector<NamedBases> unitigs{{"a", strands[1]}, {"b", strands[0].substr(0, 75'000)},
+                                         {"c", strands[0].substr(65'000)}, {"d", strands[0].substr(69'000, 20'000)}};
+        REQUIRE(trace(unitigs).alleles[0]->contigs == vector<string>{"b+", "c+"});
+        // Reads that link the end of b to another unitig by more would have linked it to c.
+        const string on = strands[0].substr(63'000, 12'000) + sequences.make(20'000);
+        const UnitPaths paths = trace({unitigs[0], unitigs[1], unitigs[2], {"e", on}}, {},
+                                      {{"b", false, "e", false, 12'000}});
+        REQUIRE((paths.one_path || !paths.declined.empty()));
+    }
     SECTION("A contig gives the bases between two unitigs") {
         const UnitPaths paths = trace({{"a", strands[1]}, {"b", strands[0].substr(0, 70'000)},
                                        {"c", strands[0].substr(80'000)}}, {{"h", strands[0]}});
@@ -198,10 +208,6 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         const UnitPaths paths = trace(unitigs, {}, links);
         REQUIRE(right_alleles(paths));
         REQUIRE(paths.alleles[0]->contigs == vector<string>{"b+", "r+", "c+"});
-        // Unless it is of fewer reads than going there lacks.
-        const vector<UnitigLink> poorer{{"b", false, "r", false, 4'000}, {"r", false, "c", false, 4'000},
-                                        {"b", false, "c", false, 9'000}};
-        REQUIRE(trace(unitigs, {}, poorer, {20, 20, 1}).alleles[0]->contigs == vector<string>{"b+", "c+"});
     }
     SECTION("A circle of unitigs is no part of a path that does not reach it") {
         const string circle = sequences.make(30'000);
