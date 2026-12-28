@@ -648,6 +648,29 @@ TEST_CASE("Multi-allelic sites need no extra machinery", "[allele_likelihood]") 
     REQUIRE(best_genotype(scored) == vector<int>({1, 3}));
 }
 
+TEST_CASE("The length weights are for reads whose bases one of the alleles lacks",
+          "[allele_likelihood]") {
+    // The first allele has much that the second lacks. A read across a difference of a base has
+    // its bases on both, and is as likely from either.
+    const double E = 0.05;
+    const size_t R = 30'000;
+    const auto het = [&](const vector<double>& row) {
+        AlleleReadLikelihoodsBuilder builder(2, E, 0.95);
+        builder.add_read(row, E, "read", R);
+        builder.set_allele_lengths({3'500'000, 2'000'000});
+        builder.set_unique_lengths({{0, 1'600'000}, {170'000, 0}});
+        return builder.build().genotype_likelihood({0, 1});
+    };
+    const double even = log((1.0 - E) * 0.5 * (1.0 + exp(-7.0)) + E);
+    REQUIRE(het({1000.0, 993.0}) == Approx(even));
+    REQUIRE(het({993.0, 1000.0}) == Approx(even));
+    const double first = 1'629'999.0;
+    const double second = 199'999.0;
+    REQUIRE(het({1000.0, NEG_INF}) == Approx(log((1.0 - E) * first / (first + second) + E)));
+    REQUIRE(het({200.0, 1000.0})
+            == Approx(log((1.0 - E) * (second + first * exp(-800.0)) / (first + second) + E)));
+}
+
 TEST_CASE("Negative allele markers in a genotype are ignored rather than read out of bounds",
           "[allele_likelihood]") {
     // The VCF layer uses negative sentinels for star and missing alleles in

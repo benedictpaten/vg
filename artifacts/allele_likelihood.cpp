@@ -42,13 +42,14 @@ double DepthContext::ratio(const vector<int>& genotype) const {
 
 void AlleleReadLikelihoods::set_contents(size_t reads, size_t alleles, vector<double>&& rows,
                                          vector<double>&& mismap, vector<double>&& best_ln,
-                                         size_t dropped) {
+                                         size_t dropped, vector<char>&& holds) {
     this->n_reads = reads;
     this->n_alleles = alleles;
     this->matrix = std::move(rows);
     this->read_mismap_prob = std::move(mismap);
     this->read_best_ln = std::move(best_ln);
     this->unplaceable = dropped;
+    this->holds_read = std::move(holds);
     this->effective_read_total = 0.0;
     for (double e : this->read_mismap_prob) {
         this->effective_read_total += 1.0 - e;
@@ -163,11 +164,19 @@ double AlleleReadLikelihoods::genotype_likelihood(const vector<int>& genotype,
     }
 
     double total = 0.0;
-    vector<double> weights = mixture_weights(genotype);
+    const vector<double> by_length = mixture_weights(genotype);
+    const vector<double> even(genotype.size(), 1.0 / (double)genotype.size());
 
     for (size_t r = 0; r < n_reads; ++r) {
         // Marginalise over which haplotype of the genotype produced this read.
         double mixture = 0.0;
+        // Where each has the read's bases, the read is as likely from any of them, however much
+        // else one of them has.
+        const bool in_all = !holds_read.empty() && std::ranges::all_of(genotype, [&](int allele) {
+            return allele >= 0 && (size_t)allele < n_alleles
+                   && holds_read[r * n_alleles + (size_t)allele];
+        });
+        const vector<double>& weights = in_all ? even : by_length;
         for (size_t i = 0; i < genotype.size(); ++i) {
             int allele = genotype[i];
             // Skip the negative markers that the VCF layer uses for star and missing alleles.
@@ -330,6 +339,9 @@ AlleleReadLikelihoodsBuilder::AlleleReadLikelihoodsBuilder(size_t num_alleles, d
     : n_alleles(num_alleles), min_mismap(min_mismap), max_mismap(max_mismap) {
 }
 
+/// An allele has the bases of a read where it scores this share or more of the read's best score.
+static constexpr double HOLDS_SHARE = 0.5;
+
 bool AlleleReadLikelihoodsBuilder::add_read(const vector<double>& raw_ln_likelihood,
                                             double mismap_prob, const string& name,
                                             size_t read_length, const Position* start) {
@@ -354,6 +366,10 @@ bool AlleleReadLikelihoodsBuilder::add_read(const vector<double>& raw_ln_likelih
     for (double ll : raw_ln_likelihood) {
         // Get a value in [0, 1], with exactly 0 for -inf.
         rows.back().push_back(exp(ll - best));
+    }
+    holds.emplace_back();
+    for (double ll : raw_ln_likelihood) {
+        holds.back().push_back(best > 0.0 && ll >= HOLDS_SHARE * best);
     }
 
     if (read_length > 0) {
@@ -399,19 +415,22 @@ AlleleReadLikelihoods AlleleReadLikelihoodsBuilder::build() {
 
     vector<double> matrix;
     matrix.reserve(n_reads * n_alleles);
+    vector<char> sorted_holds;
+    sorted_holds.reserve(n_reads * n_alleles);
     vector<double> sorted_mismap;
     vector<double> sorted_best;
     sorted_mismap.reserve(n_reads);
     sorted_best.reserve(n_reads);
     for (size_t i : order) {
         matrix.insert(matrix.end(), rows[i].begin(), rows[i].end());
+        sorted_holds.insert(sorted_holds.end(), holds[i].begin(), holds[i].end());
         sorted_mismap.push_back(mismap_probs[i]);
         sorted_best.push_back(best_lns[i]);
     }
 
     AlleleReadLikelihoods result;
     result.set_contents(n_reads, n_alleles, std::move(matrix), std::move(sorted_mismap),
-                        std::move(sorted_best), unplaceable);
+                        std::move(sorted_best), unplaceable, std::move(sorted_holds));
     result.set_mismap_floor(min_mismap);
     if (read_length_count > 0) {
         // Set R whichever mixture is in use, since the depth term's lambda = rate * (L + R - 1)

@@ -121,6 +121,10 @@ public:
      * X_h is the unique length U_h from `set_unique_lengths`, which the calculator gives every
      * matrix. Without unique lengths it is the full length L_h of the allele, from `lengths`.
      *
+     * They are the weights for a read whose bases one of the haplotypes lacks. For a read with
+     * bases that all have, as one that differs between them by a few, each start is as likely on
+     * any, and the weights are a flat 1/|G|.
+     *
      * R should be the mean length of reads in the neighbourhood rather than of the reads at this
      * site, since a long read overlaps more sites and so is over-represented at each. An empty
      * `lengths` or a zero R gives the flat 1/|G|.
@@ -343,7 +347,8 @@ public:
 
     /// Fill the matrix, for `AlleleReadLikelihoodsBuilder`.
     void set_contents(size_t reads, size_t alleles, vector<double>&& rows,
-                      vector<double>&& mismap, vector<double>&& best_ln, size_t dropped);
+                      vector<double>&& mismap, vector<double>&& best_ln, size_t dropped,
+                      vector<char>&& holds = {});
 
     /// Set the floor on e_r, which `achievable_gap` gives its ideal reads.
     void set_mismap_floor(double floor) { this->mismap_floor = floor; }
@@ -377,6 +382,8 @@ private:
 
     /// The relative likelihoods, row major, n_reads * n_alleles, with a maximum of 1 in each row.
     vector<double> matrix;
+    /// Whether each allele has the bases of each read, laid out as `matrix`, or empty.
+    vector<char> holds_read;
     /// The mismapping probability e_r of each read.
     vector<double> read_mismap_prob;
     /// The floor on e_r, used by `achievable_gap` only.
@@ -474,6 +481,7 @@ private:
     double read_length_total = 0.0;
     size_t read_length_count = 0;
     vector<vector<double>> rows;
+    vector<vector<char>> holds;
     vector<double> mismap_probs;
     vector<string> names;
     vector<double> best_lns;
