@@ -350,7 +350,15 @@ private:
     /// starts.
     optional<ScaffoldedAllele> spell(const Path& path, int strand) const;
 
-    /// Where a strand has too little flank to place a path's end by, and the path stops short of the
+    /// Whether both strands end on this side with too little flank to place a path by, as at the end
+    /// of a chromosome. One alone may only be called in pieces.
+    bool at_end(int side) const {
+        return std::ranges::all_of(guides, [&](const ScaffoldGuide& guide) {
+            return (side == 0 ? guide.before : guide.after).size() < options.min_overlap;
+        });
+    }
+
+    /// At the end of a chromosome (`at_end`), where a path stops short of the
     /// strand's end, put what is called from there on to it, as fill. It is placed by the allele's
     /// end on the called strand, and is `UnitPathOptions::max_bridge` bases or fewer.
     void fill_ends(array<optional<ScaffoldedAllele>, 2>& alleles) const;
@@ -594,10 +602,9 @@ void UnitTracer::find_flanks() {
     }
     for (int strand = 0; strand < 2; ++strand) {
         for (int side = 0; side < 2; ++side) {
-            const string& flank = side == 0 ? guides[strand].before : guides[strand].after;
-            if (flank.size() < options.min_overlap) {
-                // The strand ends here, as at the end of a chromosome, with too little to place it
-                // by. So its path can end with any unitig, for the reads that go on past that.
+            if (at_end(side)) {
+                // There is too little to place the strand by. So its path can end with any unitig,
+                // for the reads that go on past that.
                 for (size_t x = 0; x < unitigs.size(); ++x) {
                     fits[strand][side].push_back(
                         {.unitig = x, .cost = read_starts * (double)longest[side == 0 ? flip(x) : x],
@@ -1123,9 +1130,8 @@ void UnitTracer::fill_ends(array<optional<ScaffoldedAllele>, 2>& alleles) const 
         const string name = "s" + std::to_string(strand);
         const string& bases = alleles[strand]->bases;
         const size_t most = std::min(options.tip, bases.size());
-        const array<const string*, 2> flanks{&guides[strand].before, &guides[strand].after};
         for (int side = 0; side < 2; ++side) {
-            if (flanks[side]->size() < options.min_overlap) {
+            if (at_end(side)) {
                 tips.emplace_back(name + (side == 0 ? "_L" : "_R"),
                                   side == 0 ? bases.substr(0, most) : bases.substr(bases.size() - most));
             }
@@ -1223,7 +1229,7 @@ UnitPaths UnitTracer::run() {
     }
     for (int strand = 0; strand < 2 && !options.short_arms; ++strand) {
         const ScaffoldGuide& guide = guides[strand];
-        if (std::min(guide.before.size(), guide.after.size()) < options.min_overlap
+        if ((at_end(0) || at_end(1))
             && best.alleles[strand]->bases.size() + options.max_bridge < guide.called.size()) {
             best.declined = "short-arm";
         }

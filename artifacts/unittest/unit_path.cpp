@@ -231,6 +231,11 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
             REQUIRE(paths.alleles[strand]);
             REQUIRE(paths.alleles[strand]->bases == flanks_before[strand] + alleles[strand]);
         }
+        // One strand alone that ends is not the end of a chromosome.
+        array<ScaffoldGuide, 2> broken = guides;
+        broken[1].before = flanks_before[1];
+        REQUIRE(trace_unit(UnitigGraph{{{"a", strands[1]}, {"b", strands[0]}}, {}, {20, 20}, 5e-4}, {},
+                           broken, align_by_diagonals).declined == "nopath");
         // Strand 0's unitig starts late. What is called up to there is filled in.
         guides[0].called = flanks_before[0] + alleles[0];
         const UnitPaths late = trace({{"a", strands[1]}, {"b", strands[0].substr(12'000)}});
