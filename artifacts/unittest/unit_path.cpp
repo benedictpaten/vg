@@ -218,6 +218,20 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         REQUIRE(right_alleles(paths));
         REQUIRE(paths.unused < 0.001);
     }
+    SECTION("Where the strands end with too little flank a path starts at a unitig's end") {
+        // Of strand 0, an inner unitig is linked on to the one that the strand starts in.
+        for (ScaffoldGuide& guide : guides) {
+            guide.before = guide.before.substr(guide.before.size() - 2'000);
+        }
+        const vector<NamedBases> unitigs{{"a", strands[1]}, {"b", strands[0].substr(0, 75'000)},
+                                         {"c", strands[0].substr(65'000)}};
+        const UnitPaths paths = trace(unitigs, {}, {{"b", false, "c", false, 10'000}}, {20, 20, 20});
+        REQUIRE(paths.declined.empty());
+        for (int strand = 0; strand < 2; ++strand) {
+            REQUIRE(paths.alleles[strand]);
+            REQUIRE(paths.alleles[strand]->bases == flanks_before[strand] + alleles[strand]);
+        }
+    }
     SECTION("A circle of unitigs is no part of a path that does not reach it") {
         const string circle = sequences.make(30'000);
         const UnitPaths paths = trace({{"a", strands[1]}, {"b", strands[0]}, {"o", circle}, {"p", circle.substr(20'000) + circle.substr(0, 10'000)}},

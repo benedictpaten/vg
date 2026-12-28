@@ -142,6 +142,9 @@ struct UnitPaths {
  *   how many more differences the unitig has to the whole of this strand's flank than to that of the
  *   other's. Where a contig holds the end of the flank and, further on, the near end of a unitig, it
  *   bridges the two as it does two unitigs.
+ * - A flank under `UnitPathOptions::min_overlap` long, as at the end of a chromosome, places no
+ *   unitig. A path then ends with any unitig, and costs the reads that go on past it, as many as its
+ *   longest overlap there holds.
  *
  * Where both paths take a unitig, the tails after it go to the strands so that a path takes as
  * little as can be twice, and then so that each strand's flank after the unit fits best.

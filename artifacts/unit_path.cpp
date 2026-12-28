@@ -589,6 +589,17 @@ void UnitTracer::find_flanks() {
     }
     for (int strand = 0; strand < 2; ++strand) {
         for (int side = 0; side < 2; ++side) {
+            const string& flank = side == 0 ? guides[strand].before : guides[strand].after;
+            if (flank.size() < options.min_overlap) {
+                // The strand ends here, as at the end of a chromosome, with too little to place it
+                // by. So its path can end with any unitig, for the reads that go on past that.
+                for (size_t x = 0; x < unitigs.size(); ++x) {
+                    fits[strand][side].push_back(
+                        {.unitig = x, .cost = read_starts * (double)longest[side == 0 ? flip(x) : x],
+                         .at = side == 0 ? 0 : unitigs[x].second.size()});
+                }
+                continue;
+            }
             map<size_t, FlankFit> on;
             vector<FlankFit> on_contig;
             for (auto [target, fit] : found[0][strand][side]) {
