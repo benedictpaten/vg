@@ -102,12 +102,14 @@ TEST_CASE("Reads aligned in runs of a few, in any order, are aligned as in one r
         read.set_sequence(inserted.substr(1500 * i, 4000));
         read.set_mapping_quality(60);
     }
-    const Realigned whole = realign_reads(alleles, reads, RealignParams{.vg = vg});
+    // With the settings of either kind of read.
+    const string preset = GENERATE("r10", "hifi");
+    const Realigned whole = realign_reads(alleles, reads, RealignParams{.vg = vg, .preset = preset});
     REQUIRE(whole.error.empty());
     // Runs of at least two reads, as many as eight runs at once ask for, run last first, each on
     // one thread.
     size_t runs = 0;
-    RealignParams params{.vg = vg, .batch_reads = 2, .runs_at_once = 8};
+    RealignParams params{.vg = vg, .batch_reads = 2, .runs_at_once = 8, .preset = preset};
     params.run_tasks = [&](vector<RealignTask>& tasks) {
         runs = tasks.size();
         for (auto task = tasks.rbegin(); task != tasks.rend(); ++task) {
