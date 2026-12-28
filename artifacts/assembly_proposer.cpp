@@ -70,6 +70,9 @@ static constexpr int finish_threads = 16;
 /// reads, and no fewer than `assembler_threads`.
 static constexpr size_t realign_batch = 300;
 static constexpr int realign_threads = 8;
+/// Where more than this share of an assembly is in neither path through its contig graph, the
+/// scaffolder's alleles are made too, and the ones with more assembled bases are used.
+static constexpr double most_unused = 0.5;
 
 struct AssemblyProposer::StrandWalks {
     /// The top-level site a walk enters at each node, as the node is read on entering, and
@@ -3012,6 +3015,8 @@ struct AssemblyProposer::Scaffolding {
     /// be made; or, where `traced`, the alleles of its paths through the contig graph.
     ScaffoldResult result;
     bool traced = false;
+    /// The share of the assembly that is in neither path (`UnitPaths::unused`), where traced.
+    double unused = 0.0;
     /// Its sides whose candidate list stops at the bound of another site or run the proposer
     /// assembles.
     size_t candidates_stopped = 0;
@@ -3597,6 +3602,7 @@ optional<AssemblyProposer::Scaffolding> AssemblyProposer::trace(
     Scaffolding traced{.label = label, .members = members, .windows = &windows};
     traced.result.alleles = std::move(paths.alleles);
     traced.traced = true;
+    traced.unused = paths.unused;
     return traced;
 }
 
@@ -3651,6 +3657,13 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
         counts.candidates_stopped += candidates_stopped;
         add_counters(counts.scaffolder, scaffolded);
     };
+    auto assembled_bases = [](const Scaffolding& one) {
+        size_t bases = 0;
+        for (const optional<ScaffoldedAllele>& allele : one.result.alleles) {
+            bases += allele ? allele->contig_bases : 0;
+        }
+        return bases;
+    };
     auto alleles_of = [&](const string& label, const vector<size_t>& members,
                           const unordered_set<size_t>& crossed,
                           const array<optional<Window>, 2>& windows, bool by_graph) {
@@ -3660,7 +3673,21 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
         if (by_graph) {
             if (optional<Scaffolding> traced = trace(parts, selected, unit, contigs, label, members,
                                                      crossed, windows, counts, report)) {
-                return std::move(*traced);
+                if (traced->unused <= most_unused) {
+                    return std::move(*traced);
+                }
+                // The graph has gaps that paths do not cross, and contigs placed by the flanks
+                // and what is called may hold more. What is filled in is no evidence.
+                Scaffolding placed = scaffold(parts, selected, contigs, label, members, windows);
+                if (assembled_bases(placed) <= assembled_bases(*traced)) {
+                    return std::move(*traced);
+                }
+                --counts.traced;
+                ++counts.untraced["less_assembled"];
+                report << "[vg call] assembly: contig graph at " << label << " left to the scaffolder: "
+                       << assembled_bases(placed) << " assembled bases against "
+                       << assembled_bases(*traced) << endl;
+                return placed;
             }
         }
         return scaffold(parts, selected, contigs, label, members, windows);

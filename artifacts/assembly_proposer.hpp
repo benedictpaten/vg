@@ -316,7 +316,7 @@ struct AssemblyCounts {
     /// Sites and runs whose alleles are paths through the contig graph (`trace_unit`), and those
     /// left to the scaffolder, by why: `strands_apart` (each strand's reads assembled apart),
     /// `one_strand` (a strand does not cross it), `not_aligned`, `UnitPaths::declined`, `refused`
-    /// (an allele could not be placed) or `not_made` (nor the run's site made). And those of the
+    /// (an allele could not be placed), `less_assembled` (the scaffolder's hold more of it) or `not_made` (nor the run's site made). And those of the
     /// first whose strands both take one path.
     size_t traced = 0;
     size_t one_path = 0;
