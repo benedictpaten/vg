@@ -120,6 +120,55 @@ TEST_CASE("a relink weighs the sites before the last piece too", "[read_phasing]
     REQUIRE(flips.empty());
 }
 
+TEST_CASE("a phase set is divided where no read links its chain", "[read_phasing]") {
+    // A site at `position` on run `run`, on the chain or off it.
+    auto made = [](size_t position, size_t run, bool on_chain = true, size_t phase_set = 0) {
+        PhaseSite s;
+        s.record_key = position;
+        s.position = position;
+        s.phase_set = phase_set;
+        s.run = run;
+        s.chain_state = on_chain ? PhaseSite::ON_CHAIN : PhaseSite::OFF_CHAIN;
+        return s;
+    };
+    auto starts = [](const vector<PhaseSite>& sites, size_t width = 1) {
+        return phase_set_starts(sites, [&](const PhaseSite& s) { return s.position / width * width; });
+    };
+    using Starts = unordered_map<size_t, vector<size_t>>;
+    SECTION("at the first chain site of each run, one phase set at a time") {
+        REQUIRE(starts({made(10, 0), made(20, 0), made(30, 1), made(40, 2), made(50, 0, true, 7)})
+                == Starts{{0, {30, 40}}});
+    }
+    SECTION("where it parts the fewest sites off the chain from their run") {
+        REQUIRE(starts({made(10, 0), made(20, 0, false), made(30, 1, false), made(35, NO_RUN, false),
+                        made(40, 1)}) == Starts{{0, {30}}});
+        REQUIRE(starts({made(10, 0), made(20, 1, false), made(30, 0, false), made(40, 1)})
+                == Starts{{0, {40}}});
+    }
+    SECTION("not inside one top-level site, but after it") {
+        REQUIRE(starts({made(100, 0), made(110, 0), made(120, 1), made(210, 1), made(310, 1)}, 100)
+                == Starts{{0, {200}}});
+    }
+    SECTION("read phasing gives sites no read links runs of their own") {
+        auto reads = [&](size_t position, uint64_t from, uint64_t to) {
+            PhaseSite s = made(position, NO_RUN, false);
+            s.reliability = 12.0;
+            for (uint64_t read = from; read < to; ++read) {
+                s.read_key.push_back(read);
+                s.q0.push_back(read % 2 == 0 ? 1.0f : 0.0f);
+                s.c.push_back(0.95f);
+            }
+            return s;
+        };
+        // One read links the first two pairs of sites, and none the last.
+        vector<PhaseSite> sites{reads(100, 0, 30), reads(200, 0, 30), reads(300, 29, 60), reads(400, 29, 60),
+                                reads(500, 70, 90), reads(600, 70, 90)};
+        ReadPhasingCounters counters;
+        read_phase_flips(sites, ReadPhasingParams(), counters);
+        REQUIRE(starts(sites) == Starts{{0, {500}}});
+    }
+}
+
 TEST_CASE("less reliable sites bridge a break that no read crosses", "[read_phasing]") {
     // Reads alternate between the strands. The two reliable sites share no read, and the reads
     // that reach both sides do so through less reliable sites. `on_slot` gives a read's allele.

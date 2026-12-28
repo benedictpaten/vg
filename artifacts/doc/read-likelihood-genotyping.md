@@ -796,8 +796,13 @@ when on, then re-decides the phases from reads that span several sites (see
 
 Each record's `FORMAT/PS` names its **phase set**: the reference position of the first site of its
 top-level linkage chain. A nested site takes its parent's phase set. Sites of one phase set are
-phased relative to one another. So a phase set spans a contig, or the part of one between ploidy
-changes, and does not mark where the phase is reliable.
+phased relative to one another. From the panel alone, a phase set spans a contig, or the part of one
+between ploidy changes, and does not mark where the phase is reliable. With read phasing, a phase
+set also ends at each break of the phase chain that no read links across, where the panel's phase
+is little better than a guess, and the next is named by the position of its first top-level site
+(see [Runs](read-likelihood-read-phasing.md#runs)). `--phase-panel-join` keeps the panel's phase and
+one phase set there. The `illumina` preset gives it, since few neighbouring sites share a short read
+and the panel's phase is good over the distances between them.
 
 At some phaseable sites the panel does not order the two alleles: the two strands' haplotypes carry
 the same allele there, or neither carries either chosen allele, so either strand could carry either
@@ -1413,9 +1418,8 @@ site. The VCF's `PS` says which stretches belong together. A walk is cut:
 
 - at the start bound node of a top-level site whose `PS` differs from the site before it, which
   both stretches visit;
-- around a top-level site whose record has no phase, and, on strand 1, around a top-level site
-  with one copy: the stretch before it ends at its start bound node and the next starts at its
-  end bound node;
+- on strand 1, around a top-level site with one copy: the stretch before it ends at its start
+  bound node and the next starts at its end bound node;
 - where the walk ends, as at a gap in the mosaic.
 
 The part of a walk with no phased top-level site is in no path. The mosaic runs from a contig's
@@ -1707,7 +1711,7 @@ The read-likelihood path cannot be combined with `--bottom-up`, `--top-down`, `-
 | [Linkage](read-likelihood-linkage-model.md) | `--linkage-weight`, `--linkage-scale`, `--linkage-prior`, `--linkage-mutation`, `--linkage-haps`, `--hp-prior`, `--hp-prior-run`, `--sv-prior` |
 | [Nested sites](#nested-sites) | `--nested`, `--no-nested`, `--group-candidates`, `--no-group-candidates`, `--atomize-blocks`, `--no-atomize-blocks`, `--no-off-ref-nesting` |
 | [Ploidy](#ploidy) | `--ploidy`, `--ploidy-regex`, `--ploidy-bed`, `--ploidy-preset` |
-| [Phasing](#phasing) | `--phased`, `--no-phased`, `--read-phasing`, `--no-read-phasing`, `--phase-min-q`, `--phase-coherence`, `--phase-coh-rounds`, `--phase-break`, `--phase-relink`, `--phase-hang`, `--phase-prior`, `--phase-cap` |
+| [Phasing](#phasing) | `--phased`, `--no-phased`, `--read-phasing`, `--no-read-phasing`, `--phase-min-q`, `--phase-coherence`, `--phase-coh-rounds`, `--phase-break`, `--phase-panel-join`, `--phase-relink`, `--phase-hang`, `--phase-prior`, `--phase-cap` |
 | [Re-genotyping](#re-genotyping-from-the-phase) | `--regenotype`, `--no-regenotype`, `--regeno-temper`, `--regeno-ceiling`, `--regeno-passes`, `--regeno-haploid`, `--no-regeno-haploid` |
 | [Quality fields](#options-that-change-the-fields) | `--no-share-quality`, `--depth-quality`, `--min-confidence` |
 | [Allele merging](#options-that-change-the-fields) | `--cluster`, `--cluster-min-len` |

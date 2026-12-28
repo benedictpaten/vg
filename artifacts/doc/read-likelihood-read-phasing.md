@@ -205,6 +205,13 @@ one, up to the later one. They are not independent where one site the panel orde
 to two breaks: its flip then counts twice, which understates the probability. Runs of different
 phase sets are oriented against each other as the reads would with probability $1/2$.
 
+Once the genotypes are final, each phase set is divided at the starts of the phase chain's runs, so
+that `PS` does not claim a phase that no read supports. One read linking the two sides is enough to
+keep them together. The new phase set starts at the top-level site, between the two runs, that
+leaves the fewest sites off the chain apart from their run. The sites inside one top-level site stay
+together, whatever their runs. A phase set with no phase chain is not divided, and neither is any
+with `--phase-panel-join`.
+
 ### The panel's errors
 
 The panel's phase is weighed by how often it is wrong. It errs in two ways. A **switch** reverses

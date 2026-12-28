@@ -282,6 +282,75 @@ void ReadPhaser::phase(
     report();
 }
 
+void ReadPhaser::split_phase_sets(
+    StagedSiteTable& staged, PhaseTable& phases, ReadStrandTable& strands,
+    const function<size_t(const string& contig, size_t phase_set)>& phase_set_id) const {
+    vector<PhaseSite>& sites = strands.sites();
+    if (!on || params.panel_join || sites.empty()) {
+        return;
+    }
+    const unordered_map<size_t, size_t> phase_index = phases.index();
+    unordered_map<size_t, size_t> parent_of;
+    staged.for_each([&](const StagedSite& rec) {
+        parent_of[rec.record_key] = rec.placement.parent_record_key;
+    });
+    // The position of the top-level site that holds a site, or is it.
+    auto placed = [&](size_t key) {
+        size_t position = phases.calls()[phase_index.at(key)].position;
+        for (auto up = parent_of.find(key); up != parent_of.end() && up->second != 0;
+             up = parent_of.find(up->second)) {
+            if (const auto parent = phase_index.find(up->second); parent != phase_index.end()) {
+                position = phases.calls()[parent->second].position;
+            }
+        }
+        return position;
+    };
+    const unordered_map<size_t, vector<size_t>> starts =
+        phase_set_starts(sites, [&](const PhaseSite& site) { return placed(site.record_key); });
+    if (starts.empty()) {
+        return;
+    }
+    size_t added = 0;
+    for (const auto& [phase_set, places] : starts) {
+        added += places.size();
+    }
+    // The new names first, as finding a site's place reads the positions and not the phase sets.
+    for (LinkageCollector::PhaseCall& pc : phases.calls()) {
+        const auto found = starts.find(phase_set_id(pc.contig, pc.phase_set));
+        if (found == starts.end()) {
+            continue;
+        }
+        const vector<size_t>& places = found->second;
+        const auto after = std::ranges::upper_bound(places, placed(pc.record_key));
+        if (after != places.begin()) {
+            pc.phase_set = *(after - 1);
+        }
+    }
+    for (PhaseSite& site : sites) {
+        const LinkageCollector::PhaseCall& pc = phases.calls()[phase_index.at(site.record_key)];
+        site.phase_set = phase_set_id(pc.contig, pc.phase_set);
+    }
+    strands.run_correlations() = RunCorrelationTable(sites);
+    // Sites that share a phase set with a run their own phase is not relative to.
+    unordered_map<size_t, unordered_map<size_t, size_t>> runs;
+    for (const PhaseSite& site : sites) {
+        ++runs[site.phase_set][site.run];
+    }
+    size_t apart = 0;
+    for (const auto& [phase_set, counts] : runs) {
+        size_t all = 0;
+        size_t most = 0;
+        for (const auto& [run, count] : counts) {
+            all += count;
+            most = max(most, count);
+        }
+        apart += all - most;
+    }
+    cerr << "[vg call] phase sets: " << added << " more, one from each place where no read links"
+         << " the phase on; " << apart << " het sites are in one whose other sites no read"
+         << " links them to" << endl;
+}
+
 void ReadPhaser::report() const {
     const ReadPhasingCounters& c = counters;
     cerr << "[vg call] read phasing: " << c.sites << " het sites, " << c.reliable

@@ -29,7 +29,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -37,6 +39,7 @@ namespace vg {
 
 using std::size_t;
 using std::uint64_t;
+using std::unordered_map;
 using std::unordered_set;
 using std::vector;
 
@@ -220,6 +223,8 @@ struct ReadPhasingParams {
     /// Each round measures coherence on the phase chain the previous round produced. More rounds
     /// remove more sites, so the remaining links span further, are weaker, and break more often.
     size_t coherence_rounds = 2;
+    /// Whether a phase set goes on, in the panel's phase, across the breaks no read links.
+    bool panel_join = false;
 };
 
 /**
@@ -313,6 +318,22 @@ double phase_link(const PhaseSite& a, const PhaseSite& b, double cap);
 unordered_set<size_t> read_phase_flips(vector<PhaseSite>& sites, const ReadPhasingParams& params,
                                        ReadPhasingCounters& counters,
                                        unordered_set<size_t>* read_ordered = nullptr);
+
+/**
+ * Return where each phase set divides into ones whose sites reads link, by phase set: the places,
+ * in increasing order, at which a new one starts.
+ *
+ * A new one starts wherever the phase chain starts a run (see `PhaseSite::run`), which is where
+ * no read links the chain's sites on either side, or the panel outweighed the reads that do. Of
+ * the places between the two runs' chain sites, it takes the one that leaves the fewest sites off
+ * the chain apart from their run, and the last such one.
+ *
+ * `sites` are as `read_phase_flips` left them, and `placed` gives the place of a site, which must
+ * not fall along a phase set. Sites with one place are never divided, as those inside one
+ * top-level site: there the new phase set starts at the next place.
+ */
+unordered_map<size_t, vector<size_t>> phase_set_starts(
+    const vector<PhaseSite>& sites, const std::function<size_t(const PhaseSite&)>& placed);
 
 }
 

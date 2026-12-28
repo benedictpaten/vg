@@ -268,14 +268,12 @@ public:
     /// strand's walk, once `write` has run with `MosaicParams::called_paths`.
     ///
     /// A strand's walk is cut into stretches where the `PS` of its top-level sites changes, and
-    /// around a top-level site whose record has no phase, or which has one copy, on strand 1.
-    /// Two stretches cut at a site share the visit of its start bound node; the stretch before
-    /// an unphased site ends at its start bound and the next one starts at its end bound.
+    /// around a top-level site which has one copy, on strand 1. Two stretches cut where the `PS`
+    /// changes share the visit of the site's start bound node, so no base is left out. A
+    /// heterozygous site whose record has no phase does not cut the walk: it keeps the `PS` of the
+    /// sites around it, and the strands take its alleles in an arbitrary order.
     /// Stretches of one strand have different phase blocks (see `CalledPath::phase_block`).
     vector<CalledPath>& called_paths() { return paths; }
-
-    /// The records whose genotypes are not phased, for `called_paths`.
-    std::unordered_set<size_t>& unphased_records() { return unphased; }
 
     /// What each strand carries at each top-level site, which an exact mosaic's `A` rows are
     /// written from.
@@ -297,7 +295,6 @@ private:
     MosaicCounters counters;
     StrandAlleles alleles;
     vector<CalledPath> paths;
-    std::unordered_set<size_t> unphased;
 };
 
 }

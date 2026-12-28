@@ -8,6 +8,7 @@
 #include <numeric>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 
 namespace vg {
 
@@ -1162,6 +1163,44 @@ unordered_set<size_t> read_phase_flips(vector<PhaseSite>& sites, const ReadPhasi
         }
     }
     return flips;
+}
+
+unordered_map<size_t, vector<size_t>> phase_set_starts(
+    const vector<PhaseSite>& sites, const std::function<size_t(const PhaseSite&)>& placed) {
+    unordered_map<size_t, vector<size_t>> starts;
+    // The last chain site, and the run the current phase set's phase is relative to.
+    size_t last = sites.size();
+    size_t run = NO_RUN;
+    for (size_t t = 0; t < sites.size(); ++t) {
+        const PhaseSite& site = sites[t];
+        if (site.chain_state != PhaseSite::ON_CHAIN) {
+            continue;
+        }
+        const size_t before = std::exchange(last, t);
+        if (before == sites.size() || sites[before].phase_set != site.phase_set) {
+            run = site.run;
+            continue;
+        }
+        if (site.run == run || placed(site) <= placed(sites[before])) {
+            continue;
+        }
+        // Start at site t, or at an earlier site after the last chain site if that leaves fewer
+        // sites apart from their run: moving back past a site of this run gains it, and past one
+        // of the run before loses it.
+        size_t start = placed(site);
+        int best = 0;
+        int gained = 0;
+        for (size_t i = t; i-- > before + 1 && placed(sites[i]) > placed(sites[before]);) {
+            gained += sites[i].run == site.run ? 1 : sites[i].run == run ? -1 : 0;
+            if (gained > best) {
+                best = gained;
+                start = placed(sites[i]);
+            }
+        }
+        starts[site.phase_set].push_back(start);
+        run = site.run;
+    }
+    return starts;
 }
 
 vector<double> allele_length_weights(const vector<std::uint32_t>& allele_length, size_t n_alleles,

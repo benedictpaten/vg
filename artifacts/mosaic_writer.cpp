@@ -258,10 +258,8 @@ struct ExactInputs {
     const StrandAlleles* alleles = nullptr;
     /// The graph, for the sequences of nodes.
     const HandleGraph* graph = nullptr;
-    /// Where to put the strands' phased stretches, or null for none, and the records whose
-    /// genotypes are not phased.
+    /// Where to put the strands' phased stretches, or null for none.
     vector<CalledPath>* called = nullptr;
-    const unordered_set<size_t>* unphased = nullptr;
 };
 
 /**
@@ -737,7 +735,7 @@ void ContigRowWriter::add_called_paths(vector<Put>& puts) {
     take((uint32_t)visits.size());
 
     // Where the stretches are cut: at the start bound of a top-level site whose PS differs from
-    // the one before it, and around a top-level site with no phase, or, on strand 1, one copy.
+    // the one before it, and, on strand 1, around one with one copy.
     // Each is (visit of the start bound, visit of the end bound, PS or NONE to leave it out, the
     // site's position).
     vector<tuple<uint32_t, uint32_t, size_t, size_t>> cuts;
@@ -747,8 +745,7 @@ void ContigRowWriter::add_called_paths(vector<Put>& puts) {
         if (call.level > 0) {
             continue;
         }
-        const bool left_out = exact->unphased->contains(call.record_key)
-                              || (strand == 1 && call.ploidy == 1);
+        const bool left_out = strand == 1 && call.ploidy == 1;
         for (bool reversed : {false, true}) {
             const gbwt::node_type start = gbwt::Node::encode(reversed ? call.end_node : call.start_node, reversed);
             const gbwt::node_type end = gbwt::Node::encode(reversed ? call.start_node : call.end_node, reversed);
@@ -1595,7 +1592,6 @@ void MosaicWriter::write(const vector<PhaseCall>& phasing, const PanelLookup& pa
         exact.alleles = &alleles;
         exact.graph = graph;
         exact.called = params.called_paths ? &called[task] : nullptr;
-        exact.unphased = &unphased;
         ContigRowWriter writer(
             std::span<const PhaseCall>(phasing).subspan(contigs[c].first,
                                                         contigs[c].second - contigs[c].first),

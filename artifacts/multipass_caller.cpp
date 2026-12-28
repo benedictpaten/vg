@@ -1145,11 +1145,11 @@ void MultiPassCaller::add_header_lines() {
         // their descriptions say which is which.
         output.add_format_line(
             "##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Phase set: the phase of a "
-            "genotype is comparable only with others carrying the same PS. One phase set per "
-            "chain, so blocks are chromosome-scale -- much longer than a read-based phaser "
-            "gives, because the phase comes from the haplotype panel rather than from reads "
-            "spanning consecutive sites. Not the INFO/PS emitted under -A, which is a parent "
-            "snarl pointer\">");
+            "genotype is comparable only with others carrying the same PS. With --read-phasing, "
+            "a phase set ends where no read links the heterozygous sites on either side, unless "
+            "--phase-panel-join is given. Otherwise there is one per chain, so blocks are "
+            "chromosome-scale, because the phase comes from the haplotype panel. Not the INFO/PS "
+            "emitted under -A, which is a parent snarl pointer\">");
     }
     if (off_panel.is_enabled()) {
         output.add_info_line(OP_HEADER_LINE);
@@ -1354,6 +1354,10 @@ void MultiPassCaller::phase_and_regenotype() {
 }
 
 void MultiPassCaller::render_retained_records() {
+    // Genotypes are final, and the phase is now only written out.
+    read_phaser.split_phase_sets(
+        staged_sites, phase_table, read_strands,
+        [&](const string& contig, size_t phase_set) { return phase_set_id(contig, phase_set); });
     // Each read's strand log-odds, for the anchors collected during the render and the hand-off.
     // Read phasing is done, so `read_strands` is final here.
     read_strands.build_lambda(
@@ -1725,7 +1729,6 @@ void MultiPassCaller::finalise_linkage_outputs() {
         }
         // An exact mosaic also covers the genotyped sites with no record, since a strand's
         // haplotype can take another allele than the called one there too.
-        mosaic_writer.unphased_records() = std::move(unphased_records);
         mosaic_writer.write(written, panel_lookup, sample_name, &phase_table.calls(), &graph);
         if (graph_out.enabled()) {
             write_graph_out();
@@ -2093,20 +2096,12 @@ int64_t MultiPassCaller::phase_record_genotype(size_t record_key,
         return -1;
     }
     const LinkageCollector::PhaseCall& phase = *found;
-    // The output graph's paths break where a record has no phase.
-    auto unphased = [&]() {
-        if (graph_out.enabled()) {
-            std::lock_guard<std::mutex> lock(unphased_mutex);
-            unphased_records.insert(record_key);
-        }
-        return -1;
-    };
     if (!orders_strands(phase)) {
-        return unphased();
+        return -1;
     }
     if (!phased_gt(phase, site_genotype, trav_to_allele, gt)) {
         ++phase_declined;
-        return unphased();
+        return -1;
     }
     return (int64_t)phase.phase_set;
 }
