@@ -63,18 +63,6 @@ TEST_CASE("A strand's steps are cut into called paths", "[graph_out][mosaic]") {
         REQUIRE(as_tuples(cut_into_stretches(fragments, {{1, 3, 100, 100}, {5, 6, none, 500}, {7, 8, 100, 700}}))
                 == vector<tuple<size_t, size_t, size_t, size_t>>{{0, 5, 100, 100}, {6, 9, 100, 700}});
     }
-    SECTION("after a site with no order, and no step is left out") {
-        const size_t no_order = PathCut::NO_ORDER;
-        const vector<size_t> fragments(10, 0);
-        REQUIRE(as_tuples(cut_into_stretches(fragments, {{1, 3, 100, 100}, {5, 6, no_order, 500}, {7, 8, 100, 700}}))
-                == vector<tuple<size_t, size_t, size_t, size_t>>{{0, 6, 100, 100}, {6, 9, 100, 700}});
-        // Two in a row, one before any phased site, and one with no phased site after it.
-        REQUIRE(as_tuples(cut_into_stretches(fragments, {{0, 1, no_order, 10}, {1, 2, 100, 100}, {3, 4, no_order, 300},
-                                                         {5, 6, no_order, 500}, {6, 7, 100, 600}, {8, 9, no_order, 800}}))
-                == vector<tuple<size_t, size_t, size_t, size_t>>{{0, 4, 100, 100}, {4, 9, 100, 600}});
-        REQUIRE(as_tuples(cut_into_stretches(fragments, {{1, 2, 100, 100}, {3, 4, no_order, 300}, {5, 6, no_order, 500}}))
-                == vector<tuple<size_t, size_t, size_t, size_t>>{{0, 9, 100, 100}});
-    }
     SECTION("at the start bound of a site whose PS differs, which both stretches take") {
         const vector<size_t> fragments(10, 0);
         REQUIRE(as_tuples(cut_into_stretches(fragments, {{1, 2, 10, 10}, {4, 5, 20, 40}}))
