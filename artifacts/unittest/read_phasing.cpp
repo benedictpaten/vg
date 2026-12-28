@@ -569,7 +569,6 @@ TEST_CASE("paired mates at one site are one read, the more confident mate", "[re
     // fits both alleles equally, count as the clean one alone.
     PhaseReadEvidence ev;
     ev.n_alleles = 2;
-    ev.length_weighted = false;
     ev.read_key = {1, 1, 2};
     ev.mismap = {0.02f, 0.02f, 0.02f};
     ev.rel = {1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};

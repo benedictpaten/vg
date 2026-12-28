@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "../../src/unittest/catch.hpp"
+#include "../allele_likelihood.hpp"
 #include "../anchor.hpp"
 #include "../read_strand_table.hpp"
 #include "../regenotype.hpp"
@@ -34,9 +35,9 @@ static PhaseReadEvidence evidence(size_t n_reads, uint32_t len0, uint32_t len1,
                                   float mismap = 0.02f, float mean_read_length = 15000.0f) {
     PhaseReadEvidence ev;
     ev.n_alleles = 2;
-    ev.allele_length = {len0, len1};
-    ev.mean_read_length = mean_read_length;
-    ev.length_weighted = true;
+    ev.weights.n_alleles = 2;
+    ev.weights.length = {len0, len1};
+    ev.weights.mean_read_length = mean_read_length;
     for (size_t i = 0; i < n_reads; ++i) {
         ev.read_key.push_back((uint64_t)(i + 1));
         ev.mismap.push_back(mismap);
@@ -110,6 +111,51 @@ TEST_CASE("a temper of zero leaves every genotype likelihood bit-identical",
     REQUIRE(counters.order_reversed == 0);
 }
 
+TEST_CASE("a het whose reads are all placed by the phase costs nothing, whatever its lengths",
+          "[regenotype]") {
+    // Re-genotyping takes the direct pass's mixture out and puts the phased one in. Unless the two
+    // passes weight each read alike, what is left favours or disfavours the het at each site whose
+    // alleles differ in length, by more the more reads there are.
+    const double E = 0.05;
+    struct Site {
+        size_t len0, len1, read_length;
+        /// The share of each read's bases that the other allele has.
+        double both;
+    };
+    for (const Site& at : {Site{3'500'000, 2'000'000, 30'000, 1.0}, Site{21'000, 1'000, 17'000, 0.4},
+                           Site{400, 100, 150, 0.7}, Site{1'000'000, 1'000, 30'000, 1.0},
+                           Site{1'000'000, 1'000, 30'000, 0.0}, Site{50, 50, 150, 1.0}}) {
+        AlleleReadLikelihoodsBuilder builder(2, E, 0.95);
+        auto ev = make_unique<PhaseReadEvidence>();
+        ev->n_alleles = 2;
+        for (size_t i = 0; i < 30; ++i) {
+            const bool second = i % 2 == 1;
+            const vector<double> held{second ? at.both : 1.0, second ? 1.0 : at.both};
+            // Names that sort in the order the reads are added, which is the row order.
+            const string name{(char)('A' + i)};
+            builder.add_read({second ? -40.0 : 0.0, second ? 0.0 : -40.0}, E, name,
+                             at.read_length, nullptr, &held);
+            ev->read_key.push_back(i + 1);
+        }
+        builder.set_allele_lengths({at.len0, at.len1});
+        builder.set_unique_lengths({{0, at.len0}, {at.len1, 0}});
+        AlleleReadLikelihoods matrix = builder.build();
+        map<vector<int>, double> gl;
+        for (const auto& [genotype, ll] : matrix.score_genotypes(2)) {
+            gl[genotype] = ll;
+        }
+        const double direct = gl.at({0, 1});
+        matrix.attach_phase_evidence(std::move(ev));
+        const auto kept = matrix.take_phase_evidence();
+        RegenotypeParams params;
+        RegenotypeCounters counters;
+        LambdaTable lambda = confident(*kept, 60.0);
+        phase_aware_correction(*kept, model(lambda, params), RunKey{1, NO_RUN}, 0, {}, gl, counters);
+        REQUIRE(direct < -5.0);
+        REQUIRE(gl.at({0, 1}) == Approx(0.0).margin(0.01));
+    }
+}
+
 TEST_CASE("homozygous likelihoods never move, at any temper", "[regenotype]") {
     // A homozygote's mixture collapses to rel(r, a) whatever the weights are. This is what
     // confines the correction to re-ranking hets against each other and hets against homs.
@@ -156,17 +202,13 @@ TEST_CASE("a read that spans nothing else contributes exactly nothing", "[regeno
 }
 
 TEST_CASE("reversing the pair leaves the uncorrected mixture bit-identical", "[regenotype]") {
-    // The property above rests on `allele_length_weights` deriving each slot's weight from that slot's
+    // The property above rests on `ReadWeights` deriving each slot's weight from that slot's
     // allele, so reordering the pair reorders the weights with it. Keeping `w = (w0, w1)` across the
     // swap would make a read that spans no other site depend on the order, with no phase
     // information in it, even at tau = 0.
     PhaseReadEvidence ev = evidence(6, 10, 12000);
-    const vector<double> fwd = allele_length_weights(ev.allele_length, ev.n_alleles,
-                                                 ev.mean_read_length, ev.length_weighted,
-                                                 vector<int>{0, 1});
-    const vector<double> rev = allele_length_weights(ev.allele_length, ev.n_alleles,
-                                                 ev.mean_read_length, ev.length_weighted,
-                                                 vector<int>{1, 0});
+    const vector<double> fwd = ev.weights.apart({0, 1});
+    const vector<double> rev = ev.weights.apart({1, 0});
     REQUIRE(fwd.size() == 2);
     REQUIRE(rev.size() == 2);
     REQUIRE(fwd[0] == rev[1]);
@@ -354,9 +396,6 @@ TEST_CASE("the haploid inclusion weight only removes evidence, never adds it", "
     // nothing.
     PhaseReadEvidence ev;
     ev.n_alleles = 2;
-    ev.allele_length = {10, 10};
-    ev.mean_read_length = 15000.0f;
-    ev.length_weighted = true;
     for (size_t i = 0; i < 30; ++i) {
         ev.read_key.push_back((uint64_t)(i + 1));
         ev.mismap.push_back(0.02f);

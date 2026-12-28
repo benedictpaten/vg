@@ -121,9 +121,8 @@ public:
      * X_h is the unique length U_h from `set_unique_lengths`, which the calculator gives every
      * matrix. Without unique lengths it is the full length L_h of the allele, from `lengths`.
      *
-     * They are the weights for a read whose bases one of the haplotypes lacks. For a read with
-     * bases that all have, as one that differs between them by a few, each start is as likely on
-     * any, and the weights are a flat 1/|G|.
+     * They are the weights for a read of bases that only one of the haplotypes has, and flat ones
+     * for a read of bases that all have (see `ReadWeights`).
      *
      * R should be the mean length of reads in the neighbourhood rather than of the reads at this
      * site, since a long read overlaps more sites and so is over-represented at each. An empty
@@ -133,8 +132,8 @@ public:
      * @param read_length The mean read length R.
      */
     void set_length_weights(vector<size_t> lengths, double read_length) {
-        this->allele_lengths = std::move(lengths);
-        this->mean_read_length = read_length;
+        weights.length.assign(lengths.begin(), lengths.end());
+        weights.mean_read_length = read_length;
     }
 
     /**
@@ -147,7 +146,10 @@ public:
      * @param lengths U_h for each allele against each other allele, as `lengths[a][b]`.
      */
     void set_unique_lengths(vector<vector<size_t>> lengths) {
-        this->unique_lengths = std::move(lengths);
+        weights.unique.clear();
+        for (const vector<size_t>& row : lengths) {
+            weights.unique.insert(weights.unique.end(), row.begin(), row.end());
+        }
     }
 
     /**
@@ -221,20 +223,18 @@ public:
 
     /// Get the mean read length R of the mixture weights, which is also copied into the
     /// evidence kept for read phasing and anchors.
-    double mean_read_length_estimate() const { return mean_read_length; }
+    double mean_read_length_estimate() const { return weights.mean_read_length; }
 
     /// Set R for the mixture weights, and for the evidence copied from this matrix, without
     /// turning on length weighting.
     ///
     /// The depth term takes its own R from `set_depth_context`.
     void set_mean_read_length(double read_length) {
-        this->mean_read_length = read_length;
+        weights.mean_read_length = read_length;
     }
 
-    /// Return whether `set_length_weights` supplied usable data.
-    bool uses_length_weights() const {
-        return !allele_lengths.empty() && mean_read_length > 0.0;
-    }
+    /// Get the weights of the strands of a genotype for each read.
+    const ReadWeights& read_weights() const { return weights; }
 
     /**
      * Return ln P(reads | G), where G is a multiset of allele indices of size ploidy.
@@ -348,30 +348,24 @@ public:
     /// Fill the matrix, for `AlleleReadLikelihoodsBuilder`.
     void set_contents(size_t reads, size_t alleles, vector<double>&& rows,
                       vector<double>&& mismap, vector<double>&& best_ln, size_t dropped,
-                      vector<char>&& holds = {});
+                      vector<uint8_t>&& held = {});
 
     /// Set the floor on e_r, which `achievable_gap` gives its ideal reads.
     void set_mismap_floor(double floor) { this->mismap_floor = floor; }
 
 private:
-    /**
-     * Return the mixture weight of each haplotype of the genotype (see `set_length_weights`).
-     *
-     * The weights are a flat 1/|G| unless lengths were supplied. `genotype_likelihood` and
-     * `achievable_gap` must use the same weights.
-     */
-    vector<double> mixture_weights(const vector<int>& genotype) const;
-
-    /// Return the length X_h that weights haplotype `i` of the genotype in the mixture.
-    double weighted_length(const vector<int>& genotype, size_t i) const;
+    /// Return the mean over the reads of the weight of each haplotype of the genotype, which
+    /// `achievable_gap` gives its ideal reads.
+    vector<double> mean_weights(const vector<int>& genotype) const;
 
     /// Set N in `depth` from the reads and from whether they count as 1 - e_r.
     void count_observed();
 
-    /// Return `genotype_likelihood` with `rows` in place of the relative likelihoods. `rows` is
-    /// row major, n_reads * n_alleles. Leave out the depth term when `with_depth` is false.
+    /// Return `genotype_likelihood` with `rows` in place of the relative likelihoods, and
+    /// `weighted` in place of the weights. `rows` is row major, n_reads * n_alleles. Leave out the
+    /// depth term when `with_depth` is false.
     double genotype_likelihood(const vector<int>& genotype, const vector<double>& rows,
-                               bool with_depth = true) const;
+                               const ReadWeights& weighted, bool with_depth = true) const;
 
     /// The anchor evidence of the site, or null.
     unique_ptr<AnchorSiteEvidence> anchor_evidence;
@@ -382,17 +376,14 @@ private:
 
     /// The relative likelihoods, row major, n_reads * n_alleles, with a maximum of 1 in each row.
     vector<double> matrix;
-    /// Whether each allele has the bases of each read, laid out as `matrix`, or empty.
-    vector<char> holds_read;
     /// The mismapping probability e_r of each read.
     vector<double> read_mismap_prob;
     /// The floor on e_r, used by `achievable_gap` only.
     double mismap_floor = 0.02;
     /// The expected number of the reads that came from this locus, sum_r (1 - e_r).
     double effective_read_total = 0.0;
-    vector<size_t> allele_lengths;
-    vector<vector<size_t>> unique_lengths;
-    double mean_read_length = 0.0;
+    /// The weights of the haplotypes of a genotype for each read.
+    ReadWeights weights;
     /// The depth context.
     ///
     /// Its N is `effective_read_total` under `depth_effective`, and `n_reads` otherwise.
@@ -434,12 +425,14 @@ public:
      * or 0 if it is unknown. If every read's length is unknown, the mixture stays flat.
      * @param start Where the read's alignment begins. With the name it identifies the alignment,
      * since paired mates share a name, and `build` orders the rows by the two.
+     * @param held How many of the read's bases its alignment puts on each allele (see
+     * `ReadWeights::held`), or null. Give it for every read or for none.
      * @return False when the read placed on no allele and was dropped, so that a caller keeping
      * anything alongside the rows can stay in step with them.
      */
     bool add_read(const vector<double>& raw_ln_likelihood, double mismap_prob,
                   const string& name = "", size_t read_length = 0,
-                  const Position* start = nullptr);
+                  const Position* start = nullptr, const vector<double>* held = nullptr);
 
     /// Set the length of each allele for the length-weighted mixture.
     ///
@@ -451,6 +444,19 @@ public:
     /// Set the unique lengths for the mixture (see `AlleleReadLikelihoods::set_unique_lengths`).
     void set_unique_lengths(vector<vector<size_t>> lengths) {
         unique_lengths = std::move(lengths);
+    }
+
+    /// Return whether some two alleles have unlike unique lengths, so that the bases each read has
+    /// on each allele count.
+    bool uneven_lengths() const {
+        for (size_t a = 0; a < unique_lengths.size(); ++a) {
+            for (size_t b = 0; b < a; ++b) {
+                if (unique_lengths[a][b] != unique_lengths[b][a]) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -481,7 +487,7 @@ private:
     double read_length_total = 0.0;
     size_t read_length_count = 0;
     vector<vector<double>> rows;
-    vector<vector<char>> holds;
+    vector<vector<uint8_t>> held_bases;
     vector<double> mismap_probs;
     vector<string> names;
     vector<double> best_lns;
@@ -915,6 +921,9 @@ protected:
     /// The bases of each allele between the bounds of a snarl that has a sequence allele.
     struct SequenceAlleles;
 
+    /// A count of how many of a read's bases its alignment puts on each allele.
+    struct HeldBases;
+
     /// Visit the reads on the nodes of `ranges`, counted or not as `set_counted_fetches` set.
     void visit_reads(const vector<pair<nid_t, nid_t>>& ranges,
                      const function<void(const SiteRead&)>& iteratee) const;
@@ -1129,12 +1138,15 @@ protected:
      * the alignment writes them as. A read with more than one record, or one alignment, uses
      * none.
      *
+     * @param held If not null, its entry for each allele scored by an alignment is set to the
+     * read's bases that the alignment puts on the bases of the allele at the site.
      * @return The lowest mapping quality of the alignments used, or nothing where none was.
      */
     optional<int32_t> score_realigned(const Alignment& aln, const unordered_set<nid_t>& site_nodes,
                                       const CandidateAlleles& alleles,
                                       const EditAlignmentScorer& read_scorer,
-                                      vector<double>& row) const;
+                                      vector<double>& row,
+                                      vector<double>* held) const;
 
     /// Fill `row` with the ln-likelihood of a read under each allele, or -inf for an allele that
     /// cannot place it.

@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "../src/handle.hpp"
+#include "read_weights.hpp"
 #include "site_read_source.hpp"
 #include "vg/vg.pb.h"
 
@@ -241,19 +242,8 @@ struct AnchorSiteEvidence {
     vector<float> rel;
     /// The number of candidate alleles, which is the row length of `rel`.
     size_t n_alleles = 0;
-    /// The full length of each candidate allele, for the allele-length weights of each read's
-    /// confidence.
-    ///
-    /// These are full lengths rather than the unique lengths the genotype model uses, since unique
-    /// lengths depend on the pair of alleles called. They are kept before the genotype is known,
-    /// and the linkage model can still change the pair.
-    vector<uint32_t> allele_length;
-    /// The mean read length R that the site's likelihood matrix used for its length weights.
-    ///
-    /// See AlleleReadLikelihoods::set_length_weights.
-    float mean_read_length = 0.0f;
-    /// Whether the allele-length weights depend on the allele lengths, or are flat.
-    bool length_weighted = true;
+    /// The weights of the slots, which are those of the site's likelihood matrix.
+    ReadWeights weights;
 
     /// The node the start pin lies on.
     nid_t start_node = 0;
@@ -537,7 +527,7 @@ struct AnchorCall {
  *
  *     x_i = (1 - e_r) * v_i * rel(r, a_i)
  *
- * where v_i are the allele-length weights. Its confidence is
+ * where v_i are the read's weights (`ReadWeights`). Its confidence is
  * -10 log10(1 - max_i x_i / (sum_i x_i + e_r)). The e_r in the denominator bounds the
  * confidence. For two alleles of equal length the bound is the heterozygous score ceiling,
  * which the floor on e_r sets.

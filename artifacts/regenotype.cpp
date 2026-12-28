@@ -571,15 +571,18 @@ struct PairReadTerms {
     vector<double> forward;
     /// With strand weights for allele `b` on strand 0.
     vector<double> reverse;
-    /// With the allele-length weights alone.
+    /// With the weights the read has without its strand.
     vector<double> unphased;
 };
 
 /// Sum the read terms of heterozygous genotype {a, b} under each weighting.
 ///
-/// `w` holds the allele-length weights of `a` and `b`, and `tilt` each read's weighting.
+/// `tilt` is each read's weighting towards a strand.
 PairReadTerms pair_read_terms(const PhaseReadEvidence& ev, const vector<ReadTilt>& tilt, int a,
-                              int b, const vector<double>& w, const ReadGrouping& grouping) {
+                              int b, const ReadGrouping& grouping) {
+    const vector<int> pair{a, b};
+    const vector<double> apart = ev.weights.apart(pair);
+    vector<double> w;
     PairReadTerms terms;
     const size_t groups = grouping.agreement.size();
     terms.forward.assign(groups, 0.0);
@@ -590,6 +593,7 @@ PairReadTerms pair_read_terms(const PhaseReadEvidence& ev, const vector<ReadTilt
         const double ra = ev.rel_at(r, (size_t)a);
         const double rb = ev.rel_at(r, (size_t)b);
         const size_t k = grouping.of_read[r];
+        ev.weights.of_read(r, pair, apart, w);
 
         // All three mixtures take `ra` first and `rb` second, so they differ only in the weight
         // each allele gets. At tau = 0 the three weight pairs are the same, so the same
@@ -737,13 +741,7 @@ bool phase_aware_correction(const PhaseReadEvidence& ev, const StrandModel& stra
         // Weights follow the allele, not the slot, so the unphased mixture does not change when
         // the pair is reordered. Otherwise taking the larger of the two orders would favour one
         // for a reason unrelated to phase.
-        const vector<double> w = allele_length_weights(ev.allele_length, ev.n_alleles,
-                                                       ev.mean_read_length, ev.length_weighted,
-                                                       vector<int>{a, b});
-        if (w.size() != 2) {
-            continue;
-        }
-        const PairReadTerms terms = pair_read_terms(ev, tilt, a, b, w, grouping);
+        const PairReadTerms terms = pair_read_terms(ev, tilt, a, b, grouping);
         // Under each assignment of the frame group, every other group takes the same assignment
         // with the probability that read phasing orients its run as reads would, and the other
         // otherwise.

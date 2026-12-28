@@ -468,7 +468,8 @@ size_t AnchorSiteEvidence::bytes() const {
     size_t total = sizeof(AnchorSiteEvidence);
     total += reads.capacity() * sizeof(AnchorRead);
     total += rel.capacity() * sizeof(float);
-    total += allele_length.capacity() * sizeof(uint32_t);
+    total += (weights.length.capacity() + weights.unique.capacity()) * sizeof(uint32_t)
+             + weights.held.capacity();
     return total;
 }
 
@@ -706,15 +707,15 @@ public:
      * Make a judge for one site.
      *
      * @param slot_allele The allele each slot holds.
-     * @param weight The allele-length weight of each slot.
+     * @param apart The weight of each slot for a read of what the slots do not share.
      * @param read_strand Each read's strand log-odds, or null. Must be present when
      * `phase_split` is true.
      * @param phase_split Whether the site is a homozygote split by strand.
      */
     SlotJudge(const AnchorSiteEvidence& evidence, const vector<int>& slot_allele,
-              const vector<double>& weight, const vector<double>* read_strand, bool phase_split,
+              const vector<double>& apart, const vector<double>* read_strand, bool phase_split,
               const AnchorParams& params, AnchorCounters& counters)
-        : evidence(evidence), slot_allele(slot_allele), weight(weight), read_strand(read_strand),
+        : evidence(evidence), slot_allele(slot_allele), apart(apart), read_strand(read_strand),
           phase_split(phase_split),
           tiltable(read_strand != nullptr && slot_allele.size() == 2
                    && read_strand->size() == evidence.reads.size()
@@ -727,7 +728,7 @@ public:
 private:
     const AnchorSiteEvidence& evidence;
     const vector<int>& slot_allele;
-    const vector<double>& weight;
+    const vector<double>& apart;
     const vector<double>* read_strand;
     bool phase_split;
     /// Whether the strand log-odds can tilt a read's choice between two slots with different
@@ -752,6 +753,8 @@ std::optional<SlotChoice> SlotJudge::judge(size_t r) const {
         }
     } else {
         const double strand = tiltable ? strand_opinion((*read_strand)[r]) : 0.0;
+        vector<double> weight;
+        evidence.weights.of_read(r, slot_allele, apart, weight);
         choice = choose_allele_slot(evidence, r, slot_allele, weight, strand, params, counters);
     }
     if (!(choice->resp > 0.0) || !(choice->total > 0.0)) {
@@ -937,9 +940,7 @@ void build_site_anchors(const AnchorSiteEvidence& evidence, const AnchorCall& ca
     // written, since a slot indexes a GT field.
     const int base_slot = (genotype.size() == 1 && call.haploid_slot == 1) ? 1 : 0;
 
-    const vector<double> weight = allele_length_weights(
-        evidence.allele_length, evidence.n_alleles, evidence.mean_read_length,
-        evidence.length_weighted, slot_allele);
+    const vector<double> apart = evidence.weights.apart(slot_allele);
 
     // Skip the end pin where the two pins are one point.
     const bool degenerate = pins_coincide(evidence);
@@ -956,7 +957,7 @@ void build_site_anchors(const AnchorSiteEvidence& evidence, const AnchorCall& ca
 
     count_shared_names(evidence.reads, counters);
 
-    const SlotJudge judge(evidence, slot_allele, weight, read_strand, phase_split, params, counters);
+    const SlotJudge judge(evidence, slot_allele, apart, read_strand, phase_split, params, counters);
     for (size_t r = 0; r < evidence.reads.size(); ++r) {
         const AnchorRead& read = evidence.reads[r];
         if (!read.start_pin.placed() && !read.end_pin.placed()) {
@@ -993,6 +994,10 @@ AnchorSiteEvidence pool_written_alleles(const AnchorSiteEvidence& evidence,
             float* row = pooled.rel.data() + r * n;
             row[to] += row[from];
             row[from] = 0.0f;
+            if (!pooled.weights.held.empty()) {
+                uint8_t* held = pooled.weights.held.data() + r * n;
+                held[to] = max(held[to], held[from]);
+            }
         }
     }
     return pooled;

@@ -301,8 +301,8 @@ that explains them.
    `PhaseTable` it fills.
 8. **`read_phasing.hpp`, then `read_phaser.hpp` and `read_strand_table.hpp`.** The evidence each
    read gives at a phaseable site, links between sites, and the four stages that decide each
-   site's order. `read_phasing.hpp` also declares `allele_length_weights`, which `regenotype.cpp`
-   and `anchor.cpp` use too.
+   site's order. The weights of a site's strands for each read are in `read_weights.hpp`, which
+   the direct likelihood, `regenotype.cpp` and `anchor.cpp` use too.
 9. **`regenotype.hpp`, then `genotype_rescorer.hpp` and `round_history.hpp`.** How a read's
    evidence at the other phaseable sites becomes per-read weights, and the correction to the
    likelihoods; then how the rounds apply it and decide when to stop.
@@ -330,8 +330,6 @@ candidate alleles need explaining. Unit tests are in `src/unittest/<module>.cpp`
   the phase evidence, because only it has each read's alignment in hand. Under `--anchors-out` it
   keeps only the anchor evidence, and the phase evidence is derived from it by
   `ReadLikelihoodCallInfo::read_phasing_evidence`, declared in `read_likelihood_caller.hpp`.
-- `allele_length_weights` is declared in `read_phasing.hpp` but is also used by `regenotype.cpp`
-  and `anchor.cpp`.
 - `linkage_model.hpp` holds two concepts, the model (`LinkageModel`) and the code that drives it
   over the nesting tree (`LinkageCollector`).
 - `call_main.cpp` constructs `GraphAlignedAlleleLikelihoodCalculator` and `LinkageCollector` itself.

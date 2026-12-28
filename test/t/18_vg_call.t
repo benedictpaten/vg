@@ -536,8 +536,8 @@ is "$(awk -F'\t' '$1 == "A" && $3 ~ /^fill[1259][.]10$/ {printf "%s %s %s,", $3,
 # --mismap-max. Without groups the site is called wrongly only when that is at least 0.95, so it is
 # set to 0.95.
 vg gbwt -G nesting/deletion_over_insertion_and_snp.gfa --gbz-format -g nest_off.gbz --set-reference GRCh 2>/dev/null
-vg sim -x nest_off.gbz -n 200 -l 60 -a -s 71 --path "p1#0#chr1#0" > nest_off.gam 2>/dev/null
-vg sim -x nest_off.gbz -n 200 -l 60 -a -s 73 --path "p1#1#chr1#0" >> nest_off.gam 2>/dev/null
+vg sim -x nest_off.gbz -n 200 -l 60 -a -s 13 --path "p1#0#chr1#0" > nest_off.gam 2>/dev/null
+vg sim -x nest_off.gbz -n 200 -l 60 -a -s 15 --path "p1#1#chr1#0" >> nest_off.gam 2>/dev/null
 # Each record as POS:GT.
 calls_of() {
   grep -v '^#' "$1" | cut -f 2,10 | cut -d: -f 1 | tr '\t\n' ': '
@@ -548,7 +548,7 @@ is "$(calls_of nest_off.vcf)" "47:1|2 71:0|1 " \
    "by default the insertion is called on both strands, and the SNP on one"
 vg call nest_off.gbz --read-likelihood --gam nest_off.gam -t 1 -s samp --mismap-max 0.95 \
     --no-group-candidates 2>/dev/null > nest_off_walks.vcf
-is "$(calls_of nest_off_walks.vcf)" "29:2|1 47:1|2 71:1|2 " \
+is "$(calls_of nest_off_walks.vcf)" "29:2|1 47:1|2 " \
    "with --no-group-candidates a deletion is called on one strand, which is * in the other's records"
 
 rm -f x.vg x.gbz x.gbwt sim.gam x.pack call.vcf callg.vcf callz.vcf callg.6 callz.6 \

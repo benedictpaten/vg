@@ -248,7 +248,7 @@ TEST_CASE("A length-weighted mixture recovers a heterozygous deletion",
     }
     builder.set_allele_lengths({2000, 300});
     AlleleReadLikelihoods matrix = builder.build();
-    REQUIRE(matrix.uses_length_weights());
+    REQUIRE(matrix.read_weights().uses_lengths());
 
     // Interior reads now cost the heterozygote ln(1/0.827) rather than ln 2, and
     // the three junction reads are enough to carry it.
@@ -648,27 +648,48 @@ TEST_CASE("Multi-allelic sites need no extra machinery", "[allele_likelihood]") 
     REQUIRE(best_genotype(scored) == vector<int>({1, 3}));
 }
 
-TEST_CASE("The length weights are for reads whose bases one of the alleles lacks",
+TEST_CASE("The length weights are for the bases of a read that one of the alleles lacks",
           "[allele_likelihood]") {
     // The first allele has much that the second lacks. A read across a difference of a base has
     // its bases on both, and is as likely from either.
     const double E = 0.05;
     const size_t R = 30'000;
-    const auto het = [&](const vector<double>& row) {
+    const auto matrix = [&](const vector<double>& row, const vector<double>& held) {
         AlleleReadLikelihoodsBuilder builder(2, E, 0.95);
-        builder.add_read(row, E, "read", R);
+        builder.add_read(row, E, "read", R, nullptr, &held);
         builder.set_allele_lengths({3'500'000, 2'000'000});
         builder.set_unique_lengths({{0, 1'600'000}, {170'000, 0}});
-        return builder.build().genotype_likelihood({0, 1});
+        return builder.build();
+    };
+    const auto het = [&](const vector<double>& row, const vector<double>& held) {
+        return matrix(row, held).genotype_likelihood({0, 1});
     };
     const double even = log((1.0 - E) * 0.5 * (1.0 + exp(-7.0)) + E);
-    REQUIRE(het({1000.0, 993.0}) == Approx(even));
-    REQUIRE(het({993.0, 1000.0}) == Approx(even));
-    const double first = 1'629'999.0;
-    const double second = 199'999.0;
-    REQUIRE(het({1000.0, NEG_INF}) == Approx(log((1.0 - E) * first / (first + second) + E)));
-    REQUIRE(het({200.0, 1000.0})
-            == Approx(log((1.0 - E) * (second + first * exp(-800.0)) / (first + second) + E)));
+    REQUIRE(het({1000.0, 993.0}, {500.0, 500.0}) == Approx(even));
+    REQUIRE(het({993.0, 1000.0}, {500.0, 500.0}) == Approx(even));
+    const double first = 1'629'999.0 / (1'629'999.0 + 199'999.0);
+    REQUIRE(het({1000.0, NEG_INF}, {500.0, 0.0}) == Approx(log((1.0 - E) * first + E)));
+    REQUIRE(het({NEG_INF, 1000.0}, {0.0, 500.0}) == Approx(log((1.0 - E) * (1.0 - first) + E)));
+    // A read with some bases on both is between the two, whatever its scores.
+    const double between = 0.6 * 0.5 + 0.4 * first;
+    REQUIRE(het({1000.0, NEG_INF}, {500.0, 300.0}) == Approx(log((1.0 - E) * between + E)));
+    REQUIRE(het({10.0, NEG_INF}, {500.0, 300.0}) == Approx(log((1.0 - E) * between + E)));
+
+    // In a group, an allele has the bases that any of the group has.
+    const vector<int> group{0, 1, 1};
+    AlleleReadLikelihoodsBuilder builder(3, E, 0.95);
+    const vector<double> held{500.0, 0.0, 500.0};
+    builder.add_read({NEG_INF, NEG_INF, 1000.0}, E, "read", R, nullptr, &held);
+    builder.set_allele_lengths({3'500'000, 2'000'000, 2'000'000});
+    builder.set_unique_lengths({{0, 1'600'000, 1'600'000}, {170'000, 0, 0}, {170'000, 0, 0}});
+    REQUIRE(builder.build().score_genotypes({{0, 1}}, &group, false)[0].second
+            == Approx(log((1.0 - E) * 0.5 + E)));
+
+    // GQN's ideal reads have the weights that the reads have.
+    const auto shared = matrix({1000.0, 993.0}, {500.0, 500.0});
+    REQUIRE(shared.achievable_gap({0, 1}, {0, 0})
+            == Approx(0.5 * (log((1.0 - E) * 0.5 + E) - log(1.0))
+                      + 0.5 * (log((1.0 - E) * 0.5 + E) - log(E))));
 }
 
 TEST_CASE("Negative allele markers in a genotype are ignored rather than read out of bounds",

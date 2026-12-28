@@ -76,11 +76,12 @@ void merge_mates(PhaseSite& site) {
 PhaseSite reduce_to_pair(const PhaseReadEvidence& pe, size_t a0, size_t a1) {
     PhaseSite site;
     // Slot 0 holds `a0` and slot 1 `a1`, so the weights follow the alleles into their slots.
-    const vector<double> weight = allele_length_weights(
-        pe.allele_length, pe.n_alleles, pe.mean_read_length, pe.length_weighted,
-        vector<int>{(int)a0, (int)a1});
+    const vector<int> pair{(int)a0, (int)a1};
+    const vector<double> apart = pe.weights.apart(pair);
+    vector<double> weight;
     for (size_t r = 0; r < pe.num_reads(); ++r) {
         const double e = pe.mismap[r];
+        pe.weights.of_read(r, pair, apart, weight);
         const double r0 = (1.0 - e) * weight[0] * (double)pe.rel_at(r, a0);
         const double r1 = (1.0 - e) * weight[1] * (double)pe.rel_at(r, a1);
         const double inside = r0 + r1;
@@ -1162,29 +1163,6 @@ unordered_set<size_t> read_phase_flips(vector<PhaseSite>& sites, const ReadPhasi
         }
     }
     return flips;
-}
-
-vector<double> allele_length_weights(const vector<std::uint32_t>& allele_length, size_t n_alleles,
-                                     float mean_read_length, bool length_weighted,
-                                     const vector<int>& slot_allele) {
-    const size_t n_slots = slot_allele.size();
-    vector weight(n_slots, n_slots ? 1.0 / (double)n_slots : 0.0);
-    if (length_weighted && mean_read_length > 0.0
-        && allele_length.size() == n_alleles && n_slots > 1) {
-        double total = 0.0;
-        vector raw(n_slots, 0.0);
-        for (size_t i = 0; i < n_slots; ++i) {
-            raw[i] = (double)allele_length[slot_allele[i]]
-                     + (double)mean_read_length - 1.0;
-            total += raw[i];
-        }
-        if (total > 0.0) {
-            for (size_t i = 0; i < n_slots; ++i) {
-                weight[i] = raw[i] / total;
-            }
-        }
-    }
-    return weight;
 }
 
 }

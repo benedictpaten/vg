@@ -528,9 +528,7 @@ const PhaseReadEvidence* ReadLikelihoodSnarlCaller::ReadLikelihoodCallInfo::read
     if (pe == nullptr && anchor_evidence != nullptr) {
         const AnchorSiteEvidence& ev = *anchor_evidence;
         scratch.n_alleles = ev.n_alleles;
-        scratch.allele_length = ev.allele_length;
-        scratch.mean_read_length = ev.mean_read_length;
-        scratch.length_weighted = ev.length_weighted;
+        scratch.weights = ev.weights;
         scratch.rel = ev.rel;
         scratch.read_key.reserve(ev.reads.size());
         scratch.mismap.reserve(ev.reads.size());

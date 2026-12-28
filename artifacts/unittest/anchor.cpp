@@ -307,9 +307,6 @@ static AnchorSiteEvidence two_allele_evidence(const vector<int>& prefers,
     ev.n_alleles = 2;
     ev.start_node = 1;
     ev.end_node = 4;
-    ev.allele_length = {9, 9};
-    ev.mean_read_length = 10.0f;
-    ev.length_weighted = true;
     for (size_t i = 0; i < prefers.size(); ++i) {
         AnchorRead r;
         r.read = read_names().intern("r" + std::to_string(i));
@@ -1018,8 +1015,6 @@ TEST_CASE("Two called traversals written as one allele pool their reads in one s
     ev.n_alleles = 3;
     ev.start_node = 1;
     ev.end_node = 4;
-    ev.allele_length = {9, 9, 9};
-    ev.mean_read_length = 10.0f;
     const vector<int> prefers{0, 1, 1, 2, 2};
     for (size_t i = 0; i < prefers.size(); ++i) {
         AnchorRead r;

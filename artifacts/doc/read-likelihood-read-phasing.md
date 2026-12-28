@@ -34,19 +34,10 @@ Take a read $r$ of a phaseable site $s$, and let $a_0$ and $a_1$ be the site's a
 and strand 1 in its current phase. For $k \in \lbrace 0, 1 \rbrace$, let $x_{rsk} = (1 - e_r)
 v_{a_k} p_{r a_k}$, where $e_r$ is the read's mismapping probability and $p_{r a_k}$ its relative
 likelihood under $a_k$ at $s$ (see [Direct
-genotype](read-likelihood-genotyping.md#direct-genotype)). The **allele-length weights** are
-
-$$
-v_{a_k} = \frac{\lvert a_k \rvert + \bar L - 1}{\left(\lvert a_0 \rvert + \bar L - 1\right) +
-\left(\lvert a_1 \rvert + \bar L - 1\right)}
-$$
-
-where $\lvert a \rvert$ is the total sequence length of allele $a$'s walk, boundary nodes included,
-and $\bar L$ is the mean length of the reads that begin in the site's rate window, or of the site's
-own reads if none does (see
-[Depth term inputs](read-likelihood-direct-genotyping.md#depth-term-inputs)). A read overlapping
-$a$ can start at $\lvert a \rvert + \bar L - 1$ positions, so the weights estimate the share of the
-site's reads that come from each strand. `--flat-mixture` sets both to $1/2$. A read with
+genotype](read-likelihood-genotyping.md#direct-genotype)). The weights
+$v_{a_0}$ and $v_{a_1}$ are the read's own mixture weights $w_{ri}(G)$ for the genotype of the two
+alleles, which the site likelihood uses too (see
+[Mixture weights](read-likelihood-direct-genotyping.md#mixture-weights)). `--flat-mixture` sets both to $1/2$. A read with
 $x_{rs0} + x_{rs1} = 0$ is not used at $s$. For each read used, vg keeps:
 
 - $q_{rs} = x_{rs0} / (x_{rs0} + x_{rs1})$, the probability that the read carries $a_0$, given
@@ -235,7 +226,7 @@ each strand, before its bases at the site are seen. Once sites are phased, a rea
 other phaseable sites it spans show which strand it more likely came from. Re-genotyping uses this
 to give each read its own weights, tilted towards the strand its other sites place it on, and so
 corrects each site's likelihoods. The quantities $e_r$, $p_{ra}$, $q_{rt}$, $c_{rt}$ and the
-allele-length weights $v$ are those of [Read phasing](#read-phasing). $\sigma$ is the logistic
+weights $v$ are those of [Read phasing](#read-phasing). $\sigma$ is the logistic
 function, and $\mathrm{logit}$ is its inverse.
 
 ### Strand log-odds
@@ -319,10 +310,9 @@ probability that read phasing orients its run against the frame group's as the r
 come from one run is scored as one group. Homozygous genotypes are unchanged and have no assignment
 to choose, so this choice can only favour heterozygous genotypes.
 
-Both terms of the correction use the allele-length weights $v$, while the site likelihood's read
-term uses the mixture weights. The two agree when the alleles have the same length and neither
-visits a node twice; otherwise the corrected likelihood only approximates the one with per-read
-weights.
+The weights $v$ are the read's mixture weights from the site likelihood (see
+[Mixture weights](read-likelihood-direct-genotyping.md#mixture-weights)), so the correction takes out
+exactly the read term that the likelihood holds.
 
 ### Nested haploid chains
 

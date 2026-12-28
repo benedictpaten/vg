@@ -42,14 +42,15 @@ double DepthContext::ratio(const vector<int>& genotype) const {
 
 void AlleleReadLikelihoods::set_contents(size_t reads, size_t alleles, vector<double>&& rows,
                                          vector<double>&& mismap, vector<double>&& best_ln,
-                                         size_t dropped, vector<char>&& holds) {
+                                         size_t dropped, vector<uint8_t>&& held) {
     this->n_reads = reads;
     this->n_alleles = alleles;
     this->matrix = std::move(rows);
     this->read_mismap_prob = std::move(mismap);
     this->read_best_ln = std::move(best_ln);
     this->unplaceable = dropped;
-    this->holds_read = std::move(holds);
+    this->weights.n_alleles = alleles;
+    this->weights.held = std::move(held);
     this->effective_read_total = 0.0;
     for (double e : this->read_mismap_prob) {
         this->effective_read_total += 1.0 - e;
@@ -107,83 +108,46 @@ static double ln_tempered_poisson_normaliser(double lambda, double beta) {
     return 0.5 * (1.0 - beta) * log(2.0 * M_PI * held) - 0.5 * log(beta);
 }
 
-double AlleleReadLikelihoods::weighted_length(const vector<int>& genotype, size_t i) const {
-    const int allele = genotype[i];
-    if (!unique_lengths.empty() && allele >= 0 && (size_t)allele < unique_lengths.size()) {
-        // Take the sequence of this allele that no other member of the genotype carries, since
-        // reads outside it cannot tell the two apart.
-        size_t u = numeric_limits<size_t>::max();
-        for (size_t j = 0; j < genotype.size(); ++j) {
-            const int other = genotype[j];
-            if (j == i || other < 0 || (size_t)other >= unique_lengths[allele].size()) {
-                continue;
-            }
-            u = min(u, unique_lengths[allele][other]);
-        }
-        return (u == numeric_limits<size_t>::max()) ? 0.0 : (double)u;
-    }
-    if (allele >= 0 && (size_t)allele < allele_lengths.size()) {
-        return (double)allele_lengths[allele];
-    }
-    return 0.0;
-}
-
-vector<double> AlleleReadLikelihoods::mixture_weights(const vector<int>& genotype) const {
-    if (genotype.empty()) {
-        return {};
-    }
-    double flat = 1.0 / (double)genotype.size();
-
-    vector weights(genotype.size(), flat);
-    if (uses_length_weights()) {
-        double sum = 0.0;
+vector<double> AlleleReadLikelihoods::mean_weights(const vector<int>& genotype) const {
+    const vector<double> apart = weights.apart(genotype);
+    vector<double> of_read;
+    vector<double> mean(genotype.size(), 0.0);
+    for (size_t r = 0; r < n_reads; ++r) {
+        weights.of_read(r, genotype, apart, of_read);
         for (size_t i = 0; i < genotype.size(); ++i) {
-            weights[i] = weighted_length(genotype, i) + mean_read_length - 1.0;
-            sum += weights[i];
-        }
-        if (sum > 0.0) {
-            for (double& w : weights) {
-                w /= sum;
-            }
-        } else {
-            weights.assign(genotype.size(), flat);
+            mean[i] += of_read[i] / (double)n_reads;
         }
     }
-    return weights;
+    return mean;
 }
 
 double AlleleReadLikelihoods::genotype_likelihood(const vector<int>& genotype) const {
-    return genotype_likelihood(genotype, matrix);
+    return genotype_likelihood(genotype, matrix, weights);
 }
 
 double AlleleReadLikelihoods::genotype_likelihood(const vector<int>& genotype,
                                                   const vector<double>& rows,
+                                                  const ReadWeights& weighted,
                                                   bool with_depth) const {
     if (genotype.empty()) {
         return 0.0;
     }
 
     double total = 0.0;
-    const vector<double> by_length = mixture_weights(genotype);
-    const vector<double> even(genotype.size(), 1.0 / (double)genotype.size());
+    const vector<double> apart = weighted.apart(genotype);
+    vector<double> weight;
 
     for (size_t r = 0; r < n_reads; ++r) {
         // Marginalise over which haplotype of the genotype produced this read.
         double mixture = 0.0;
-        // Where each has the read's bases, the read is as likely from any of them, however much
-        // else one of them has.
-        const bool in_all = !holds_read.empty() && std::ranges::all_of(genotype, [&](int allele) {
-            return allele >= 0 && (size_t)allele < n_alleles
-                   && holds_read[r * n_alleles + (size_t)allele];
-        });
-        const vector<double>& weights = in_all ? even : by_length;
+        weighted.of_read(r, genotype, apart, weight);
         for (size_t i = 0; i < genotype.size(); ++i) {
             int allele = genotype[i];
             // Skip the negative markers that the VCF layer uses for star and missing alleles.
             if (allele < 0 || (size_t)allele >= n_alleles) {
                 continue;
             }
-            mixture += weights[i] * rows.at(r * n_alleles + (size_t)allele);
+            mixture += weight[i] * rows.at(r * n_alleles + (size_t)allele);
         }
 
         // Mix in the chance that the read is mismapped, in which case its likelihood is the row
@@ -213,8 +177,8 @@ double AlleleReadLikelihoods::achievable_gap(const vector<int>& called,
         return 0.0;
     }
 
-    vector<double> w_called = mixture_weights(called);
-    vector<double> w_runner = mixture_weights(runner_up);
+    const vector<double> w_called = mean_weights(called);
+    const vector<double> w_runner = mean_weights(runner_up);
 
     // An ideal read from allele a has rel 1 for a and 0 elsewhere, so the mixture of a genotype
     // for it is the total weight the genotype places on a. A homozygote sees 1, and a
@@ -306,12 +270,23 @@ vector<pair<vector<int>, double>> AlleleReadLikelihoods::score_genotypes(
     const vector<vector<int>>& genotypes, const vector<int>* group_of, bool with_depth) const {
     assert(group_of == nullptr || group_of->size() == n_alleles);
     // With groups, give each read's entry for an allele the read's best entry in the allele's
-    // group.
+    // group, and the allele the bases that the group's best holds of the read.
     vector<double> shared;
+    ReadWeights grouped;
     if (group_of != nullptr && n_alleles > 0) {
         shared.resize(matrix.size());
+        grouped = weights;
         vector<double> best(*std::ranges::max_element(*group_of) + 1);
+        vector<uint8_t> most(best.size());
         for (size_t r = 0; r < n_reads; ++r) {
+            uint8_t* held = grouped.held.empty() ? nullptr : grouped.held.data() + r * n_alleles;
+            std::ranges::fill(most, 0);
+            for (size_t a = 0; a < n_alleles && held != nullptr; ++a) {
+                most[(*group_of)[a]] = max(most[(*group_of)[a]], held[a]);
+            }
+            for (size_t a = 0; a < n_alleles && held != nullptr; ++a) {
+                held[a] = most[(*group_of)[a]];
+            }
             std::ranges::fill(best, 0.0);
             for (size_t a = 0; a < n_alleles; ++a) {
                 best[(*group_of)[a]] = max(best[(*group_of)[a]], rel(r, a));
@@ -324,7 +299,8 @@ vector<pair<vector<int>, double>> AlleleReadLikelihoods::score_genotypes(
     const vector<double>& rows = group_of != nullptr ? shared : matrix;
     vector<pair<vector<int>, double>> scored;
     for (auto& genotype : genotypes) {
-        double ll = genotype_likelihood(genotype, rows, with_depth);
+        double ll = genotype_likelihood(genotype, rows, group_of != nullptr ? grouped : weights,
+                                        with_depth);
         scored.emplace_back(genotype, ll);
     }
     return scored;
@@ -339,12 +315,10 @@ AlleleReadLikelihoodsBuilder::AlleleReadLikelihoodsBuilder(size_t num_alleles, d
     : n_alleles(num_alleles), min_mismap(min_mismap), max_mismap(max_mismap) {
 }
 
-/// An allele has the bases of a read where it scores this share or more of the read's best score.
-static constexpr double HOLDS_SHARE = 0.5;
-
 bool AlleleReadLikelihoodsBuilder::add_read(const vector<double>& raw_ln_likelihood,
                                             double mismap_prob, const string& name,
-                                            size_t read_length, const Position* start) {
+                                            size_t read_length, const Position* start,
+                                            const vector<double>* held) {
     assert(raw_ln_likelihood.size() == n_alleles);
 
     // Divide the row by the best fit of the read over all alleles at the site. The divisor does
@@ -367,9 +341,14 @@ bool AlleleReadLikelihoodsBuilder::add_read(const vector<double>& raw_ln_likelih
         // Get a value in [0, 1], with exactly 0 for -inf.
         rows.back().push_back(exp(ll - best));
     }
-    holds.emplace_back();
-    for (double ll : raw_ln_likelihood) {
-        holds.back().push_back(best > 0.0 && ll >= HOLDS_SHARE * best);
+    if (held != nullptr) {
+        assert(held->size() == n_alleles);
+        const double most = *std::ranges::max_element(*held);
+        held_bases.emplace_back();
+        for (const double bases : *held) {
+            held_bases.back().push_back(
+                most > 0.0 ? (uint8_t)std::lround(255.0 * std::max(bases, 0.0) / most) : 0);
+        }
     }
 
     if (read_length > 0) {
@@ -415,22 +394,24 @@ AlleleReadLikelihoods AlleleReadLikelihoodsBuilder::build() {
 
     vector<double> matrix;
     matrix.reserve(n_reads * n_alleles);
-    vector<char> sorted_holds;
-    sorted_holds.reserve(n_reads * n_alleles);
+    vector<uint8_t> sorted_held;
+    sorted_held.reserve(held_bases.size() * n_alleles);
     vector<double> sorted_mismap;
     vector<double> sorted_best;
     sorted_mismap.reserve(n_reads);
     sorted_best.reserve(n_reads);
     for (size_t i : order) {
         matrix.insert(matrix.end(), rows[i].begin(), rows[i].end());
-        sorted_holds.insert(sorted_holds.end(), holds[i].begin(), holds[i].end());
+        if (!held_bases.empty()) {
+            sorted_held.insert(sorted_held.end(), held_bases[i].begin(), held_bases[i].end());
+        }
         sorted_mismap.push_back(mismap_probs[i]);
         sorted_best.push_back(best_lns[i]);
     }
 
     AlleleReadLikelihoods result;
     result.set_contents(n_reads, n_alleles, std::move(matrix), std::move(sorted_mismap),
-                        std::move(sorted_best), unplaceable, std::move(sorted_holds));
+                        std::move(sorted_best), unplaceable, std::move(sorted_held));
     result.set_mismap_floor(min_mismap);
     if (read_length_count > 0) {
         // Set R whichever mixture is in use, since the depth term's lambda = rate * (L + R - 1)
@@ -2817,32 +2798,28 @@ static void put_in_row_order(vector<T>& kept, const vector<size_t>& order) {
 }
 
 /// Make the read-phasing evidence of a site, before any read is added.
-static unique_ptr<PhaseReadEvidence> new_phase_evidence(const vector<size_t>& spelled_lengths,
-                                                        bool length_weighted) {
+static unique_ptr<PhaseReadEvidence> new_phase_evidence(size_t n_alleles) {
     auto evidence = make_unique<PhaseReadEvidence>();
-    evidence->n_alleles = spelled_lengths.size();
-    evidence->length_weighted = length_weighted;
-    for (size_t length : spelled_lengths) {
-        evidence->allele_length.push_back((uint32_t)length);
-    }
+    evidence->n_alleles = n_alleles;
     return evidence;
 }
 
 /// Make the anchor evidence of a site, before any read or pin is added.
-static unique_ptr<AnchorSiteEvidence> new_anchor_evidence(const vector<size_t>& spelled_lengths,
-                                                          bool length_weighted) {
+static unique_ptr<AnchorSiteEvidence> new_anchor_evidence(size_t n_alleles) {
     auto evidence = make_unique<AnchorSiteEvidence>();
-    evidence->n_alleles = spelled_lengths.size();
-    evidence->length_weighted = length_weighted;
-    for (size_t length : spelled_lengths) {
-        evidence->allele_length.push_back((uint32_t)length);
-    }
+    evidence->n_alleles = n_alleles;
     return evidence;
+}
+
+/// Return the weights of `matrix` for its evidence to keep: none where they are even for every
+/// pair of alleles, as at most sites.
+static ReadWeights weights_to_keep(const AlleleReadLikelihoods& matrix) {
+    return matrix.read_weights().uneven() ? matrix.read_weights() : ReadWeights();
 }
 
 /// Copy the rows of `matrix` into the anchor evidence of its site, whose reads are in row order.
 static void copy_rows(const AlleleReadLikelihoods& matrix, AnchorSiteEvidence& evidence) {
-    evidence.mean_read_length = (float)matrix.mean_read_length_estimate();
+    evidence.weights = weights_to_keep(matrix);
     evidence.rel.resize(matrix.num_reads() * matrix.num_alleles());
     for (size_t r = 0; r < matrix.num_reads(); ++r) {
         evidence.reads[r].mismap = (float)matrix.mismap_prob(r);
@@ -2854,7 +2831,7 @@ static void copy_rows(const AlleleReadLikelihoods& matrix, AnchorSiteEvidence& e
 
 /// Copy the rows of `matrix` into the phasing evidence of its site, whose keys are in row order.
 static void copy_rows(const AlleleReadLikelihoods& matrix, PhaseReadEvidence& evidence) {
-    evidence.mean_read_length = (float)matrix.mean_read_length_estimate();
+    evidence.weights = weights_to_keep(matrix);
     evidence.mismap.resize(matrix.num_reads());
     evidence.rel.resize(matrix.num_reads() * matrix.num_alleles());
     for (size_t r = 0; r < matrix.num_reads(); ++r) {
@@ -2998,9 +2975,79 @@ static optional<pair<size_t, size_t>> read_bases_on(const Alignment& aln, size_t
     return found;
 }
 
+struct GraphAlignedAlleleLikelihoodCalculator::HeldBases {
+    /// Each allele's step on each node it visits, one of them where it visits the node again.
+    vector<unordered_map<nid_t, const AlleleStep*>> on_node;
+    /// The bases by which each allele's own sequence on a node is longer than the node.
+    vector<unordered_map<nid_t, size_t>> longer;
+
+    HeldBases(const HandleGraph& graph, const SiteAlleles& alleles)
+        : on_node(alleles.steps.size()), longer(alleles.steps.size()) {
+        for (size_t a = 0; a < alleles.steps.size(); ++a) {
+            for (const AlleleStep& step : alleles.steps[a]) {
+                on_node[a][step.node_id] = &step;
+                if (step.own_sequence) {
+                    const size_t node = graph.get_length(graph.get_handle(step.node_id));
+                    longer[a][step.node_id] =
+                        step.sequence.size() > node ? step.sequence.size() - node : 0;
+                }
+            }
+        }
+    }
+
+    /// Set `held` to the bases that a read with the visits `steps` puts on each allele: those
+    /// aligned to the bases of the nodes the allele visits, and those it has at a node that the
+    /// allele spells its own way or inside the site beyond it, up to the length of that spelling.
+    void count(const vector<ReadStep>& steps, vector<double>& held) const {
+        held.assign(on_node.size(), 0.0);
+        for (size_t a = 0; a < on_node.size(); ++a) {
+            size_t elsewhere = 0;
+            size_t room = 0;
+            for (const ReadStep& step : steps) {
+                const auto on = on_node[a].find(step.node_id);
+                if (on == on_node[a].end()) {
+                    elsewhere += step.read_length;
+                } else if (on->second->own_sequence) {
+                    held[a] += (double)std::min(step.read_length, on->second->sequence.size());
+                    room += longer[a].at(step.node_id);
+                } else {
+                    for (const Edit& edit : step.mapping->edit()) {
+                        held[a] += std::min(edit.from_length(), edit.to_length());
+                    }
+                }
+            }
+            held[a] += (double)std::min(elsewhere, room);
+        }
+    }
+};
+
+/// Return how many of the read's bases [`from`, `to`) `forward` aligns to the bases
+/// [`site_from`, `site_to`) of the sequence its nodes, each of `RealignedReads::node_length` bases,
+/// make.
+static size_t bases_aligned_on(const Alignment& forward, size_t from, size_t to, size_t site_from,
+                               size_t site_to) {
+    size_t aligned = 0;
+    size_t at = 0;
+    for (const Mapping& mapping : forward.path().mapping()) {
+        size_t on = (size_t)(mapping.position().node_id() - 1) * RealignedReads::node_length
+                    + (size_t)mapping.position().offset();
+        for (const Edit& edit : mapping.edit()) {
+            const auto read_bases = (size_t)edit.to_length();
+            const auto graph_bases = (size_t)edit.from_length();
+            for (size_t i = 0; i < std::min(read_bases, graph_bases); ++i) {
+                aligned += at + i >= from && at + i < to && on + i >= site_from && on + i < site_to;
+            }
+            at += read_bases;
+            on += graph_bases;
+        }
+    }
+    return aligned;
+}
+
 optional<int32_t> GraphAlignedAlleleLikelihoodCalculator::score_realigned(
     const Alignment& aln, const unordered_set<nid_t>& site_nodes, const CandidateAlleles& alleles,
-    const EditAlignmentScorer& read_scorer, vector<double>& row) const {
+    const EditAlignmentScorer& read_scorer, vector<double>& row,
+    vector<double>* held) const {
     const size_t length = aln.sequence().size();
     // The read bases the record puts on the site.
     optional<pair<size_t, size_t>> own;
@@ -3086,6 +3133,11 @@ optional<int32_t> GraphAlignedAlleleLikelihoodCalculator::score_realigned(
                                               : covered;
         row[one.allele] = score_read_bases(one.forward, span.first, span.second, read_scorer,
                                            params.insertion_gap_nats);
+        if (held != nullptr) {
+            const RealignedReads& reads = *alleles.realigned[one.allele];
+            (*held)[one.allele] = (double)bases_aligned_on(one.forward, span.first, span.second,
+                                                           reads.site_from, reads.site_to);
+        }
         replaced[one.allele] = 1;
     }
     for (size_t a = 0; a < row.size(); ++a) {
@@ -3293,26 +3345,29 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
         builder.set_allele_lengths(alleles.spelled_lengths());
         builder.set_unique_lengths(alleles.unique_lengths());
     }
+    // How many of each read's bases each allele has, where that can change its weights.
+    optional<HeldBases> bases_held;
+    if (builder.uneven_lengths()) {
+        bases_held.emplace(graph, alleles);
+    }
+    vector<double> held;
     // These lengths ask how much sequence yields reads, while the unique lengths of the mixture
     // weights ask which sequence tells the alleles apart.
     const vector<size_t> depth_lengths = alleles.interior_lengths(graph, boundary_nodes);
     const SitePins pins(graph, site, changes);
 
     // Collect the anchor evidence, if anchors are being written, with the reads in the order
-    // `add_read` kept them. Give it the spelled lengths whatever the mixture setting, because the
-    // anchors weight their own scores.
+    // `add_read` kept them.
     unique_ptr<AnchorSiteEvidence> anchor_evidence;
     if (params.collect_anchors) {
-        anchor_evidence = new_anchor_evidence(alleles.spelled_lengths(),
-                                              params.length_weighted_mixture);
+        anchor_evidence = new_anchor_evidence(traversals.size());
         pins.describe(graph, *anchor_evidence);
     }
     // Collect the `rel` rows for read phasing, if it is on and anchors are not being written,
     // since the anchor evidence already holds the rows.
     unique_ptr<PhaseReadEvidence> phase_evidence;
     if (params.collect_read_phasing && !params.collect_anchors) {
-        phase_evidence = new_phase_evidence(alleles.spelled_lengths(),
-                                            params.length_weighted_mixture);
+        phase_evidence = new_phase_evidence(traversals.size());
     }
 
     // Count anchor pin resolutions into the run's counters where there are some, and into this
@@ -3351,17 +3406,26 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
     // read cannot tell apart, as `classes` gives them, score its best score among them. A row
     // with one score for every allele adds the same to every genotype's likelihood.
     auto add_row = [&](vector<double>& scored, const vector<size_t>& classes, double mismap,
-                       const string& name, size_t length, const Position* start) {
-        if (!classes.empty()) {
-            vector<double> best(scored.size(), -numeric_limits<double>::infinity());
-            for (size_t a = 0; a < scored.size(); ++a) {
-                best[classes[a]] = std::max(best[classes[a]], scored[a]);
+                       const string& name, size_t length, const Position* start,
+                       vector<double>& bases) {
+        // Give each allele the best entry of its class in `entries`.
+        auto best_of_class = [&](vector<double>& entries) {
+            vector<double> best(entries.size(), -numeric_limits<double>::infinity());
+            for (size_t a = 0; a < entries.size(); ++a) {
+                best[classes[a]] = std::max(best[classes[a]], entries[a]);
             }
-            for (size_t a = 0; a < scored.size(); ++a) {
-                scored[a] = best[classes[a]];
+            for (size_t a = 0; a < entries.size(); ++a) {
+                entries[a] = best[classes[a]];
+            }
+        };
+        if (!classes.empty()) {
+            best_of_class(scored);
+            if (bases_held) {
+                best_of_class(bases);
             }
         }
-        if (!builder.add_read(scored, mismap, name, length, start)) {
+        if (!builder.add_read(scored, mismap, name, length, start,
+                              bases_held ? &bases : nullptr)) {
             return false;
         }
         if (phase_evidence != nullptr) {
@@ -3384,6 +3448,7 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
         optional<SpannedBases> spanned;
         /// Whether the row is final: the read is scored by its alignments to new alleles.
         bool final = false;
+        vector<double> held;
     };
     const bool defer = sequences.aligned && anchor_evidence == nullptr;
     vector<Pending> pending;
@@ -3490,10 +3555,14 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
                 end_gaps.push_back((uint32_t)end_gap);
             }
         }
+        if (bases_held) {
+            bases_held->count(read_steps, held);
+        }
         const optional<int32_t> realigned_mapq =
             site.alleles.realigned.empty()
                 ? std::nullopt
-                : score_realigned(*read.aln, site_nodes, site.alleles, read_scorer, row);
+                : score_realigned(*read.aln, site_nodes, site.alleles, read_scorer, row,
+                                  bases_held ? &held : nullptr);
         if (spans && params.span_loss_cap > 0.0) {
             // The read loses what its best allele's score between the bounds is below the score
             // of a read that an allele spells base for base there, up to the cap.
@@ -3533,14 +3602,14 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
                                       aln.sequence().size(),
                                       start != nullptr ? optional<Position>(*start)
                                                        : std::nullopt,
-                                      std::move(spanned), final_row});
+                                      std::move(spanned), final_row, held});
             return;
         }
         if (sequences.any() && !final_row
             && !(spanned && score_spanned(*spanned, sequences, row))) {
             sequences.fill_unaligned(row);
         }
-        if (!add_row(row, classes, mismap, aln.name(), aln.sequence().size(), start)) {
+        if (!add_row(row, classes, mismap, aln.name(), aln.sequence().size(), start, held)) {
             return;
         }
         if (anchor_evidence != nullptr) {
@@ -3579,7 +3648,7 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
     }
     for (Pending& read : pending) {
         add_row(read.row, read.classes, read.mismap, read.name, read.length,
-                read.start ? &*read.start : nullptr);
+                read.start ? &*read.start : nullptr, read.held);
     }
 
     AlleleReadLikelihoods result = builder.build();

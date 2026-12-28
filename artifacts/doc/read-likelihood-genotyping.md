@@ -1536,7 +1536,7 @@ slot, 0, except at a site of a nested haploid chain whose `GT` is `.|a`, where i
 #### Placing reads in slots
 
 For each distinct called allele $a$, let $x_{ra} = (1 - e_r) v_a p_{ra}$, where $v_a$ are the
-allele-length weights of [What each read says](read-likelihood-read-phasing.md#what-each-read-says),
+weights of [What each read says](read-likelihood-read-phasing.md#what-each-read-says),
 and $v_a = 1$ at a site that is not phaseable. Each read goes to the slot whose allele has the
 largest $x_{ra}$, except where the read phase decides (below). A read's **anchor confidence** is
 $-10 \log_{10}\left(1 - x_{ra} / (\sum_b x_{rb} + e_r)\right)$, where $a$ is the allele of the slot

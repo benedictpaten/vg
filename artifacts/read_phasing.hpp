@@ -33,6 +33,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "read_weights.hpp"
+
 namespace vg {
 
 using std::size_t;
@@ -60,14 +62,8 @@ struct PhaseReadEvidence {
     vector<float> rel;
     /// The number of alleles, and of columns in `rel`.
     size_t n_alleles = 0;
-    /// The full length of each allele, for the allele-length weights.
-    vector<uint32_t> allele_length;
-    /// The mean read length R the site's matrix used, for the allele-length weights.
-    ///
-    /// This is the rate window's mean; see AlleleReadLikelihoods::set_length_weights.
-    float mean_read_length = 0.0f;
-    /// Whether the allele-length weights are used, or flat weights instead.
-    bool length_weighted = true;
+    /// The weights of the strands, which are those of the site's matrix.
+    ReadWeights weights;
 
     /// Get rel(read, allele).
     float rel_at(size_t read, size_t allele) const { return rel[read * n_alleles + allele]; }
@@ -76,22 +72,11 @@ struct PhaseReadEvidence {
     /// Bytes held, for reporting.
     size_t bytes() const {
         return read_key.size() * sizeof(uint64_t) + mismap.size() * sizeof(float)
-               + rel.size() * sizeof(float) + allele_length.size() * sizeof(uint32_t)
+               + rel.size() * sizeof(float) + weights.held.size()
+               + (weights.length.size() + weights.unique.size()) * sizeof(uint32_t)
                + sizeof(PhaseReadEvidence);
     }
 };
-
-/**
- * Return the allele-length weights of a site's slots.
- *
- * Each weight is a slot's expected share of the site's reads, from the full length of the allele
- * it holds. An allele of length L yields a read of length R that overlaps the site from L + R - 1
- * start positions. `slot_allele` names the allele in each slot, so reordering the slots reorders
- * the weights. The weights are flat when `length_weighted` is false or the lengths are missing.
- */
-vector<double> allele_length_weights(const vector<std::uint32_t>& allele_length, size_t n_alleles,
-                                     float mean_read_length, bool length_weighted,
-                                     const vector<int>& slot_allele);
 
 /**
  * One heterozygous site's read evidence, reduced to its chosen pair.

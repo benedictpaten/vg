@@ -9,7 +9,7 @@
  * Once read phasing has ordered the heterozygous sites, a read that spans other heterozygous sites
  * shows which strand it came from. One site alone cannot tell, so the site likelihood weights every
  * read's haplotypes by the same mixture weights. Here each read at a heterozygous genotype gets its
- * own weights instead, from the allele-length weights `v` (`allele_length_weights`):
+ * own weights instead, from the weights `v` it has there (`ReadWeights`):
  *
  *     pi_r^0 = v_0 e^{y_r} / (v_0 e^{y_r} + v_1),   pi_r^1 = 1 - pi_r^0
  *
@@ -24,7 +24,7 @@
  * The correction is the read term with `pi` minus the read term with `v`, and it is added to the
  * likelihood the direct pass computed. The rest of that likelihood, such as the depth term, stays
  * as it was, so only `PhaseReadEvidence` has to be kept. The direct pass's own read term used the
- * mixture weights, which equal `v` when the two alleles have the same length. The method is
+ * same `v`, so it is taken out whole. The method is
  * described in artifacts/doc/read-likelihood-read-phasing.md, under "Re-genotyping from the phase".
  */
 

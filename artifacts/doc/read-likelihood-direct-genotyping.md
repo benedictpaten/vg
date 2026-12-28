@@ -256,6 +256,22 @@ A homozygous genotype has $U_i(G) = 0$ for both haplotypes, which therefore get 
 do two alleles whose unique sequence is equally long, such as the two alleles of a SNP.
 At ploidy 1, $w_1(G) = 1$.
 
+These are the weights for a read whose bases lie in sequence that only one of $G$'s alleles has. A
+read can also be informative through a small difference, such as a SNP, in sequence that both alleles
+have. Two long alleles can differ at many such places and by a large insertion elsewhere. A read
+across one of the small differences is as likely to start on either haplotype, whatever $U_1$ and
+$U_2$ are. So each read has its own weights. Let $c_r(G)$ be the smallest number of the read's bases
+at the site that its alignment places on any of $G$'s alleles, divided by the largest. Then
+
+$$
+w_{ri}(G) = \frac{c_r(G)}{P} + (1 - c_r(G)) \, w_i(G)
+$$
+
+and $w_{ri}(G)$ takes the place of $w_i(G)$ in the read's factor. The number comes from the alignment
+and not from the read's scores, so a gap in the read, whose bases either side are on both alleles,
+does not count as missing bases. A read across the junction of a deletion therefore has equal
+weights. GQN uses the mean of the weights over the site's reads.
+
 The approximation errs in two cases. First, an allele's unique nodes can form several stretches,
 separated by nodes that both alleles visit. When the stretches are further apart than a read is
 long, each stretch adds $\bar L - 1$ start positions at its edge, and the formula adds $\bar L - 1$
@@ -267,7 +283,7 @@ from the allele with fewer turns fits the other allele too, so all the informati
 the allele with more turns.
 
 `--flat-mixture` sets $w_i(G) = 1/P$ instead, so that the effect of the weighting can be measured.
-It also flattens the allele-length weights that read phasing uses (see
+It also flattens the weights that read phasing uses (see
 [Read phasing](read-likelihood-read-phasing.md#read-phasing)).
 
 ### Mismapping probability
