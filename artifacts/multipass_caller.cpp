@@ -249,6 +249,7 @@ void MultiPassCaller::index_route_fragments() {
         graph, [&](const string& name) { return ref_paths.contains(name); },
         [&](const string& name) { return (int64_t)ref_paths.offset_of(name); });
     block_records.set_route_fragments(&route_fragments);
+    block_records.set_relax_flat_anchors(settings.flat_relax_anchors);
 }
 
 void MultiPassCaller::add_header_lines() {

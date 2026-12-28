@@ -84,6 +84,7 @@ static void resolve_call_settings(CallOptions& opts,
         // The linkage model can change a record's GQN, so the caller re-applies the lowconf
         // filter with the same threshold.
         settings->linkage_min_confidence = opts.min_confidence;
+        settings->flat_relax_anchors = opts.flat_relax_anchors;
     }
     if (opts.read_consensus.enabled && settings != nullptr) {
         settings->read_consensus = opts.read_consensus;

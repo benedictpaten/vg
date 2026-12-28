@@ -453,5 +453,61 @@ TEST_CASE("A strand the flat aligner gives up on is aligned between its anchors"
     REQUIRE(differences[1].alt == "TT");
 }
 
+
+TEST_CASE("Relaxed anchor fallback aligns across short shifted repeat anchors when enabled",
+          "[flat_records]") {
+    std::mt19937 generator(41);
+    auto random_bases = [&](size_t length) {
+        string bases;
+        bases.reserve(length);
+        for (size_t k = 0; k < length; ++k) {
+            bases += "ACGT"[generator() % 4];
+        }
+        return bases;
+    };
+    const string left_flank = random_bases(1200);
+    const string right_flank = random_bases(1200);
+    const string unit = "GGGTGGGGGTGATGACGGTGATGGTAGAGGTGATGATGGT";  // 40 bp repeat motif
+    string repeat_ref;
+    for (int i = 0; i < 20; ++i) {
+        repeat_ref += unit;
+    }
+    const string ins = unit + unit + unit + unit + unit + unit + unit + unit + unit + unit;  // 400 bp
+
+    BlockRecordWriter writer;
+    REQUIRE(!writer.relaxes_flat_anchors());
+    writer.set_relax_flat_anchors(true);
+    REQUIRE(writer.relaxes_flat_anchors());
+    StringAlignerParams params;
+    params.mismatch = 40;
+    params.gap_open = 78;
+    params.gap_extend = 7;
+    params.long_gap_open = 162;
+    params.long_gap_extend = 3;
+    params.max_cells = 1000000;
+    writer.set_flat_aligner(params, 1000000);
+    const string big_left = random_bases(3000) + left_flank;
+    const string big_right = right_flank + random_bases(3000);
+    const string big_ref = big_left + repeat_ref + big_right;
+    const string big_str = big_left + repeat_ref + ins + big_right;
+    auto anchors = [&](size_t, const string&, const string&) {
+        return vector<FlatAnchor>{
+            {0, 0, 2000},
+            {2000, 2000, 2200},
+            {4200 + 200, 4200 + 200 + 400, 80},
+            {4200 + repeat_ref.size(), 4200 + repeat_ref.size() + ins.size(), 4200},
+        };
+    };
+    FlatRefusal refused{};
+    const shared_ptr<FlatRun> run = writer.align_flat(
+        big_ref, {big_str}, refused,
+        {{{4200, 4200}, {4200 + repeat_ref.size(), 4200 + repeat_ref.size() + ins.size()}}},
+        anchors);
+    REQUIRE(run);
+    const vector<FlatDifference>& diffs = run->strands[0].differences;
+    REQUIRE(diffs.size() == 1);
+    REQUIRE(diffs[0].alt.size() == diffs[0].ref_end - diffs[0].ref_begin + ins.size());
+}
+
 }
 }

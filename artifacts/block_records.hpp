@@ -321,6 +321,10 @@ public:
     /// Set the selected gRef fragments that `route_flat` makes parents for, which must outlive
     /// the writer's use, or none.
     void set_route_fragments(const RouteFragments* fragments) { route_fragments = fragments; }
+    /// Enable or disable trying global alignment before guided alignment and relaxing short
+    /// (<500 bp) repeat anchors during flat-record alignment (default: off).
+    void set_relax_flat_anchors(bool enable) { relax_flat_anchors = enable; }
+    bool relaxes_flat_anchors() const { return relax_flat_anchors; }
 
     /// Return whether gRef fragments are selected, so that records can have routes.
     bool has_route_fragments() const {
@@ -438,7 +442,8 @@ private:
      * between two anchors that do not fit those cells are one deletion and one insertion.
      */
     vector<AlignmentRun> align_anchored(const string& reference, const string& sequence,
-                                        const vector<FlatAnchor>& anchors) const;
+                                        const vector<FlatAnchor>& anchors,
+                                        bool relax_short = false) const;
 
     /**
      * Cut the records of `flat` from `bare`, the site record without its alleles, placed at the
@@ -466,6 +471,9 @@ private:
     mutable std::condition_variable flat_wide_ended;
     /// The selected gRef fragments, if any.
     const RouteFragments* route_fragments = nullptr;
+    /// When true, `align_flat` tries global alignment (<= 16 kb) before guided alignment and
+    /// `align_anchored` relaxes short (<500 bp) repeat anchors.
+    bool relax_flat_anchors = false;
     /// What the writer has done with flat records, for the report.
     mutable FlatCounters flat_counters;
 };

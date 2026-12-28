@@ -145,6 +145,8 @@ struct CallOptions {
     ReadPhasingParams read_phasing_params;
     // Built-in name ("ont"), shasta2 CSV/CSV.gz path, or "none" for the homopolymer error model.
     string hp_model;
+    // Try global-first and relaxed short repeat anchors during flat-record alignment.
+    bool flat_relax_anchors = false;
     // The preset, which sets the options the command line does not give.
     string preset;
     double min_confidence = 0.0;

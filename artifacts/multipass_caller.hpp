@@ -152,6 +152,9 @@ public:
         /// `ReadLikelihoodSnarlCaller::set_min_confidence`, so that these records are marked
         /// against the same threshold as the rest.
         double linkage_min_confidence = 0.0;
+        /// Try global alignment before guided alignment and relax short (<500 bp) repeat anchors
+        /// when aligning flat records.
+        bool flat_relax_anchors = false;
         /// Whether the top-level sites are written as flat records: the base-level differences of
         /// each strand from the reference, over a run of neighbouring sites, with the called
         /// alleles of the sites nested in them spliced in (see `FlatRecordPlanner` and

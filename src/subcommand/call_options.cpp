@@ -527,6 +527,11 @@ static const vector<ReadLikelihoodOption>& read_likelihood_options() {
          "genotype nested chains that the reference paths do\n"
          "not pass through [on with --anchors-out or a gref\n"
          "fragment as a reference path]"},
+        {"flat-relax-anchors", Tier::advanced, NESTED_SNARLS, &READ_LIKELIHOOD,
+         flag(FIELD(flat_relax_anchors)),
+         "try global alignment (<= 16 kb) before guided\n"
+         "alignment and relax short (<500 bp) repeat anchors\n"
+         "when aligning flat records [off]"},
         {"no-off-ref-nesting", Tier::advanced, NESTED_SNARLS, &ANCHOR_FILE,
          flag(FIELD(off_ref_nesting), false),
          "do not genotype chains off the reference just to\n"
