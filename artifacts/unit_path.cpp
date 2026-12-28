@@ -350,6 +350,11 @@ private:
     /// starts.
     optional<ScaffoldedAllele> spell(const Path& path, int strand) const;
 
+    /// Where a strand has too little flank to place a path's end by, and the path stops short of the
+    /// strand's end, put what is called from there on to it, as fill. It is placed by the allele's
+    /// end on the called strand, and is `UnitPathOptions::max_bridge` bases or fewer.
+    void fill_ends(array<optional<ScaffoldedAllele>, 2>& alleles) const;
+
     const vector<NamedBases> unitigs;
     const vector<NamedBases> contigs;
     const array<ScaffoldGuide, 2>& guides;
@@ -1111,6 +1116,75 @@ optional<ScaffoldedAllele> UnitTracer::spell(const Path& path, int strand) const
     return allele;
 }
 
+void UnitTracer::fill_ends(array<optional<ScaffoldedAllele>, 2>& alleles) const {
+    vector<NamedBases> tips;
+    vector<NamedBases> called;
+    for (int strand = 0; strand < 2; ++strand) {
+        const string name = "s" + std::to_string(strand);
+        const string& bases = alleles[strand]->bases;
+        const size_t most = std::min(options.tip, bases.size());
+        const array<const string*, 2> flanks{&guides[strand].before, &guides[strand].after};
+        for (int side = 0; side < 2; ++side) {
+            if (flanks[side]->size() < options.min_overlap) {
+                tips.emplace_back(name + (side == 0 ? "_L" : "_R"),
+                                  side == 0 ? bases.substr(0, most) : bases.substr(bases.size() - most));
+            }
+        }
+        called.emplace_back(name, guides[strand].called);
+    }
+    if (tips.empty()) {
+        return;
+    }
+    // The longest hit of each allele's end on what is called of its strand.
+    array<array<optional<PathHit>, 2>, 2> placed;
+    for (const PathHit& hit : align(tips, called)) {
+        const int strand = hit.query[1] - '0';
+        const int side = hit.query.back() == 'L' ? 0 : 1;
+        optional<PathHit>& best = placed[strand][side];
+        const size_t short_of = side == 0 ? hit.query_from : hit.query_length - hit.query_to;
+        if (hit.target == called[strand].first && short_of <= options.end_slack
+            && hit.target_to - hit.target_from >= options.min_overlap
+            && (!best || hit.target_to - hit.target_from > best->target_to - best->target_from)) {
+            best = hit;
+        }
+    }
+    for (int strand = 0; strand < 2; ++strand) {
+        for (int side = 0; side < 2; ++side) {
+            if (!placed[strand][side]) {
+                continue;
+            }
+            const PathHit& hit = *placed[strand][side];
+            // What is called from the strand's end to where the allele's end is on it.
+            const size_t short_of = side == 0 ? hit.query_from : hit.query_length - hit.query_to;
+            const size_t beyond = side == 0 ? hit.target_from : hit.target_length - hit.target_to;
+            if (beyond <= short_of || beyond - short_of > options.max_bridge) {
+                continue;
+            }
+            const size_t bases = beyond - short_of;
+            const size_t from = side == 0 ? 0 : guides[strand].called.size() - bases;
+            ScaffoldedAllele& allele = *alleles[strand];
+            ScaffoldInterval fill{.from = 0, .to = bases, .from_contig = false, .source = "called",
+                                  .source_from = (int64_t)from, .source_to = (int64_t)(from + bases)};
+            if (side == 0) {
+                for (ScaffoldInterval& stretch : allele.provenance) {
+                    stretch.from += bases;
+                    stretch.to += bases;
+                }
+                allele.provenance.insert(allele.provenance.begin(), fill);
+                allele.bases.insert(0, guides[strand].called, from, bases);
+                allele.junctions.front() = ScaffoldJunction::fill;
+            } else {
+                fill.from = allele.bases.size();
+                fill.to = fill.from + bases;
+                allele.provenance.push_back(fill);
+                allele.bases.append(guides[strand].called, from, bases);
+                allele.junctions.back() = ScaffoldJunction::fill;
+            }
+            allele.fill_bases += bases;
+        }
+    }
+}
+
 UnitPaths UnitTracer::run() {
     UnitPaths best;
     find_steps();
@@ -1145,7 +1219,20 @@ UnitPaths UnitTracer::run() {
     if (best.one_path && !other_than(flow)) {
         best.alleles = {};
         best.declined = "one-path";
+        return best;
     }
+    for (int strand = 0; strand < 2 && !options.short_arms; ++strand) {
+        const ScaffoldGuide& guide = guides[strand];
+        if (std::min(guide.before.size(), guide.after.size()) < options.min_overlap
+            && best.alleles[strand]->bases.size() + options.max_bridge < guide.called.size()) {
+            best.declined = "short-arm";
+        }
+    }
+    if (!best.declined.empty()) {
+        best.alleles = {};
+        return best;
+    }
+    fill_ends(best.alleles);
     return best;
 }
 

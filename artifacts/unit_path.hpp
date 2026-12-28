@@ -96,13 +96,19 @@ struct UnitPathOptions {
     /// The bases of a flank by which a unitig is judged to hold it. The whole flank then says which
     /// strand's it is.
     size_t near_flank = 100'000;
-    /// The most bases a haplotype contig fills between two unitigs.
+    /// The most bases a haplotype contig fills between two unitigs, or the called strand between a
+    /// path and the end of a chromosome.
     size_t max_bridge = 300'000;
+    /// Whether paths are taken that, at the end of a chromosome, give a strand an allele shorter than
+    /// what is called of it by more than `max_bridge`, as the unassembled short arms of the
+    /// acrocentric chromosomes do. What is called there is mostly fill.
+    bool short_arms = true;
 };
 
 /// The alleles of a unit's two strands, and how good the pair of paths is.
 struct UnitPaths {
-    /// Each strand's allele, as the scaffolder gives one, all of it from unitigs and contigs. Both
+    /// Each strand's allele, as the scaffolder gives one, all of it from unitigs and contigs but for
+    /// fill at the end of a chromosome. Both
     /// are set where there is a pair of paths.
     array<optional<ScaffoldedAllele>, 2> alleles;
     /// The cost of the pair's dearest step or flank fit.
@@ -113,7 +119,8 @@ struct UnitPaths {
     bool one_path = false;
     /// Why there are no alleles, or empty where there are: `nopath` where a strand has no path,
     /// or `one-path` where the strands have only one between them, so that nothing says whether the
-    /// site is homozygous or the graph lacks the other strand's.
+    /// site is homozygous or the graph lacks the other strand's, or `short-arm` where
+    /// `UnitPathOptions::short_arms` is not set.
     string declined;
 };
 
@@ -144,7 +151,8 @@ struct UnitPaths {
  *   bridges the two as it does two unitigs.
  * - A flank under `UnitPathOptions::min_overlap` long, as at the end of a chromosome, places no
  *   unitig. A path then ends with any unitig, and costs the reads that go on past it, as many as its
- *   longest overlap there holds.
+ *   longest overlap there holds. Where it stops short of what is called of the strand by
+ *   `UnitPathOptions::max_bridge` or less, that is filled in as called, and marked as fill.
  *
  * Where both paths take a unitig, the tails after it go to the strands so that a path takes as
  * little as can be twice, and then so that each strand's flank after the unit fits best.

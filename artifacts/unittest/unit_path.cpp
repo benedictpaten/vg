@@ -231,6 +231,19 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
             REQUIRE(paths.alleles[strand]);
             REQUIRE(paths.alleles[strand]->bases == flanks_before[strand] + alleles[strand]);
         }
+        // Strand 0's unitig starts late. What is called up to there is filled in.
+        guides[0].called = flanks_before[0] + alleles[0];
+        const UnitPaths late = trace({{"a", strands[1]}, {"b", strands[0].substr(12'000)}});
+        REQUIRE(late.declined.empty());
+        REQUIRE(late.alleles[0]->bases == flanks_before[0] + alleles[0]);
+        REQUIRE(late.alleles[0]->fill_bases == 12'000);
+        REQUIRE(late.alleles[0]->provenance.front().to == 12'000);
+        REQUIRE(late.alleles[1]->fill_bases == 0);
+        // Called of it is far more than the unitigs hold.
+        guides[0].called = sequences.make(500'000);
+        const UnitigGraph graph{{{"a", strands[1]}, {"b", strands[0]}}, {}, {20, 20}, 5e-4};
+        REQUIRE(trace_unit(graph, {}, guides, align_by_diagonals).declined.empty());
+        REQUIRE(trace_unit(graph, {}, guides, align_by_diagonals, {.short_arms = false}).declined == "short-arm");
     }
     SECTION("A circle of unitigs is no part of a path that does not reach it") {
         const string circle = sequences.make(30'000);
