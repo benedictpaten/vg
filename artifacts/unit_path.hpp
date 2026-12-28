@@ -103,6 +103,10 @@ struct UnitPathOptions {
     /// what is called of it by more than `max_bridge`, as the unassembled short arms of the
     /// acrocentric chromosomes do. What is called there is mostly fill.
     bool short_arms = true;
+    /// Whether paths may have gaps, two in all, between the ends of any unitigs. These are not
+    /// alleles to call: they say how far the graph carries the paths from each flank, where none goes
+    /// from flank to flank. Nothing is declined as one path, nor filled in, then.
+    bool gaps = false;
 };
 
 /// The alleles of a unit's two strands, and how good the pair of paths is.
@@ -111,6 +115,15 @@ struct UnitPaths {
     /// fill at the end of a chromosome. Both
     /// are set where there is a pair of paths.
     array<optional<ScaffoldedAllele>, 2> alleles;
+    /// Where in each allele the gaps are, with `UnitPathOptions::gaps`.
+    array<vector<size_t>, 2> gaps;
+    /// What each path costs: its flank fits, before the unit and after it, and its steps.
+    struct Costs {
+        array<double, 2> flanks{};
+        double steps = 0.0;
+        size_t taken = 0;
+    };
+    array<Costs, 2> costs;
     /// The cost of the pair's dearest step or flank fit.
     double worst = 0.0;
     /// The share of what the unitigs hold, reads and differences, that is in neither allele.

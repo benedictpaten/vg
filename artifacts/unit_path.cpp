@@ -348,7 +348,7 @@ private:
 
     /// Return the allele `path` spells for strand `strand`, or nothing where it stops before it
     /// starts.
-    optional<ScaffoldedAllele> spell(const Path& path, int strand) const;
+    optional<ScaffoldedAllele> spell(const Path& path, int strand, vector<size_t>& gaps) const;
 
     /// Whether both strands end on this side with too little flank to place a path by, as at the end
     /// of a chromosome. One alone may only be called in pieces.
@@ -358,12 +358,19 @@ private:
         });
     }
 
+    /// Add a gap, as a unitig with no bases that any unitig's end is joined to, either way round, for
+    /// the reads that go on past that end, and 1.
+    void add_gap();
+
+    /// The gap's number among `unitigs`, one way round, where there is one.
+    optional<size_t> gap;
+
     /// At the end of a chromosome (`at_end`), where a path stops short of the
     /// strand's end, put what is called from there on to it, as fill. It is placed by the allele's
     /// end on the called strand, and is `UnitPathOptions::max_bridge` bases or fewer.
     void fill_ends(array<optional<ScaffoldedAllele>, 2>& alleles) const;
 
-    const vector<NamedBases> unitigs;
+    vector<NamedBases> unitigs;
     const vector<NamedBases> contigs;
     const array<ScaffoldGuide, 2>& guides;
     const PathAligner& align;
@@ -1059,7 +1066,7 @@ void UnitTracer::change_tails(array<Path, 2>& paths) const {
     }
 }
 
-optional<ScaffoldedAllele> UnitTracer::spell(const Path& path, int strand) const {
+optional<ScaffoldedAllele> UnitTracer::spell(const Path& path, int strand, vector<size_t>& gaps) const {
     // The stretches of unitigs and contigs from the start of the first unitig to the end of the
     // last, each from where the one before stops.
     struct Stretch {
@@ -1091,7 +1098,8 @@ optional<ScaffoldedAllele> UnitTracer::spell(const Path& path, int strand) const
         if (step.contig) {
             stretches.push_back({&contigs[*step.contig], step.contig_from, step.contig_to});
         }
-        stretches.push_back({&next, step.overlap, next.second.size()});
+        stretches.push_back({gap && step.to / 2 == *gap / 2 ? &unitigs[*gap] : &next, step.overlap,
+                             next.second.size()});
     }
     const NamedBases& last = unitigs[path.stop->unitig];
     if (!take_off(last.second.size() - path.stop->at)) {
@@ -1105,6 +1113,9 @@ optional<ScaffoldedAllele> UnitTracer::spell(const Path& path, int strand) const
     allele.end = allele.start + guides[strand].called.size();
     allele.junctions.push_back(ScaffoldJunction::flank);
     for (const Stretch& one : stretches) {
+        if (gap && one.source == &unitigs[*gap]) {
+            gaps.push_back(allele.bases.size());
+        }
         if (one.from >= one.to) {
             continue;
         }
@@ -1191,11 +1202,27 @@ void UnitTracer::fill_ends(array<optional<ScaffoldedAllele>, 2>& alleles) const 
     }
 }
 
+void UnitTracer::add_gap() {
+    gap = unitigs.size();
+    for (int way = 0; way < 2; ++way) {
+        unitigs.emplace_back("gap", "");
+        longest.push_back(0);
+        for (size_t x = 0; x < *gap; ++x) {
+            steps.push_back(Step{.from = x, .to = *gap + way,
+                                 .cost = read_starts * (double)longest[x] + 1.0});
+        }
+    }
+    own.push_back(0.0);
+}
+
 UnitPaths UnitTracer::run() {
     UnitPaths best;
     find_steps();
     find_flanks();
     own = own_evidence();
+    if (options.gaps) {
+        add_gap();
+    }
     array<Path, 2> paths;
     Flow flow;
     if (!find_paths(paths, flow)) {
@@ -1204,10 +1231,12 @@ UnitPaths UnitTracer::run() {
     }
     change_tails(paths);
     for (int strand = 0; strand < 2; ++strand) {
-        best.alleles[strand] = spell(paths[strand], strand);
+        best.alleles[strand] = spell(paths[strand], strand, best.gaps[strand]);
+        best.costs[strand] = {{paths[strand].start->cost, paths[strand].stop->cost}, 0.0, paths[strand].steps.size()};
         best.worst = std::max({best.worst, paths[strand].start->cost, paths[strand].stop->cost});
         for (const Step& step : paths[strand].steps) {
             best.worst = std::max(best.worst, step.cost);
+            best.costs[strand].steps += step.cost;
         }
     }
     if (!best.alleles[0] || !best.alleles[1]) {
@@ -1222,6 +1251,9 @@ UnitPaths UnitTracer::run() {
     }
     best.unused /= std::max(all, 1.0);
     best.one_path = paths[0].unitigs() == paths[1].unitigs();
+    if (options.gaps) {
+        return best;
+    }
     if (best.one_path && !other_than(flow)) {
         best.alleles = {};
         best.declined = "one-path";

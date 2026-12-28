@@ -218,6 +218,17 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         REQUIRE(right_alleles(paths));
         REQUIRE(paths.unused < 0.001);
     }
+    SECTION("With gaps the paths from each flank go as far as the unitigs do") {
+        const UnitigGraph graph{{{"a", strands[1]}, {"b", strands[0].substr(0, 70'000)},
+                                 {"c", reverse_complement(strands[0].substr(80'000))}}, {}, {20, 20, 20}, 5e-4};
+        REQUIRE(trace_unit(graph, {}, guides, align_by_diagonals).declined == "one-path");
+        const UnitPaths paths = trace_unit(graph, {}, guides, align_by_diagonals, {.gaps = true});
+        REQUIRE(paths.declined.empty());
+        REQUIRE(paths.gaps[1].empty());
+        REQUIRE(paths.alleles[1]->bases == alleles[1]);
+        REQUIRE(paths.gaps[0] == vector<size_t>{30'000});
+        REQUIRE(paths.alleles[0]->bases == alleles[0].substr(0, 30'000) + alleles[0].substr(40'000));
+    }
     SECTION("Where the strands end with too little flank a path starts at a unitig's end") {
         // Of strand 0, an inner unitig is linked on to the one that the strand starts in.
         for (ScaffoldGuide& guide : guides) {
