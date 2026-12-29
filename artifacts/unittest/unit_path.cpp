@@ -132,15 +132,18 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         REQUIRE(right_alleles(paths));
         REQUIRE(paths.alleles[0]->contigs == vector<string>{"b+", "c+"});
     }
-    SECTION("Unitigs whose ends overlap by more than any link of theirs are one path without a link") {
+    SECTION("Unitigs whose ends overlap are one path without a link") {
         const vector<NamedBases> unitigs{{"a", strands[1]}, {"b", strands[0].substr(0, 75'000)},
                                          {"c", strands[0].substr(65'000)}, {"d", strands[0].substr(69'000, 20'000)}};
         REQUIRE(trace(unitigs).alleles[0]->contigs == vector<string>{"b+", "c+"});
-        // Reads that link the end of b to another unitig by more would have linked it to c.
+        // Where the end of b is linked to another unitig by more, the link to c lacks the reads that
+        // start in the 2 kb by which its overlap is shorter: one of them.
         const string on = strands[0].substr(63'000, 12'000) + sequences.make(20'000);
         const UnitPaths paths = trace({unitigs[0], unitigs[1], unitigs[2], {"e", on}}, {},
                                       {{"b", false, "e", false, 12'000}});
-        REQUIRE((paths.one_path || !paths.declined.empty()));
+        REQUIRE(paths.alleles[0]->contigs == vector<string>{"b+", "c+"});
+        REQUIRE(right_alleles(paths));
+        REQUIRE(paths.worst == Approx(2.0));
     }
     SECTION("A contig gives the bases between two unitigs") {
         const UnitPaths paths = trace({{"a", strands[1]}, {"b", strands[0].substr(0, 70'000)},
