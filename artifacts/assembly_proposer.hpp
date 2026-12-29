@@ -1018,6 +1018,14 @@ private:
     string surely_called(const Parts& parts, const Selected& selected,
                          const unordered_set<size_t>& crossed, const Window& window) const;
 
+    /// Set the long runs of one base of each of `alleles`, of the site or run with `windows`, to the
+    /// lengths they are called with (`keep_called_run_lengths`), and return what was done. Nothing is
+    /// where a strand does not cross it. `crossed` is as `surely_called` has it.
+    RunLengthCounts keep_run_lengths(const Parts& parts, const Selected& selected,
+                                     const unordered_set<size_t>& crossed,
+                                     const array<optional<Window>, 2>& windows,
+                                     array<optional<ScaffoldedAllele>, 2>& alleles) const;
+
     /// Return the alleles that the paths through the contig graph of `unit`'s assembly give the site
     /// or run `label` of the top-level sites `members` with `windows` (`trace_unit`), their long runs
     /// of one base as called (`keep_called_run_lengths`), or the scaffolder's where there is no pair of

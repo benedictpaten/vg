@@ -3553,6 +3553,39 @@ string AssemblyProposer::surely_called(const Parts& parts, const Selected& selec
     return called;
 }
 
+RunLengthCounts AssemblyProposer::keep_run_lengths(
+        const Parts& parts, const Selected& selected, const unordered_set<size_t>& crossed,
+        const array<optional<Window>, 2>& windows, array<optional<ScaffoldedAllele>, 2>& alleles) const {
+    RunLengthCounts lengths;
+    if (options.homopolymer_min_run == 0 || !windows[0] || !windows[1]) {
+        return lengths;
+    }
+    // The assembler's reads miscount long runs, and nothing after this corrects them.
+    array<string, 2> called;
+    for (int strand = 0; strand < 2; ++strand) {
+        called[strand] = surely_called(parts, selected, crossed, *windows[strand]);
+    }
+    for (optional<ScaffoldedAllele>& allele : alleles) {
+        if (!allele || allele->contig_bases == 0) {
+            continue;
+        }
+        // Where each stretch ends, before and after.
+        vector<size_t> ends;
+        for (const ScaffoldInterval& stretch : allele->provenance) {
+            ends.push_back(stretch.to);
+        }
+        allele->bases = keep_called_run_lengths(
+            allele->bases, called,
+            {align_anchored(called[0], allele->bases), align_anchored(called[1], allele->bases)},
+            options.homopolymer_min_run, lengths, &ends);
+        for (size_t k = 0; k < ends.size(); ++k) {
+            allele->provenance[k].from = k == 0 ? 0 : ends[k - 1];
+            allele->provenance[k].to = ends[k];
+        }
+    }
+    return lengths;
+}
+
 AssemblyProposer::Scaffolding AssemblyProposer::trace(
         const Parts& parts, const Selected& selected, const Unit& unit,
         const vector<ScaffoldContig>& contigs, const string& label, const vector<size_t>& members,
@@ -3585,27 +3618,8 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
         }
     }
     const bool taken = paths.declined.empty();
-    if (taken && options.homopolymer_min_run > 0) {
-        // The assembler's reads miscount long runs, and nothing after this corrects them.
-        array<string, 2> called;
-        for (int strand = 0; strand < 2; ++strand) {
-            called[strand] = surely_called(parts, selected, crossed, *windows[strand]);
-        }
-        for (optional<ScaffoldedAllele>& allele : paths.alleles) {
-            // Where each stretch ends, before and after.
-            vector<size_t> ends;
-            for (const ScaffoldInterval& stretch : allele->provenance) {
-                ends.push_back(stretch.to);
-            }
-            allele->bases = keep_called_run_lengths(
-                allele->bases, called,
-                {align_anchored(called[0], allele->bases), align_anchored(called[1], allele->bases)},
-                options.homopolymer_min_run, lengths, &ends);
-            for (size_t k = 0; k < ends.size(); ++k) {
-                allele->provenance[k].from = k == 0 ? 0 : ends[k - 1];
-                allele->provenance[k].to = ends[k];
-            }
-        }
+    if (taken) {
+        lengths = keep_run_lengths(parts, selected, crossed, windows, paths.alleles);
     }
     if (taken) {
         ++counts.traced;
@@ -3629,7 +3643,9 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
     mark(parts, *selected.top_level[members.front()], *selected.top_level[members.back()],
          MarkKind::unit_path, detail.str(), counts);
     if (!taken) {
-        return scaffold(parts, selected, contigs, label, members, windows);
+        Scaffolding scaffolded = scaffold(parts, selected, contigs, label, members, windows);
+        counts.run_lengths += keep_run_lengths(parts, selected, crossed, windows, scaffolded.result.alleles);
+        return scaffolded;
     }
     Scaffolding traced{.label = label, .members = members, .windows = &windows};
     traced.result.alleles = std::move(paths.alleles);
@@ -3694,6 +3710,13 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
         counts.candidates_stopped += candidates_stopped;
         add_counters(counts.scaffolder, scaffolded);
     };
+    auto scaffolded = [&](const vector<ScaffoldContig>& from, const string& label,
+                          const vector<size_t>& members, const unordered_set<size_t>& crossed,
+                          const array<optional<Window>, 2>& windows) {
+        Scaffolding made = scaffold(parts, selected, from, label, members, windows);
+        made.run_lengths = keep_run_lengths(parts, selected, crossed, windows, made.result.alleles);
+        return made;
+    };
     auto alleles_of = [&](const string& label, const vector<size_t>& members,
                           const unordered_set<size_t>& crossed,
                           const array<optional<Window>, 2>& windows, bool by_graph) {
@@ -3704,7 +3727,7 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
             return trace(parts, selected, unit, contigs, label, members, crossed, windows, counts,
                          report);
         }
-        return scaffold(parts, selected, contigs, label, members, windows);
+        return scaffolded(contigs, label, members, crossed, windows);
     };
     // Whether the paths' alleles, of which none is proposed, are left for the scaffolder's: where one
     // could not be placed, but not over the copies of a repeat, where the scaffolder's say less.
@@ -3739,17 +3762,17 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
         optional<SpanRefusal> why;
         unique_ptr<Span> grown;
         // As first scaffolded, before a growth not made scaffolds it again.
-        ScaffoldCounters scaffolded;
+        ScaffoldCounters counted;
         for (bool by_graph = graph_first; ; by_graph = false) {
             across = alleles_of(span.label, span.run.members, crossed, span.windows, by_graph);
-            scaffolded = across->result.counters;
+            counted = across->result.counters;
             grown = grow(parts, unit, selected, contigs, *across,
                          unit.windows[position(span.run.members.front())],
                          unit.windows[position(span.run.members.back())], windows, proposed, build,
                          counts, report, run_tasks);
             bool refused = false;
             PathCheck check{.scaffolded = [&]() {
-                return scaffold(parts, selected, contigs, span.label, span.run.members, span.windows)
+                return scaffolded(contigs, span.label, span.run.members, crossed, span.windows)
                     .result.alleles;
             }};
             why = grown ? nullopt
@@ -3766,7 +3789,7 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
         const Span& made = grown ? *grown : span;
         if (!why) {
             run_made = true;
-            count_used(across->candidates_stopped, scaffolded);
+            count_used(across->candidates_stopped, counted);
             ++counts.merged;
             counts.run_sites += made.run.members.size();
             counts.between += std::ranges::count_if(span.run.members, [&](size_t t) {
@@ -3811,8 +3834,8 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
         const array<size_t, 8> strands_before = strand_counts(counts);
         const size_t alleles_before = unit.alleles.size();
         PathCheck check{.scaffolded = [&]() {
-            return scaffold(parts, selected, site_contigs[k], done[k].label, done[k].members,
-                            unit.windows[k]).result.alleles;
+            return scaffolded(site_contigs[k], done[k].label, done[k].members, {},
+                              unit.windows[k]).result.alleles;
         }};
         vector<AlleleProposal> proposals = propose_strands(
             parts, unit.name, site.id, site.record_key, {&site},
@@ -3824,8 +3847,8 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
                 || left_to_scaffolder(done[k], (refused[0] || refused[1]) && !unit.repeat, "refused"))) {
             set_strand_counts(counts, strands_before);
             unit.alleles.resize(alleles_before);
-            done[k] = scaffold(parts, selected, site_contigs[k], done[k].label, done[k].members,
-                               unit.windows[k]);
+            done[k] = scaffolded(site_contigs[k], done[k].label, done[k].members, {},
+                                 unit.windows[k]);
             --k;
             continue;
         }
