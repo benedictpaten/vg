@@ -70,16 +70,6 @@ static constexpr int finish_threads = 16;
 /// reads, and no fewer than `assembler_threads`.
 static constexpr size_t realign_batch = 300;
 static constexpr int realign_threads = 8;
-/// The share of an assembly that may be in neither path through its contig graph without the
-/// scaffolder's alleles being made too, for the reads to choose from.
-static constexpr double most_unused = 0.5;
-
-/// The most places at which the reads may agree on what neither of the paths' alleles has
-/// (`PairFit::unexplained`) without the same. Right pairs have 3 or fewer nearly everywhere, from
-/// what the assembler gets wrong. A stretch with one haplotype twice has one at each difference
-/// between the haplotypes.
-static constexpr size_t most_unexplained = 10;
-
 struct AssemblyProposer::StrandWalks {
     /// The top-level site a walk enters at each node, as the node is read on entering, and
     /// whether it enters at the site's end bound, reading the site backwards.
@@ -3761,7 +3751,7 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
             PathCheck check{.scaffolded = [&]() {
                 return scaffold(parts, selected, contigs, span.label, span.run.members, span.windows)
                     .result.alleles;
-            }, .unused = across->unused};
+            }};
             why = grown ? nullopt
                         : file_run(parts, unit, span, across->result, proposed, build, counts,
                                    report, run_tasks, &refused,
@@ -3823,7 +3813,7 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
         PathCheck check{.scaffolded = [&]() {
             return scaffold(parts, selected, site_contigs[k], done[k].label, done[k].members,
                             unit.windows[k]).result.alleles;
-        }, .unused = done[k].unused};
+        }};
         vector<AlleleProposal> proposals = propose_strands(
             parts, unit.name, site.id, site.record_key, {&site},
             parts.sites->get_site_start(site.net), parts.sites->get_site_end(site.net),
@@ -4032,14 +4022,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
     }
     if (!proposals.empty() && !options.no_realign) {
         const vector<Alignment> region = region_of(parts, scored, both);
-        const size_t kept_alleles = proposals.size();
         realign(parts, both, region, proposals, counts, run_tasks);
-        if (proposals.size() < kept_alleles) {
-            // A strand is called as something else than its path.
-            for (AlleleProposal& proposal : proposals) {
-                proposal.links_flanks = false;
-            }
-        }
         if (!proposals.empty() && check != nullptr) {
             const unordered_set<string> own = own_reads(graph, scored, both, region);
             auto fit_of = [&](const array<shared_ptr<const RealignedReads>, 2>& reads) {
@@ -4065,16 +4048,14 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
             if (aligned) {
                 const PairFit fit = fit_of(by_paths);
                 for (AlleleProposal& proposal : proposals) {
-                    proposal.links_flanks = proposal.links_flanks && fit.unspanned == 0
-                                            && fit.unexplained <= most_unexplained;
+                    proposal.links_flanks = proposal.links_flanks && !fit.flawed() && fit.linked;
                 }
                 std::ostringstream line;
                 line << "[vg call] assembly unit " << unit_name << " site " << label << ": the reads"
                      << " agree on what neither path's allele has at " << fit.unexplained
                      << " places in " << UNEXPLAINED_WINDOW << " bases, " << fit.unspanned
                      << " bases no read runs through";
-                if (fit.unexplained > most_unexplained || fit.unspanned > 0
-                    || check->unused > most_unused) {
+                if (fit.flawed()) {
                     const array<optional<ScaffoldedAllele>, 2> others = check->scaffolded();
                     vector<pair<int, string>> alleles;
                     for (int strand = 0; strand < 2; ++strand) {
@@ -4086,7 +4067,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                                                                                   run_tasks);
                     if (reads.size() == 2) {
                         const PairFit other = fit_of({reads[0], reads[1]});
-                        check->worse = other.score > fit.score;
+                        check->worse = better_pair(other, fit);
                         line << "; score " << fit.score << " against the scaffolder's " << other.score
                              << ", which has " << other.unexplained << " places and "
                              << other.unspanned << " bases, so "
@@ -4151,13 +4132,9 @@ unordered_set<string> AssemblyProposer::own_reads(const HandleGraph& graph,
     }
     unordered_set<string> own;
     for (const Alignment& read : region) {
-        size_t on = 0, all = 0;
-        for (const Mapping& mapping : read.path().mapping()) {
-            const size_t bases = mapping_from_length(mapping);
-            all += bases;
-            on += nodes.contains(mapping.position().node_id()) ? bases : 0;
-        }
-        if (2 * on > all) {
+        if (std::ranges::any_of(read.path().mapping(), [&](const Mapping& mapping) {
+                return nodes.contains(mapping.position().node_id());
+            })) {
             own.insert(read.name());
         }
     }

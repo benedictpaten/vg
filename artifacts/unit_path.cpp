@@ -534,15 +534,18 @@ void UnitTracer::find_steps() {
     }
     for (const auto& [ends, overlaps] : ends_on) {
         // Overlaps that the assembler gives no link for, not so long that the two ends' alignments
-        // leave some of one out, nor shorter than any that it does give for either end.
+        // leave some of one out, nor shorter than any that it does give for either end. Where it gives
+        // neither end one, nothing says how long one that is not a repeat's would be.
         const auto& [x, y] = ends;
         const auto back = ends_on.find({flip(y), flip(x)});
         if (back == ends_on.end()) {
             continue;
         }
         const size_t least = std::max(shortest[x], shortest[flip(y)]);
-        const size_t most = std::min({2 * options.tip, unitigs[x].second.size() - 1,
-                                      unitigs[y].second.size() - 1});
+        if (least == 0) {
+            continue;
+        }
+        const size_t most = std::min(unitigs[x].second.size(), unitigs[y].second.size()) - 1;
         for (const auto& [overlap, differences] : overlaps) {
             for (const auto& [other, other_differences] : back->second) {
                 if (overlap + options.end_slack < least || overlap > most
@@ -551,9 +554,11 @@ void UnitTracer::find_steps() {
                 }
                 bridge(Step{.from = x, .to = y,
                             .cost = 1.0 + passed_over(x, y, (double)overlap)
-                                    + (double)(overlap <= options.tip
-                                                   ? std::max(differences, other_differences)
-                                                   : differences + other_differences),
+                                    + (overlap <= options.tip
+                                           ? (double)std::max(differences, other_differences)
+                                           // Between the two ends it is taken to be as unlike as there.
+                                           : (double)(differences + other_differences)
+                                                 * std::max(1.0, (double)overlap / (2.0 * (double)options.tip))),
                             .overlap = overlap});
             }
         }

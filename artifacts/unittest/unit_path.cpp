@@ -136,7 +136,10 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
     SECTION("Unitigs whose ends overlap are one path without a link") {
         const vector<NamedBases> unitigs{{"a", strands[1]}, {"b", strands[0].substr(0, 75'000)},
                                          {"c", strands[0].substr(65'000)}, {"d", strands[0].substr(69'000, 20'000)}};
-        REQUIRE(trace(unitigs).alleles[0]->contigs == vector<string>{"b+", "c+"});
+        // With no link at either end nothing says how long an overlap of ends that are next to each
+        // other is.
+        const UnitPaths alone = trace(unitigs);
+        REQUIRE((alone.one_path || !alone.declined.empty()));
         // Where the end of b is linked to another unitig by more, the link to c lacks the reads that
         // start in the 1 kb by which its overlap is shorter: half of one.
         const string on = strands[0].substr(64'000, 11'000) + sequences.make(20'000);
@@ -152,6 +155,22 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         const UnitPaths apart = trace({unitigs[0], unitigs[1], unitigs[2], {"e", far}}, {},
                                       {{"b", false, "e", false, 13'000}});
         REQUIRE((apart.one_path || !apart.declined.empty()));
+        // One may be longer than what is aligned of the two ends.
+        const string longer = strands[0].substr(20'000, 55'000);
+        const UnitPaths over = trace({unitigs[0], unitigs[1], {"c", strands[0].substr(20'000)},
+                                      {"e", longer + sequences.make(20'000)}}, {},
+                                     {{"b", false, "e", false, 55'000}});
+        REQUIRE(over.alleles[0]->contigs == vector<string>{"b+", "c+"});
+        REQUIRE(right_alleles(over));
+    }
+    SECTION("Copies of a repeat are not joined where the assembler links neither end") {
+        // The 6 kb at the end of b are at the start of c too, 80 kb further on.
+        const string repeat = sequences.make(6'000);
+        const string own = strands[0].substr(0, 60'000) + repeat + strands[0].substr(60'000, 20'000)
+                           + repeat + strands[0].substr(80'000);
+        const UnitPaths paths = trace({{"a", strands[1]}, {"b", own.substr(0, 66'000)},
+                                       {"c", own.substr(86'000)}});
+        REQUIRE((paths.one_path || !paths.declined.empty()));
     }
     SECTION("A contig gives the bases between two unitigs") {
         const UnitPaths paths = trace({{"a", strands[1]}, {"b", strands[0].substr(0, 70'000)},

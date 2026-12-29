@@ -9,7 +9,7 @@ PATH=../bin:$PATH # for vg
 # FORMAT field shifts every later one, which broke four assertions here that were not
 # testing field order at all -- one of them silently compared BL against a GQ threshold.
 
-plan tests 269
+plan tests 270
 
 # Toy example of hand-made pileup (and hand inspected truth) to make sure some
 # obvious (and only obvious) SNPs are detected by vg call
@@ -587,6 +587,13 @@ vg call nest_off.gbz --read-likelihood --gam nest_off.gam -t 1 -s samp --mismap-
     --no-group-candidates 2>/dev/null > nest_off_walks.vcf
 is "$(calls_of nest_off_walks.vcf)" "29:2|1 47:1|2 " \
    "with --no-group-candidates a deletion is called on one strand, which is * in the other's records"
+# These reads made the same mistake until each read's strands were weighted by the bases it holds.
+vg sim -x nest_off.gbz -n 200 -l 60 -a -s 71 --path "p1#0#chr1#0" > nest_off.gam 2>/dev/null
+vg sim -x nest_off.gbz -n 200 -l 60 -a -s 73 --path "p1#1#chr1#0" >> nest_off.gam 2>/dev/null
+vg call nest_off.gbz --read-likelihood --gam nest_off.gam -t 1 -s samp --mismap-max 0.95 \
+    --no-group-candidates 2>/dev/null > nest_off_walks.vcf
+is "$(calls_of nest_off_walks.vcf)" "47:1|2 71:0|1 " \
+   "and other reads are called rightly without groups too"
 
 rm -f x.vg x.gbz x.gbwt sim.gam x.pack call.vcf callg.vcf callz.vcf callg.6 callz.6 \
       callrl_nopack.vcf callrl_nopack_z.vcf rl_autoz_full.vcf rl_autoz.vcf rl_explicit_z.vcf rl_noflag_full.vcf noinput_err.txt \

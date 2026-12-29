@@ -46,8 +46,9 @@ struct AlleleProposal {
     /// a path through the contig graph that holds an end of each flank of its strand, and fits them
     /// better than the other strand's, whose every step is an overlap that the assembler found
     /// between reads, and that shares no unitig with the other; and, where the reads were aligned to
-    /// them, some run through each base. The reads of a unitig that both strands have do not say
-    /// which of them goes on as which.
+    /// them, they find no fault with them, and link the flanks along one of them
+    /// (`PairFit::linked`). Two unitigs may be of a stretch that is alike in both strands, whose
+    /// reads do not say which of them goes on as which.
     bool links_flanks = false;
     /// The allele in the graph: a walk from the site's first bound node to its last, and
     /// changes to the bases of its steps so that it spells `allele` between the bounds (see

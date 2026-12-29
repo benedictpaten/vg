@@ -921,8 +921,6 @@ private:
     struct PathCheck {
         /// Return the scaffolder's alleles.
         function<array<optional<ScaffoldedAllele>, 2>()> scaffolded;
-        /// The share of the graph that the paths do not take (`UnitPaths::unused`).
-        double unused = 0;
         /// Whether the paths' alleles are worse.
         bool worse = false;
     };
@@ -1066,8 +1064,8 @@ private:
     vector<Alignment> region_of(const Parts& parts, const vector<const StagedSite*>& scored,
                                 const array<optional<Window>, 2>& windows) const;
 
-    /// The names of the reads of `region` that are the own of the sites `scored`, made one site:
-    /// most of the read's record is on the nodes of their walks and those of `windows`.
+    /// The names of the reads of `region` with a record on the sites `scored`, made one site: on the
+    /// nodes of their walks and those of `windows`, not on the flanks alone.
     static unordered_set<string> own_reads(const HandleGraph& graph,
                                            const vector<const StagedSite*>& scored,
                                            const array<optional<Window>, 2>& windows,

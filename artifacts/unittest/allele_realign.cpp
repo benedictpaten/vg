@@ -297,6 +297,54 @@ TEST_CASE("Reads speak against a pair of alleles that lacks one strand's", "[all
     REQUIRE(fit(strands, 2'000, 26'000, "").unspanned == 0);
     REQUIRE(fit(strands, 2'000, 27'000, "").unspanned == 2 * 1'000);
     REQUIRE(fit(strands, 2'000, 40'000, "").unspanned == 2 * 12'000);
+    // A read runs through bases whether its record is mostly on the site or not.
+    REQUIRE(fit(strands, 12'000, 13'000, "0.").unspanned == 0);
+    // Reads link the site's ends where differences are never further apart than a read is long.
+    REQUIRE(fit(strands, 5'000, 23'000, "").linked);
+    REQUIRE(!fit(strands, 5'000, 27'000, "").linked);
+    REQUIRE(!fit({first, first}, 5'000, 23'000, "").linked);
+    // Where the strands are alike for 12 kb, reads still run through each base there, but none has
+    // a difference on either side.
+    const string apart = second;
+    second = second.substr(0, 8'000) + first.substr(8'000, 12'000) + second.substr(20'000);
+    const PairFit alike = [&]() {
+        array<RealignedReads, 2> reads;
+        const array<string, 2> alleles{first, second};
+        for (int a = 0; a < 2; ++a) {
+            reads[a].length = alleles[a].size();
+            reads[a].site_from = 5'000;
+            reads[a].site_to = 23'000;
+            for (size_t k = 0; k < 20; ++k) {
+                const size_t at = (k / 2) * 2'000;
+                reads[a].by_read.emplace(std::to_string(k), aligned(alleles[a], alleles[k % 2].substr(at, 10'000),
+                                                                    at, k % 4 < 2));
+            }
+        }
+        return pair_fit({&reads[0], &reads[1]}, [](const string&) { return true; });
+    }();
+    REQUIRE(alike.unspanned == 0);
+    REQUIRE(alike.unexplained == 0);
+    REQUIRE(!alike.linked);
+}
+
+TEST_CASE("A pair of alleles is replaced only where the reads find it at fault and another less so",
+          "[allele_realign]") {
+    // The places that neither allele explains, the bases no read runs through, and the score.
+    auto pair = [](size_t unexplained, size_t unspanned, int64_t score) {
+        return PairFit{.unexplained = unexplained, .unspanned = unspanned, .score = score};
+    };
+    // One without a fault stays, whatever the other's score.
+    REQUIRE(!better_pair(pair(0, 30'357, 1'871'194), pair(0, 0, 1'853'949)));
+    REQUIRE(!better_pair(pair(0, 0, 5'000'000), pair(10, 0, 1'000'000)));
+    // Half of one fault and no more of the other is better, where the reads fit it about as well.
+    REQUIRE(better_pair(pair(80, 0, 995), pair(447, 0, 1'000)));
+    REQUIRE(better_pair(pair(0, 12'556, 1'000), pair(2, 108'013, 1'000)));
+    REQUIRE(!better_pair(pair(80, 0, 800), pair(447, 0, 1'000)));
+    REQUIRE(!better_pair(pair(300, 0, 1'005), pair(447, 0, 1'000)));
+    // Less of one and more of the other is not, nor is a tie, but for a clear difference in fit.
+    REQUIRE(!better_pair(pair(14, 10'044, 1'020), pair(146, 0, 1'000)));
+    REQUIRE(!better_pair(pair(0, 12'382, 1'001), pair(0, 12'382, 1'000)));
+    REQUIRE(better_pair(pair(1'009, 9'112'604, 3'000), pair(2'313, 32'497, 1'000)));
 }
 
 }

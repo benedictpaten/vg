@@ -157,7 +157,7 @@ struct UnitPaths {
  * - An overlap that the assembler does not give, found by aligning the unitigs' ends, costs what
  *   one that it gives would, its differences, and 1. It is as long as the shortest that the
  *   assembler gives for each end, but for `UnitPathOptions::end_slack`, as copies of a repeat have
- *   ends that overlap by less; and no longer than two `UnitPathOptions::tip`, which are aligned.
+ *   ends that overlap by less. There is none where the assembler gives neither end any.
  * - A bridge, where a contig holds the end of a unitig and, further on, the start of the next, costs
  *   the same for its overlap, or for its gap as an overlap of less than nothing, the differences of
  *   the two ends to the contig, and 1. The contig's bases go in the gap. There is none between

@@ -103,7 +103,20 @@ struct PairFit {
     size_t unspanned = 0;
     /// The sum over the reads of the score of each one's better alignment, 0 for one with none.
     int64_t score = 0;
+    /// Whether reads link the two flanks along either allele: some `LINKING_READS` have each of the
+    /// site's bases between two of the read's own that this allele has and the other lacks. Reads
+    /// that run through where the alleles are alike fit both, and do not say how the strands go on.
+    bool linked = false;
+
+    /// Return whether the reads find either of the first two at fault.
+    bool flawed() const;
 };
+
+/// Return whether `other` is to be taken in place of `pair`, as the reads of both have it. A pair
+/// that the reads find no fault with is never replaced. One that they do is where the other has no
+/// more of either fault and half as much or less of one, and the reads do not fit it worse by
+/// `FIT_MARGIN`; or where they fit it better by that.
+bool better_pair(const PairFit& other, const PairFit& pair);
 
 /**
  * Return what the reads say of a pair of alleles.
@@ -116,14 +129,24 @@ struct PairFit {
  * bases are joined that are not next to each other in the sample, no read runs through the join.
  *
  * @param by_allele Each strand's reads aligned to its allele with flanks.
- * @param counted Return whether a read of this name is the site's own. One of another copy of the
- * site's sequence is not like either allele.
+ * @param counted Return whether the record of the read of this name is on the site. One that is
+ * only near it may be of another copy of its sequence, which is not like either allele. A read
+ * that is not counted still runs through bases.
  */
 PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
                  const function<bool(const string&)>& counted);
 
 /// See `PairFit` and `pair_fit`.
 constexpr size_t UNEXPLAINED_WINDOW = 50'000;
+/// The most such places without a fault. Right pairs have 3 or fewer nearly everywhere, from what
+/// the assembler gets wrong. A stretch with one haplotype twice has one at each difference between
+/// the haplotypes.
+constexpr size_t MOST_UNEXPLAINED = 10;
+/// The share of the score by which reads fit one pair better than another that says so. Pairs that
+/// are alike but for a stretch differ by up to 0.03.
+constexpr double FIT_MARGIN = 0.1;
+/// The least reads that link one place to another, as one may be chimeric.
+constexpr size_t LINKING_READS = 2;
 constexpr size_t UNEXPLAINED_READS = 4;
 constexpr double UNEXPLAINED_SHARE = 0.3;
 constexpr size_t THROUGH_MARGIN = 2'000;

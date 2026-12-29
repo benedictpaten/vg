@@ -285,6 +285,83 @@ Realigned realign_reads(const vector<string>& alleles, const vector<Alignment>& 
     return out;
 }
 
+bool PairFit::flawed() const {
+    return unexplained > MOST_UNEXPLAINED || unspanned > 0;
+}
+
+bool better_pair(const PairFit& other, const PairFit& pair) {
+    if (!pair.flawed()) {
+        return false;
+    }
+    const double margin = FIT_MARGIN * (double)std::max(other.score, pair.score);
+    if ((double)(other.score - pair.score) > margin) {
+        return true;
+    }
+    return other.unexplained <= std::max(pair.unexplained, MOST_UNEXPLAINED)
+           && other.unspanned <= pair.unspanned
+           && ((pair.unexplained > MOST_UNEXPLAINED && 2 * other.unexplained <= pair.unexplained)
+               || (pair.unspanned > 0 && 2 * other.unspanned <= pair.unspanned))
+           && (double)(pair.score - other.score) <= margin;
+}
+
+/// Call `each` with each stretch of a read that its alignment puts on an allele, in the order of the
+/// alignment: where the stretch starts on the read and, forwards, on the allele of `length` bases,
+/// its bases on each, and the edit.
+static void for_each_edit(const Alignment& read, size_t length,
+                          const function<void(size_t, size_t, bool, const Edit&)>& each) {
+    size_t on_read = 0;
+    for (const Mapping& mapping : read.path().mapping()) {
+        const Position& position = mapping.position();
+        const size_t begins = (size_t)(position.node_id() - 1) * RealignedReads::node_length;
+        const size_t ends = std::min(begins + RealignedReads::node_length, length);
+        size_t offset = position.offset();
+        for (const Edit& edit : mapping.edit()) {
+            const size_t from = edit.from_length();
+            each(on_read, position.is_reverse() ? ends - offset - from : begins + offset,
+                 position.is_reverse(), edit);
+            offset += from;
+            on_read += edit.to_length();
+        }
+    }
+}
+
+/// Return the bases of an allele of `length` bases from the first to the last of those of `read`
+/// that `own`, its alignment to it, matches and `other`, that to the other allele, does not: that
+/// one has no base there, or another, or lacks the allele's next. Return nothing where there are
+/// none.
+static optional<pair<size_t, size_t>> told_apart(const Alignment& own, const Alignment& other,
+                                                 size_t length, size_t other_length) {
+    constexpr size_t nowhere = std::numeric_limits<size_t>::max();
+    // Each read base's place on the allele it matches there, and whether the alignment passes over
+    // bases of the allele just before it.
+    auto matches = [&](const Alignment& read, size_t bases) {
+        pair<vector<size_t>, vector<bool>> found(vector<size_t>(own.sequence().size(), nowhere),
+                                                 vector<bool>(own.sequence().size(), false));
+        for_each_edit(read, bases, [&](size_t on_read, size_t at, bool reverse, const Edit& edit) {
+            if (edit.to_length() == 0) {
+                if (on_read < found.second.size()) {
+                    found.second[on_read] = true;
+                }
+            } else if (edit.from_length() == edit.to_length() && edit.sequence().empty()) {
+                for (size_t i = 0; i < (size_t)edit.to_length() && on_read + i < found.first.size(); ++i) {
+                    found.first[on_read + i] = reverse ? at + edit.from_length() - 1 - i : at + i;
+                }
+            }
+        });
+        return found;
+    };
+    const auto [place, passes] = matches(own, length);
+    const auto [elsewhere, passes_there] = matches(other, other_length);
+    optional<pair<size_t, size_t>> span;
+    for (size_t i = 0; i < place.size(); ++i) {
+        if (place[i] != nowhere && (elsewhere[i] == nowhere || (passes_there[i] && !passes[i]))) {
+            span = span ? pair(std::min(span->first, place[i]), std::max(span->second, place[i] + 1))
+                        : pair(place[i], place[i] + 1);
+        }
+    }
+    return span;
+}
+
 PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
                  const function<bool(const string&)>& counted) {
     PairFit fit;
@@ -297,10 +374,13 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
         unordered_map<size_t, uint32_t> unlike;
         // The reads that run through each base, in the same way.
         vector<int32_t> through(own.length + 1, 0);
+        // Those with it between two of their bases that only this allele has.
+        vector<int32_t> linking(own.length + 1, 0);
         for (const auto& [name, read] : own.by_read) {
-            if (read.path().mapping_size() == 0 || !counted(name)) {
+            if (read.path().mapping_size() == 0) {
                 continue;
             }
+            const bool on_site = counted(name);
             const auto there = other.by_read.find(name);
             const int64_t elsewhere = there == other.by_read.end()
                                               || there->second.path().mapping_size() == 0
@@ -309,7 +389,7 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
                 continue;
             }
             // A read that fits both alike is counted once.
-            fit.score += elsewhere == read.score() && strand == 1 ? 0 : read.score();
+            fit.score += !on_site || (elsewhere == read.score() && strand == 1) ? 0 : read.score();
             size_t aligned = 0;
             for (const Mapping& mapping : read.path().mapping()) {
                 for (const Edit& edit : mapping.edit()) {
@@ -319,7 +399,14 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
             if ((double)aligned < UNEXPLAINED_ALIGNED * (double)read.sequence().size()) {
                 continue;
             }
-            const bool placed = read.mapping_quality() >= UNEXPLAINED_MAPQ;
+            const bool placed = on_site && read.mapping_quality() >= UNEXPLAINED_MAPQ;
+            if (elsewhere < read.score()) {
+                if (const auto span = told_apart(read, elsewhere > 0 ? there->second : Alignment(),
+                                                 own.length, other.length)) {
+                    ++linking[span->first];
+                    --linking[span->second];
+                }
+            }
             size_t first = own.length, last = 0;
             for (const Mapping& mapping : read.path().mapping()) {
                 const Position& position = mapping.position();
@@ -359,6 +446,10 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
         }
         std::partial_sum(across.begin(), across.end(), across.begin());
         std::partial_sum(through.begin(), through.end(), through.begin());
+        std::partial_sum(linking.begin(), linking.end(), linking.begin());
+        fit.linked = fit.linked || (own.site_from < own.site_to
+                                    && std::all_of(linking.begin() + own.site_from, linking.begin() + own.site_to,
+                                                   [](int32_t reads) { return reads >= (int32_t)LINKING_READS; }));
         for (size_t at = std::max(own.site_from, THROUGH_MARGIN);
              at < own.site_to && at + THROUGH_MARGIN < own.length; ++at) {
             fit.unspanned += through[at] == 0;
