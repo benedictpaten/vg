@@ -292,7 +292,8 @@ private:
     /// to the other's and the flanks on one side fit either as well.
     void keep_strands(array<Path, 2>& paths) const;
 
-    /// Return how many times the two paths meet where they could change tails and be as good.
+    /// Return how many times the two paths meet where they could change tails and be as good, and how
+    /// many stretches between two places where they meet they could exchange.
     size_t open_meetings(const array<Path, 2>& paths) const;
 
     /// Change the two paths' tails where they meet, for as long as that is better.
@@ -1102,6 +1103,9 @@ void UnitTracer::keep_strands(array<Path, 2>& paths) const {
 size_t UnitTracer::open_meetings(const array<Path, 2>& paths) const {
     const array<vector<size_t>, 2> passed{paths[0].unitigs(), paths[1].unitigs()};
     size_t open = 0;
+    // The last such stretch before this one on both paths. What is between the two can change places
+    // whatever the flanks are.
+    optional<pair<size_t, size_t>> before;
     for (size_t i = 1; i < passed[0].size(); ++i) {
         for (size_t j = 1; j < passed[1].size(); ++j) {
             // Once for each stretch that both take, where they come to it from different unitigs and
@@ -1109,6 +1113,8 @@ size_t UnitTracer::open_meetings(const array<Path, 2>& paths) const {
             if (passed[0][i] != passed[1][j] || passed[0][i - 1] == passed[1][j - 1]) {
                 continue;
             }
+            open += before && j > before->second;
+            before = {i, j};
             const auto [last, other_last] = std::ranges::mismatch(
                 passed[0] | std::views::drop(i), passed[1] | std::views::drop(j));
             if (last == passed[0].end() && other_last == passed[1].end()) {

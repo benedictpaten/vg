@@ -166,6 +166,29 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         REQUIRE((known.open_phase == 0 && known.open_order == 0 && known.open_unitigs == 0));
         REQUIRE((known.alleles[0]->one_piece && known.alleles[1]->one_piece));
     }
+    SECTION("What is between two stretches that both strands take is open though the flanks are known") {
+        // Both have the same 12 kb at two places, each a unitig of its own that both strands pass.
+        array<string, 2> meeting = strands;
+        const string first = strands[0].substr(50'000, 12'000), second = strands[0].substr(100'000, 12'000);
+        for (string& strand : meeting) {
+            strand.replace(50'000, first.size(), first);
+            strand.replace(100'000, second.size(), second);
+        }
+        vector<NamedBases> unitigs{{"p", first}, {"q", second}};
+        vector<UnitigLink> links;
+        for (int strand = 0; strand < 2; ++strand) {
+            const string name = std::to_string(strand);
+            unitigs.insert(unitigs.end(), {{"a" + name, meeting[strand].substr(0, 56'000)},
+                                           {"b" + name, meeting[strand].substr(56'000, 50'000)},
+                                           {"c" + name, meeting[strand].substr(106'000)}});
+            links.insert(links.end(), {{"a" + name, false, "p", false, 6'000}, {"p", false, "b" + name, false, 6'000},
+                                       {"b" + name, false, "q", false, 6'000}, {"q", false, "c" + name, false, 6'000}});
+        }
+        const UnitPaths paths = trace(unitigs, {}, links);
+        REQUIRE(paths.declined.empty());
+        REQUIRE(paths.open_phase == 1);
+        REQUIRE((!paths.alleles[0]->one_piece && !paths.alleles[1]->one_piece));
+    }
     SECTION("Unitigs that the assembler links are one path") {
         const UnitPaths paths = trace({{"a", strands[1]}, {"b", strands[0].substr(0, 75'000)},
                                        {"c", strands[0].substr(65'000)}}, {},

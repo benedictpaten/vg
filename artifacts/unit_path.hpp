@@ -142,7 +142,8 @@ struct UnitPaths {
     /// pair is open so.
     ///
     /// The strands can change tails: where both take the same unitigs, or where each of two unitigs
-    /// can go on to either of two others. The alleles have the same sequence then, and which strand
+    /// can go on to either of two others. Or they can exchange what is between two stretches that both
+    /// take, which no flank says anything of. The alleles have the same sequence then, and which strand
     /// goes on which way is not known.
     size_t open_phase = 0;
     /// The same unitigs can be joined in another order than that.
