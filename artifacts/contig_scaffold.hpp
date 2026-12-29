@@ -81,6 +81,8 @@ struct ScaffoldedAllele {
     /// the bounds; not a number where there are none.
     double span_in_allele = 0;
     double allele_in_span = 0;
+    /// Of a path through the contig graph, whether it is one piece (`AlleleProposal::one_piece`).
+    bool one_piece = false;
 };
 
 /// A site bound moved: the pair it moved to, and the strand that asked for the move.

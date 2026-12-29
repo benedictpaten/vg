@@ -151,6 +151,8 @@ struct Step {
     double cost = 0.0;
     /// The bases at the start of the second that the first has too.
     size_t overlap = 0;
+    /// Whether the assembler links the two.
+    bool linked = false;
     /// The contig that gives the bases between the two, oriented, and the stretch of it; or none
     /// where they overlap.
     optional<size_t> contig;
@@ -437,6 +439,7 @@ void UnitTracer::find_steps() {
             Step& step = between[{x, y}];
             step.from = x;
             step.to = y;
+            step.linked = true;
             step.overlap = std::max(step.overlap, link.overlap);
             longest[x] = std::max(longest[x], step.overlap);
         }
@@ -1330,6 +1333,13 @@ UnitPaths UnitTracer::run() {
     best.one_path = paths[0].unitigs() == paths[1].unitigs();
     if (options.gaps) {
         return best;
+    }
+    for (int strand = 0; strand < 2; ++strand) {
+        const Path& path = paths[strand];
+        best.alleles[strand]->one_piece =
+            !at_end(0) && !at_end(1) && !path.start->contig && !path.stop->contig
+            && std::ranges::all_of(path.steps, &Step::linked)
+            && std::ranges::none_of(path.unitigs(), [&](size_t x) { return flow.unitigs[x / 2] > 1; });
     }
     if (best.one_path && !other_than(flow)) {
         best.alleles = {};

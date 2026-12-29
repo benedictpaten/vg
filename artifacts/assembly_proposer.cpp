@@ -4024,6 +4024,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
         proposals.push_back(AlleleProposal{.record_key = record_key, .strand = strand,
                                            .allele = std::move(alleles[strand]),
                                            .assembled = true, .fill = std::move(fill),
+                                           .one_piece = scaffolded[strand]->one_piece,
                                            .walk = both[strand]->walk,
                                            .edits = std::move(placements[strand]->edits)});
     }
@@ -4054,6 +4055,10 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
             }
             if (aligned) {
                 const PairFit fit = fit_of(by_paths);
+                for (AlleleProposal& proposal : proposals) {
+                    proposal.one_piece = proposal.one_piece && fit.unspanned == 0
+                                         && fit.unexplained <= most_unexplained;
+                }
                 std::ostringstream line;
                 line << "[vg call] assembly unit " << unit_name << " site " << label << ": the reads"
                      << " agree on what neither path's allele has at " << fit.unexplained

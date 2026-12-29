@@ -131,6 +131,7 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         REQUIRE(paths.declined.empty());
         REQUIRE(right_alleles(paths));
         REQUIRE(paths.alleles[0]->contigs == vector<string>{"b+", "c+"});
+        REQUIRE((paths.alleles[0]->one_piece && paths.alleles[1]->one_piece));
     }
     SECTION("Unitigs whose ends overlap are one path without a link") {
         const vector<NamedBases> unitigs{{"a", strands[1]}, {"b", strands[0].substr(0, 75'000)},
@@ -144,6 +145,8 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         REQUIRE(paths.alleles[0]->contigs == vector<string>{"b+", "c+"});
         REQUIRE(right_alleles(paths));
         REQUIRE(paths.worst == Approx(2.0));
+        // No read is known to link the two.
+        REQUIRE((!paths.alleles[0]->one_piece && paths.alleles[1]->one_piece));
         // Where by half as much again, that c is not linked says that it is not next.
         const string far = strands[0].substr(60'000, 15'000) + sequences.make(20'000);
         const UnitPaths apart = trace({unitigs[0], unitigs[1], unitigs[2], {"e", far}}, {},
@@ -156,6 +159,7 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         REQUIRE(paths.declined.empty());
         REQUIRE(right_alleles(paths));
         REQUIRE(paths.alleles[0]->contigs == vector<string>{"b+", "h+", "c+"});
+        REQUIRE(!paths.alleles[0]->one_piece);
         // Each stretch of the allele is where its source has it.
         size_t at = 0;
         for (const ScaffoldInterval& stretch : paths.alleles[0]->provenance) {
@@ -172,6 +176,7 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         REQUIRE(start.declined.empty());
         REQUIRE(right_alleles(start));
         REQUIRE(start.alleles[0]->contigs == vector<string>{"h+", "b+"});
+        REQUIRE(!start.alleles[0]->one_piece);
         const UnitPaths stop = trace({{"a", strands[1]}, {"c", strands[0].substr(0, 110'000)}},
                                      {{"h", strands[0].substr(60'000)}});
         REQUIRE(stop.declined.empty());
@@ -203,6 +208,8 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         REQUIRE(paths.alleles[0]->contigs == vector<string>{"a0+", "s+", "b0-"});
         REQUIRE(paths.alleles[0]->bases == joined(0, 0));
         REQUIRE(paths.alleles[1]->bases == joined(1, 1));
+        // Either way of going on being right, no read links what is before to what is after.
+        REQUIRE((!paths.alleles[0]->one_piece && !paths.alleles[1]->one_piece));
         REQUIRE(paths.unused < 0.001);
     }
     SECTION("A copy of a repeat that reads were laid out from is not passed by") {
