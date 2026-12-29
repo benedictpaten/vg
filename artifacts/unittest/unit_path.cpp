@@ -138,19 +138,19 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
                                          {"c", strands[0].substr(65'000)}, {"d", strands[0].substr(69'000, 20'000)}};
         REQUIRE(trace(unitigs).alleles[0]->contigs == vector<string>{"b+", "c+"});
         // Where the end of b is linked to another unitig by more, the link to c lacks the reads that
-        // start in the 2 kb by which its overlap is shorter: one of them.
-        const string on = strands[0].substr(63'000, 12'000) + sequences.make(20'000);
+        // start in the 1 kb by which its overlap is shorter: half of one.
+        const string on = strands[0].substr(64'000, 11'000) + sequences.make(20'000);
         const UnitPaths paths = trace({unitigs[0], unitigs[1], unitigs[2], {"e", on}}, {},
-                                      {{"b", false, "e", false, 12'000}});
+                                      {{"b", false, "e", false, 11'000}});
         REQUIRE(paths.alleles[0]->contigs == vector<string>{"b+", "c+"});
         REQUIRE(right_alleles(paths));
-        REQUIRE(paths.worst == Approx(2.0));
+        REQUIRE(paths.worst == Approx(1.5));
         // No read is known to link the two.
         REQUIRE((!paths.alleles[0]->one_piece && paths.alleles[1]->one_piece));
-        // Where by half as much again, that c is not linked says that it is not next.
-        const string far = strands[0].substr(60'000, 15'000) + sequences.make(20'000);
+        // Where by more than an alignment's ends may lack, that c is not linked says that it is not next.
+        const string far = strands[0].substr(62'000, 13'000) + sequences.make(20'000);
         const UnitPaths apart = trace({unitigs[0], unitigs[1], unitigs[2], {"e", far}}, {},
-                                      {{"b", false, "e", false, 15'000}});
+                                      {{"b", false, "e", false, 13'000}});
         REQUIRE((apart.one_path || !apart.declined.empty()));
     }
     SECTION("A contig gives the bases between two unitigs") {

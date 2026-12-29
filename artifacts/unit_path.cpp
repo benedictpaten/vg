@@ -395,6 +395,8 @@ private:
     vector<double> own;
     /// The longest overlap of each oriented unitig's end.
     vector<size_t> longest;
+    /// The shortest of its links, or 0 where it has none.
+    vector<size_t> shortest;
     /// Where a unitig ends (0), or starts (1), on each contig: the place, the bases of the unitig
     /// beyond it, the differences, and the unitig.
     vector<array<vector<tuple<size_t, size_t, size_t, size_t>>, 2>> on_contigs;
@@ -407,7 +409,7 @@ UnitTracer::UnitTracer(const UnitigGraph& graph, const vector<NamedBases>& conti
                        const UnitPathOptions& options)
     : unitigs(both_ways(graph.unitigs)), contigs(both_ways(contigs)), guides(guides), align(align),
       options(options), links(graph.links), reads(graph.reads), read_starts(graph.read_starts),
-      longest(unitigs.size(), 0), in_flanks(graph.unitigs.size()) {
+      longest(unitigs.size(), 0), shortest(unitigs.size(), 0), in_flanks(graph.unitigs.size()) {
 }
 
 vector<NamedBases> UnitTracer::both_ways(const vector<NamedBases>& sequences) {
@@ -448,6 +450,10 @@ void UnitTracer::find_steps() {
     auto passed_over = [&](size_t x, size_t y, double overlap) {
         return read_starts * std::max(0.0, (double)std::max(longest[x], longest[flip(y)]) - overlap);
     };
+    for (const auto& [ends, step] : between) {
+        size_t& least = shortest[step.from];
+        least = least == 0 ? step.overlap : std::min(least, step.overlap);
+    }
     for (auto& [ends, step] : between) {
         step.cost = passed_over(step.from, step.to, (double)step.overlap);
     }
@@ -523,18 +529,18 @@ void UnitTracer::find_steps() {
     }
     for (const auto& [ends, overlaps] : ends_on) {
         // Overlaps that the assembler gives no link for, not so long that the two ends' alignments
-        // leave some of one out, nor much shorter than those it does give, as reads link the longest.
+        // leave some of one out, nor shorter than any that it does give for either end.
         const auto& [x, y] = ends;
         const auto back = ends_on.find({flip(y), flip(x)});
         if (back == ends_on.end()) {
             continue;
         }
-        const double least = options.near_longest * (double)std::max(longest[x], longest[flip(y)]);
+        const size_t least = std::max(shortest[x], shortest[flip(y)]);
         const size_t most = std::min({2 * options.tip, unitigs[x].second.size() - 1,
                                       unitigs[y].second.size() - 1});
         for (const auto& [overlap, differences] : overlaps) {
             for (const auto& [other, other_differences] : back->second) {
-                if ((double)overlap < least || overlap > most
+                if (overlap + options.end_slack < least || overlap > most
                     || std::max(overlap, other) - std::min(overlap, other) > options.end_slack) {
                     continue;
                 }
