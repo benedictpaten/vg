@@ -402,6 +402,11 @@ private:
     vector<array<vector<tuple<size_t, size_t, size_t, size_t>>, 2>> on_contigs;
     /// Each strand's fits of its flank before the unit and of that after it.
     array<array<vector<FlankFit>, 2>, 2> fits;
+    /// What it costs `strand` to have the unitig of `end` at its flank on `side`.
+    double fit_cost(int strand, int side, const FlankFit* end) const {
+        const auto own = std::ranges::find(fits[strand][side], end->unitig, &FlankFit::unitig);
+        return own == fits[strand][side].end() ? numeric_limits<double>::infinity() : own->cost;
+    }
 };
 
 UnitTracer::UnitTracer(const UnitigGraph& graph, const vector<NamedBases>& contigs,
@@ -1054,13 +1059,9 @@ void UnitTracer::change_tails(array<Path, 2>& paths) const {
         std::swap(other[0].stop, other[1].stop);
         return other;
     };
-    auto stop_cost = [&](int strand, const FlankFit* stop) {
-        const auto own = std::ranges::find(fits[strand][1], stop->unitig, &FlankFit::unitig);
-        return own == fits[strand][1].end() ? numeric_limits<double>::infinity() : own->cost;
-    };
     auto worth = [&](const array<Path, 2>& two) {
         return pair(repeated(two[0]) + repeated(two[1]),
-                    stop_cost(0, two[0].stop) + stop_cost(1, two[1].stop));
+                    fit_cost(0, 1, two[0].stop) + fit_cost(1, 1, two[1].stop));
     };
     for (bool better = true; better;) {
         better = false;
@@ -1340,10 +1341,18 @@ UnitPaths UnitTracer::run() {
     if (options.gaps) {
         return best;
     }
+    // Whether each path has the ends of its own strand's flanks, rather than of the other's.
+    bool own_flanks = true;
+    for (int side = 0; side < 2; ++side) {
+        const array<const FlankFit*, 2> ends{side == 0 ? &*paths[0].start : &*paths[0].stop,
+                                             side == 0 ? &*paths[1].start : &*paths[1].stop};
+        own_flanks = own_flanks && ends[0]->cost + ends[1]->cost + EVEN
+                                       < fit_cost(0, side, ends[1]) + fit_cost(1, side, ends[0]);
+    }
     for (int strand = 0; strand < 2; ++strand) {
         const Path& path = paths[strand];
         best.alleles[strand]->one_piece =
-            !at_end(0) && !at_end(1) && !path.start->contig && !path.stop->contig
+            own_flanks && !at_end(0) && !at_end(1) && !path.start->contig && !path.stop->contig
             && std::ranges::all_of(path.steps, &Step::linked)
             && std::ranges::none_of(path.unitigs(), [&](size_t x) { return flow.unitigs[x / 2] > 1; });
     }

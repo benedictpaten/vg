@@ -246,6 +246,16 @@ struct MosaicCounters {
     /// Nodes that a strand's edit sites change where no row could say so: the strand's walk
     /// does not visit the node, or visits it inside a top-level snarl.
     std::atomic<size_t> node_changes_unwritten{0};
+    /// Strands of top-level sites whose place on the called paths was compared with their `PS`.
+    std::atomic<size_t> path_sites{0};
+    /// Of those, the ones inside the walk of another site, whose alleles are the path's there,
+    /// and of these the ones whose `PS` is not that of the path there.
+    std::atomic<size_t> path_sites_covered{0};
+    std::atomic<size_t> path_sites_covered_apart{0};
+    /// Of those, the ones on a called path of another `PS`.
+    std::atomic<size_t> path_sites_apart{0};
+    /// Strands of top-level sites the strand's walk does not cross from start to end.
+    std::atomic<size_t> path_sites_not_crossed{0};
 };
 
 /**
@@ -268,14 +278,12 @@ public:
     /// strand's walk, once `write` has run with `MosaicParams::called_paths`.
     ///
     /// A strand's walk is cut into stretches where the `PS` of its top-level sites changes, and
-    /// around a top-level site whose record has no phase, or which has one copy, on strand 1.
-    /// Two stretches cut at a site share the visit of its start bound node; the stretch before
-    /// an unphased site ends at its start bound and the next one starts at its end bound.
+    /// around a top-level site which has one copy, on strand 1. Two stretches cut where the `PS`
+    /// changes share the visit of the site's start bound node, so no base is left out. A
+    /// heterozygous site whose record has no phase does not cut the walk: it keeps the `PS` of the
+    /// sites around it, and the strands take its alleles in an arbitrary order.
     /// Stretches of one strand have different phase blocks (see `CalledPath::phase_block`).
     vector<CalledPath>& called_paths() { return paths; }
-
-    /// The records whose genotypes are not phased, for `called_paths`.
-    std::unordered_set<size_t>& unphased_records() { return unphased; }
 
     /// What each strand carries at each top-level site, which an exact mosaic's `A` rows are
     /// written from.
@@ -297,7 +305,6 @@ private:
     MosaicCounters counters;
     StrandAlleles alleles;
     vector<CalledPath> paths;
-    std::unordered_set<size_t> unphased;
 };
 
 }

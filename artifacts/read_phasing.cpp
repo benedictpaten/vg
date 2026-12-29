@@ -7,7 +7,9 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <span>
 #include <unordered_map>
+#include <utility>
 
 namespace vg {
 
@@ -1163,6 +1165,83 @@ unordered_set<size_t> read_phase_flips(vector<PhaseSite>& sites, const ReadPhasi
         }
     }
     return flips;
+}
+
+/// Return whether a read links one of the last `reach` of the chain sites `before` to one of the
+/// first `reach` chain sites of `sites` from site `t` on, in its phase set.
+static bool read_links_across(const vector<PhaseSite>& sites, std::span<const size_t> before,
+                              size_t t, size_t reach) {
+    before = before.last(min(reach, before.size()));
+    for (size_t u = t, taken = 0;
+         u < sites.size() && taken < reach && sites[u].phase_set == sites[t].phase_set; ++u) {
+        if (sites[u].chain_state != PhaseSite::ON_CHAIN) {
+            continue;
+        }
+        ++taken;
+        for (const size_t b : before) {
+            if (phase_link(sites[b], sites[u], 0.0) != 0.0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+unordered_map<size_t, vector<size_t>> phase_set_starts(
+    const vector<PhaseSite>& sites, const std::function<size_t(const PhaseSite&)>& placed,
+    size_t reach) {
+    unordered_map<size_t, vector<size_t>> starts;
+    // The chain sites of the current phase set, as divided so far.
+    vector<size_t> chain;
+    // Whether the last place in `chain` is an assembled site whose ends only their fit to the
+    // flanks pairs, given that the chain goes on at site `t`.
+    auto ends_unpaired = [&](size_t t) {
+        size_t first = chain.size();
+        bool unlinked = false;
+        for (; first > 0 && placed(sites[chain[first - 1]]) == placed(sites[chain.back()]); --first) {
+            const PhaseSite& site = sites[chain[first - 1]];
+            unlinked = unlinked || (site.assembled && !site.assembly_links_flanks);
+        }
+        // With no chain site before it, the site is phased with what follows alone.
+        return unlinked && first > 0
+               && !read_links_across(sites, std::span(chain).first(first), t, reach);
+    };
+    // The last chain site, and the run the current phase set's phase is relative to.
+    size_t last = sites.size();
+    size_t run = NO_RUN;
+    for (size_t t = 0; t < sites.size(); ++t) {
+        const PhaseSite& site = sites[t];
+        if (site.chain_state != PhaseSite::ON_CHAIN) {
+            continue;
+        }
+        const size_t before = std::exchange(last, t);
+        if (before == sites.size() || sites[before].phase_set != site.phase_set) {
+            run = site.run;
+            chain.assign(1, t);
+            continue;
+        }
+        if (placed(site) <= placed(sites[before]) || (site.run == run && !ends_unpaired(t))) {
+            chain.push_back(t);
+            continue;
+        }
+        // Start at site t, or at an earlier site after the last chain site if that leaves fewer
+        // sites apart from their run: moving back past a site of this run gains it, and past one
+        // of the run before loses it.
+        size_t start = placed(site);
+        int best = 0;
+        int gained = 0;
+        for (size_t i = t; i-- > before + 1 && placed(sites[i]) > placed(sites[before]);) {
+            gained += sites[i].run == site.run ? 1 : sites[i].run == run ? -1 : 0;
+            if (gained > best) {
+                best = gained;
+                start = placed(sites[i]);
+            }
+        }
+        starts[site.phase_set].push_back(start);
+        run = site.run;
+        chain.assign(1, t);
+    }
+    return starts;
 }
 
 }

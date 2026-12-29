@@ -311,7 +311,7 @@ static const vector<pair<string, vector<PresetSetting>>> PRESETS = {
               {"insertion-nats", "-1.8"}, {"hp-prior", "0"}, {"linkage-weight", "1"},
               {"off-panel-indels", "7,0.25,5"}}},
     {"illumina", {{"read-phasing", nullptr}, {"regenotype", nullptr}, {"linkage-prior", "2"},
-                  {"sv-prior", "4"}}},
+                  {"sv-prior", "4"}, {"phase-panel-join", nullptr}}},
 };
 
 /// Return the settings of each preset for the --preset help, wrapped at the description column of
@@ -557,9 +557,13 @@ void help_call(char** argv) {
          << "                            [9.5, or 8.5 under --optimal-pairing]" << endl
          << "      --phase-break N       break the phase chain where the reads linking two" << endl
          << "                            neighbouring sites give under N log10 units of" << endl
-         << "                            evidence [20]" << endl
+         << "                            evidence [10]" << endl
          << "      --phase-relink N      sites of the chain used on each side of a break to" << endl
          << "                            decide how to rejoin it [10]" << endl
+         << "      --phase-panel-join    keep one phase set, in the haplotypes' phase, across" << endl
+         << "                            gaps no read links; by default a new phase set, and" << endl
+         << "                            a new path of --graph-out, starts there" << endl
+         << "      --no-phase-panel-join start them there on --preset illumina too" << endl
          << "      --phase-hang N        sites of the chain used to phase a site outside" << endl
          << "                            it: the nearest N/2+1 on each side [4]" << endl
          << "      --phase-prior N       weight, in log10 units, of the haplotypes' phase" << endl
@@ -851,6 +855,8 @@ constexpr int OPT_BASE_COVERAGE = 1142;
 constexpr int OPT_ASSEMBLE_CHAIN_PREDECESSORS = 1143;
 constexpr int OPT_ASSEMBLE_NO_REALIGN = 1144;
 constexpr int OPT_ASSEMBLE_BUILDER = 1162;
+constexpr int OPT_PHASE_PANEL_JOIN = 1163;
+constexpr int OPT_NO_PHASE_PANEL_JOIN = 1164;
 // Not in the help: for comparing read selection only.
 constexpr int OPT_ASSEMBLE_WALK_READS = 1145;
 // Not in the help: for comparing the scaffolder's rules only.
@@ -955,6 +961,8 @@ static map<string, OptionGroup> call_option_groups() {
             {"phase-min-q", required_argument, nullptr, OPT_PHASE_MIN_Q},
             {"phase-break", required_argument, nullptr, OPT_PHASE_BREAK},
             {"phase-relink", required_argument, nullptr, OPT_PHASE_RELINK},
+            {"phase-panel-join", no_argument, nullptr, OPT_PHASE_PANEL_JOIN},
+            {"no-phase-panel-join", no_argument, nullptr, OPT_NO_PHASE_PANEL_JOIN},
             {"phase-hang", required_argument, nullptr, OPT_PHASE_HANG},
             {"phase-prior", required_argument, nullptr, OPT_PHASE_PRIOR},
             {"phase-cap", required_argument, nullptr, OPT_PHASE_CAP},
@@ -1422,6 +1430,12 @@ static void apply_call_option(CallOptions& opts, int c, const char* optarg,
         break;
     case OPT_PHASE_BREAK:
         opts.read_phasing_params.break_threshold = parse<double>(optarg);
+        break;
+    case OPT_PHASE_PANEL_JOIN:
+        opts.read_phasing_params.panel_join = true;
+        break;
+    case OPT_NO_PHASE_PANEL_JOIN:
+        opts.read_phasing_params.panel_join = false;
         break;
     case OPT_PHASE_RELINK:
         opts.read_phasing_params.relink = parse<size_t>(optarg);

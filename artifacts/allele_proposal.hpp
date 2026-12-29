@@ -41,12 +41,14 @@ struct AlleleProposal {
     /// Of an assembled allele, where it keeps the bases the strand was called as because no
     /// contig is placed there.
     AlleleFill fill;
-    /// Whether reads link the flank before the site to the one after it along an assembled allele:
-    /// it is a path through the contig graph that holds an end of each flank, whose every step is an
-    /// overlap that the assembler found between reads, and that shares no unitig with the other
-    /// strand's; and, where the reads were aligned to it, some run through each of its bases. The
-    /// reads of a unitig that both strands have do not say which of them goes on as which.
-    bool one_piece = false;
+    /// Whether reads link the flank before the site to the one after it along the assembled alleles
+    /// of both strands, of which only one may be proposed, as the other is what is called: each is
+    /// a path through the contig graph that holds an end of each flank of its strand, and fits them
+    /// better than the other strand's, whose every step is an overlap that the assembler found
+    /// between reads, and that shares no unitig with the other; and, where the reads were aligned to
+    /// them, some run through each base. The reads of a unitig that both strands have do not say
+    /// which of them goes on as which.
+    bool links_flanks = false;
     /// The allele in the graph: a walk from the site's first bound node to its last, and
     /// changes to the bases of its steps so that it spells `allele` between the bounds (see
     /// `CandidateAlleles::edits`). The changes are empty where the walk spells `allele`. There

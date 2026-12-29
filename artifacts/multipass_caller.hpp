@@ -766,14 +766,12 @@ private:
     /// Writes the mosaic file, if one was asked for.
     MosaicWriter mosaic_writer;
     /// The output graph and GAF, the reads aligned to each strand's rebuilt allele at a top-level
-    /// site, kept before the sites are freed, and the records written with no phase.
+    /// site, kept before the sites are freed.
     GraphOutParams graph_out;
     vector<RebuiltSiteReads> rebuilt_reads;
     /// With `--check-output`, what each strand spells across each top-level site, for the
     /// check of the called paths (see `check_graph_out`).
     vector<StrandAcross> strands_across;
-    mutable std::mutex unphased_mutex;
-    mutable unordered_set<size_t> unphased_records;
     /// Write the output graph and GAF from the mosaic's called paths.
     void write_graph_out();
     /// Writes the flat records (see `set_flatten_records`), and counts them for the report.

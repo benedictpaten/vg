@@ -4000,6 +4000,8 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
             }
         }
     }
+    const bool links_flanks = placements[0] && placements[1] && scaffolded[0]->one_piece
+                              && scaffolded[1]->one_piece;
     for (int strand = 0; strand < 2; ++strand) {
         if (!placements[strand]) {
             continue;
@@ -4024,13 +4026,20 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
         proposals.push_back(AlleleProposal{.record_key = record_key, .strand = strand,
                                            .allele = std::move(alleles[strand]),
                                            .assembled = true, .fill = std::move(fill),
-                                           .one_piece = scaffolded[strand]->one_piece,
+                                           .links_flanks = links_flanks,
                                            .walk = both[strand]->walk,
                                            .edits = std::move(placements[strand]->edits)});
     }
     if (!proposals.empty() && !options.no_realign) {
         const vector<Alignment> region = region_of(parts, scored, both);
+        const size_t kept_alleles = proposals.size();
         realign(parts, both, region, proposals, counts, run_tasks);
+        if (proposals.size() < kept_alleles) {
+            // A strand is called as something else than its path.
+            for (AlleleProposal& proposal : proposals) {
+                proposal.links_flanks = false;
+            }
+        }
         if (!proposals.empty() && check != nullptr) {
             const unordered_set<string> own = own_reads(graph, scored, both, region);
             auto fit_of = [&](const array<shared_ptr<const RealignedReads>, 2>& reads) {
@@ -4056,8 +4065,8 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
             if (aligned) {
                 const PairFit fit = fit_of(by_paths);
                 for (AlleleProposal& proposal : proposals) {
-                    proposal.one_piece = proposal.one_piece && fit.unspanned == 0
-                                         && fit.unexplained <= most_unexplained;
+                    proposal.links_flanks = proposal.links_flanks && fit.unspanned == 0
+                                            && fit.unexplained <= most_unexplained;
                 }
                 std::ostringstream line;
                 line << "[vg call] assembly unit " << unit_name << " site " << label << ": the reads"
@@ -4088,6 +4097,10 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
             }
             if (check->worse) {
                 proposals.clear();
+            }
+            if (!proposals.empty() && proposals.front().links_flanks) {
+                report << "[vg call] assembly unit " << unit_name << " site " << label
+                       << ": reads link its flanks along its alleles" << endl;
             }
         }
     }

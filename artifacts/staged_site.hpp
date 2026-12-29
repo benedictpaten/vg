@@ -207,6 +207,10 @@ struct StagedSite {
     /// its called bases whole, which are marked as fill.
     std::array<bool, 2> assembly_refused{false, false};
 
+    /// Whether the assembly itself says which strand after the site goes on from which before it:
+    /// reads link the flanks along the assembled alleles (`AlleleProposal::links_flanks`).
+    bool assembly_links_flanks = false;
+
     /// Return the fill of allele `allele`, or null where it is not assembled.
     const AlleleFill* fill_of(int allele) const {
         return is_assembled_allele(allele)

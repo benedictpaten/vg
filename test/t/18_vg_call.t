@@ -9,7 +9,7 @@ PATH=../bin:$PATH # for vg
 # FORMAT field shifts every later one, which broke four assertions here that were not
 # testing field order at all -- one of them silently compared BL against a GQ threshold.
 
-plan tests 262
+plan tests 269
 
 # Toy example of hand-made pileup (and hand inspected truth) to make sure some
 # obvious (and only obvious) SNPs are detected by vg call
@@ -266,10 +266,14 @@ is $(grep -c -- "--linkage-haps only applies to the read-likelihood genotyper" r
 # --preset illumina calls variants, and its output is that of the options the help lists for it.
 # Two empty outputs would also compare equal, so the preset's output must be non-empty.
 vg call x.gbz --read-likelihood --gam sim.gam -z --preset illumina 2>/dev/null | grep -v "^#" > rl_illumina.vcf
-vg call x.gbz --read-likelihood --gam sim.gam -z --read-phasing --regenotype --linkage-prior 2 --sv-prior 4 2>/dev/null | grep -v "^#" > rl_illumina_explicit.vcf
+vg call x.gbz --read-likelihood --gam sim.gam -z --read-phasing --regenotype --linkage-prior 2 --sv-prior 4 --phase-panel-join 2>/dev/null | grep -v "^#" > rl_illumina_explicit.vcf
+vg call x.gbz --read-likelihood --gam sim.gam -z --preset illumina --no-phase-panel-join 2>/dev/null | grep -v "^#" > rl_illumina_split.vcf
+vg call x.gbz --read-likelihood --gam sim.gam -z --read-phasing --regenotype --linkage-prior 2 --sv-prior 4 2>/dev/null | grep -v "^#" > rl_illumina_explicit_split.vcf
+is "$(diff rl_illumina_split.vcf rl_illumina_explicit_split.vcf | wc -l | tr -d ' ')" "0" "--no-phase-panel-join undoes the illumina preset's --phase-panel-join"
+rm -f rl_illumina_split.vcf rl_illumina_explicit_split.vcf
 is "$(test -s rl_illumina.vcf && echo nonempty)" "nonempty" "--preset illumina calls variants"
-is $(diff rl_illumina.vcf rl_illumina_explicit.vcf | wc -l | tr -d ' ') "0" "--preset illumina is --read-phasing --regenotype --linkage-prior 2 --sv-prior 4"
-is $(vg call --help 2>&1 | grep -A1 "illumina: --read-phasing --regenotype$" | grep -c -- "--linkage-prior 2 --sv-prior 4$") "1" "the help lists the illumina preset's settings"
+is $(diff rl_illumina.vcf rl_illumina_explicit.vcf | wc -l | tr -d ' ') "0" "--preset illumina is --read-phasing --regenotype --linkage-prior 2 --sv-prior 4 --phase-panel-join"
+is $(vg call --help 2>&1 | grep -A1 "illumina: --read-phasing --regenotype$" | grep -c -- "--linkage-prior 2 --sv-prior 4 --phase-panel-join$") "1" "the help lists the illumina preset's settings"
 vg call x.gbz --read-likelihood --gam sim.gam 2>/dev/null > rl_default.vcf
 is $(grep -c "FORMAT=<ID=PS" rl_default.vcf) "1" "phasing is on by default"
 is $(grep -v "^#" rl_default.vcf | cut -f10 | cut -d: -f1 | grep -c "/") "0" \
@@ -399,6 +403,39 @@ is "$(awk -F'\t' '$1 == "W" && $2 == "SAMPLE.vgcall" {w = $7; f = w; sub(/^[<>]/
                                                        n = split(w, s, /[<>]/); print f, s[n]}' rl_mid.gfa | sort -u)" \
    "$ref_ends" "the called paths run to both ends of the reference path"
 is "$(grep -c 'graph-out check: .* 0 FAILED' rl_mid.err)" "1" "and the output check passes"
+# A homozygous gap of 300 bp that no 100 bp read crosses: reads phase the sites on each side of it, and
+# not one side against the other. The phase set ends there, and so does each strand's called path, on
+# a node the next one starts with.
+gzip -dc small/x.vcf.gz | awk -F'\t' '/^#/ || $2 <= 350 || $2 >= 650' | bgzip > rl_gap.vcf.gz
+tabix -p vcf rl_gap.vcf.gz
+vg autoindex -r small/x.fa -v rl_gap.vcf.gz -w giraffe -p rl_gap 2>/dev/null
+vg convert rl_gap.giraffe.gbz -p > rl_gap.vg
+for h in 0 1; do vg sim -x rl_gap.vg -P 1#$h#x#0 -n 200 -l 100 -a -s 2$h; done | vg view -a - 2>/dev/null \
+    | sed -e 's/"mapping_quality": *[0-9]*,//' -e 's/^{/{"mapping_quality":60,/' | vg view -JGa - > rl_gap.gam 2>/dev/null
+for join in "" --phase-panel-join; do
+    vg call rl_gap.giraffe.gbz --read-likelihood --gam rl_gap.gam --phased --read-phasing $join -t 1 \
+        --graph-out rl_gap$join.gfa --graph-out-uncompressed --check-output 2> rl_gap$join.err > rl_gap$join.vcf
+done
+# The position of the last record of each phase set, in order, and the ends of the W-lines.
+is "$(grep -v '^#' rl_gap.vcf | awk '{n = split($10, f, ":"); if (f[n] != ps) print ($2 > 500), ++sets; ps = f[n]}' | tr '\n' ';')" \
+   "0 1;1 2;" "a phase set ends at a gap no read links across"
+is "$(awk -F'\t' '$1 == "W" && $2 == "SAMPLE.vgcall" {w = $7; f = w; sub(/^[<>]/, "", f); sub(/[<>].*/, "", f);
+                                                       n = split(w, s, /[<>]/); if ($3 == hap && f == last) ++shared; else if ($3 == hap) ++apart
+                                                       hap = $3; last = s[n]} END {print shared + 0, apart + 0}' rl_gap.gfa)" \
+   "2 0" "each strand's called path is cut there, at a node both paths visit"
+is "$(grep -c 'graph-out check: 4 paths, .* 0 FAILED' rl_gap.err)" "1" "and the output check passes"
+# The records with their genotypes, less PS and the order of the two alleles, which differs where
+# the panel's phase is kept.
+rl_gap_records() { grep -v '^##' $1 | awk -F'\t' -v OFS='\t' '!/^#/ {n = split($9, k, ":"); split($10, f, ":"); $10 = ""
+    for (i = 1; i <= n; ++i) if (k[i] == "GT") {split(f[i], g, /[|\/]/); $10 = $10 ":" (g[1] < g[2] ? g[1] "," g[2] : g[2] "," g[1])}
+                             else if (k[i] != "PS") $10 = $10 ":" f[i]} {print}'; }
+is "$(grep -c 'called paths: .* path, 0 in another; .* 0 of them in another phase set' rl_gap.err)" "1" \
+   "every site is on the called path of its phase set"
+is "$(diff <(rl_gap_records rl_gap.vcf) <(rl_gap_records rl_gap--phase-panel-join.vcf) | wc -l | tr -d ' ') $(grep -v '^#' rl_gap--phase-panel-join.vcf | sed 's/.*://' | sort -u | wc -l | tr -d ' ') $(grep -c '^W.SAMPLE.vgcall' rl_gap--phase-panel-join.gfa)" \
+   "0 1 2" "--phase-panel-join keeps one phase set and one path a strand, and the same records"
+rm -f rl_gap.vcf.gz rl_gap.vcf.gz.tbi rl_gap.giraffe.gbz rl_gap.dist rl_gap.shortread.withzip.min rl_gap.shortread.zipcodes rl_gap.vg rl_gap.gam
+rm -f rl_gap.gfa rl_gap.err rl_gap.vcf rl_gap--phase-panel-join.gfa rl_gap--phase-panel-join.err rl_gap--phase-panel-join.vcf
+
 # --fasta-out writes the bases of each called path under the path's name, as vg paths -F spells
 # them from the output graph, and needs no --graph-out.
 vg call rl_mid.giraffe.gbz --read-likelihood --gam rl_mid.gam --phased -t 1 --fasta-out rl_mid.fa \
@@ -1517,8 +1554,11 @@ BEGIN {
      "and writes the 5 kb that the graph does not have, in one haplotype"
   is "$(grep -c 'agree on what neither path.s allele has at 0 places in 50000 bases, 0 bases no read runs through' asm.err)" "1" \
      "and the reads say nothing against the alleles"
+  vg call asm.gbz --read-likelihood --phased --gam asm.gam --preset hifi --read-consensus \
+      --assemble-alleles -s samp -t 4 --fasta-out asm.again.fa > asm.again.vcf 2>/dev/null
+  is "$(cat asm.vcf asm.fa | cksum)" "$(cat asm.again.vcf asm.again.fa | cksum)" "and calling again gives the same"
   rm -f asm.gfa asm.reads.fa asm.gbz asm.dist asm.longread.withzip.min asm.longread.zipcodes asm.gam \
-      asm.vcf asm.err asm.fa
+      asm.vcf asm.err asm.fa asm.again.vcf asm.again.fa
 else
-  for i in 1 2 3; do is 1 1 "call: --assemble-alleles not tested, as hifiasm or minimap2 is not on PATH"; done
+  for i in 1 2 3 4; do is 1 1 "call: --assemble-alleles not tested, as hifiasm or minimap2 is not on PATH"; done
 fi

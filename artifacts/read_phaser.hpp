@@ -64,6 +64,20 @@ public:
     void phase(StagedSiteTable& staged, PhaseTable& phases, ReadStrandTable& strands,
                const function<size_t(const string& contig, size_t phase_set)>& phase_set_id);
 
+    /**
+     * Divide the phase sets of `phases` where no read links the phase across, and report how many
+     * there are. The sites inside a top-level site keep its phase set.
+     *
+     * Each new phase set is named by the position of its first top-level site. The phase sets of
+     * `strands.sites()` follow, and the correlations between their runs. Call this once the
+     * genotypes are final, since re-genotyping compares the runs of one phase set.
+     *
+     * This does nothing when read phasing is off or `ReadPhasingParams::panel_join` is set.
+     */
+    void split_phase_sets(StagedSiteTable& staged, PhaseTable& phases, ReadStrandTable& strands,
+                          const function<size_t(const string& contig, size_t phase_set)>&
+                              phase_set_id) const;
+
 private:
     /// Fill `sites` with the read evidence of each diploid heterozygous site, in record order.
     ///
