@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "packed_alignment.hpp"
 #include "../src/handle.hpp"
 #include "../src/traversal_finder.hpp"
 
@@ -81,8 +82,8 @@ struct AlleleEdit {
  * from 1.
  */
 struct RealignedReads {
-    /// The alignment of each read, by read name.
-    map<string, Alignment> by_read;
+    /// The alignment of each read, by read name, to be unpacked one at a time.
+    map<string, PackedAlignment> by_read;
     /// Where the site, from the first base of its start bound node to the last of its end bound
     /// node, lies in the allele with flanks.
     size_t site_from = 0;

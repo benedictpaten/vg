@@ -3187,11 +3187,11 @@ ReadAssembler::Contigs AssemblyProposer::assemble(const Assembly& assembly, cons
         assembly_genome_size(assembly.bases, coverage, assembly.copies), stop);
 }
 
-vector<Alignment> records_near(const SiteReadSource& source, const unordered_set<nid_t>& on_site,
+vector<ReadRecord> records_near(const SiteReadSource& source, const unordered_set<nid_t>& on_site,
                                unordered_set<nid_t> near) {
     // A read can lie on nodes of the site that no strand's walk takes: it is scored there too.
     near.insert(on_site.begin(), on_site.end());
-    vector<Alignment> records;
+    vector<ReadRecord> records;
     unordered_set<string> on_site_reads;
     source.for_each_read_uncounted(id_ranges(near), [&](const SiteRead& read) {
         const Alignment& aln = *read.aln;
@@ -3201,15 +3201,15 @@ vector<Alignment> records_near(const SiteReadSource& source, const unordered_set
                 break;
             }
         }
-        records.push_back(aln);
+        records.emplace_back(aln);
     });
-    std::erase_if(records, [&](const Alignment& aln) {
-        return !on_site_reads.contains(aln.name());
+    std::erase_if(records, [&](const ReadRecord& read) {
+        return !on_site_reads.contains(read.name);
     });
     return records;
 }
 
-vector<Alignment> AssemblyProposer::region_of(const Parts& parts,
+vector<ReadRecord> AssemblyProposer::region_of(const Parts& parts,
                                               const vector<const StagedSite*>& scored,
                                               const array<optional<Window>, 2>& windows) const {
     const HandleGraph& graph = *parts.graph;
@@ -4488,13 +4488,11 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                                            .edits = std::move(placements[strand]->edits)});
     }
     if (!proposals.empty() && !options.no_realign) {
-        const vector<Alignment> region = region_of(parts, scored, both);
+        const vector<ReadRecord> region = region_of(parts, scored, both);
         realign(parts, both, region, proposals, counts, run_tasks);
-        if (!proposals.empty() && check != nullptr) {
-            const unordered_set<string> own = own_reads(graph, scored, both, region);
+        if (!proposals.empty()) {
             auto fit_of = [&](const array<shared_ptr<const RealignedReads>, 2>& reads) {
-                return pair_fit({reads[0].get(), reads[1].get()},
-                                [&](const string& name) { return own.contains(name); });
+                return pair_fit({reads[0].get(), reads[1].get()});
             };
             // A strand with no proposal has its called allele.
             array<shared_ptr<const RealignedReads>, 2> by_paths;
@@ -4518,15 +4516,25 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                 for (const optional<ScaffoldedAllele>& allele : scaffolded) {
                     fit.unspanned += allele ? allele->fill_bases : 0;
                 }
+                array<string, 2> alleles;
+                array<size_t, 2> before;
+                for (int strand = 0; strand < 2; ++strand) {
+                    const auto proposal = std::ranges::find(proposals, strand, &AlleleProposal::strand);
+                    alleles[strand] = proposal != proposals.end() ? proposal->allele : called_bases(both[strand]->steps);
+                    before[strand] = both[strand]->before.size();
+                }
+                const auto breaks = make_shared<const PairBreaks>(breaks_of(fit.breaks, alleles, before));
                 for (AlleleProposal& proposal : proposals) {
-                    proposal.links_flanks = proposal.links_flanks && !fit.flawed() && fit.linked;
+                    proposal.links_flanks = breaks->breaks.empty();
+                    proposal.breaks = breaks;
                 }
                 std::ostringstream line;
                 line << "[vg call] assembly unit " << unit_name << " site " << label << ": the reads"
                      << " agree on what neither path's allele has at " << fit.unexplained
                      << " places in " << UNEXPLAINED_WINDOW << " bases, " << fit.unspanned
-                     << " bases no read runs through or filled in";
-                if (fit.flawed()) {
+                     << " bases no read runs through or filled in, " << breaks->breaks.size()
+                     << " places no read links across";
+                if (fit.flawed() && check != nullptr) {
                     const array<optional<ScaffoldedAllele>, 2> others = check->scaffolded();
                     vector<pair<int, string>> alleles;
                     for (int strand = 0; strand < 2; ++strand) {
@@ -4552,7 +4560,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                 }
                 report << line.str() << endl;
             }
-            if (check->worse) {
+            if (check != nullptr && check->worse) {
                 proposals.clear();
             }
             if (!proposals.empty() && proposals.front().links_flanks) {
@@ -4586,39 +4594,8 @@ void AssemblyProposer::mark(const Parts& parts, const StagedSite& first, const S
     }
 }
 
-unordered_set<string> AssemblyProposer::own_reads(const HandleGraph& graph,
-                                                  const vector<const StagedSite*>& scored,
-                                                  const array<optional<Window>, 2>& windows,
-                                                  const vector<Alignment>& region) {
-    unordered_set<nid_t> nodes;
-    auto add = [&](const auto& walk) {
-        for (const handle_t& node : walk) {
-            nodes.insert(graph.get_id(node));
-        }
-    };
-    for (const StagedSite* site : scored) {
-        for (const Traversal& walk : site->alleles.walks) {
-            add(walk);
-        }
-    }
-    for (const optional<Window>& window : windows) {
-        if (window) {
-            add(window->walk);
-        }
-    }
-    unordered_set<string> own;
-    for (const Alignment& read : region) {
-        if (std::ranges::any_of(read.path().mapping(), [&](const Mapping& mapping) {
-                return nodes.contains(mapping.position().node_id());
-            })) {
-            own.insert(read.name());
-        }
-    }
-    return own;
-}
-
 vector<shared_ptr<RealignedReads>> AssemblyProposer::realigned_to(
-        const array<optional<Window>, 2>& windows, const vector<Alignment>& region,
+        const array<optional<Window>, 2>& windows, const vector<ReadRecord>& region,
         const vector<pair<int, string>>& alleles, const RealignRunner& run_tasks) const {
     vector<string> targets;
     vector<shared_ptr<RealignedReads>> realigned;
@@ -4650,7 +4627,7 @@ vector<shared_ptr<RealignedReads>> AssemblyProposer::realigned_to(
 }
 
 void AssemblyProposer::realign(const Parts& parts, const array<optional<Window>, 2>& windows,
-                               const vector<Alignment>& region,
+                               const vector<ReadRecord>& region,
                                vector<AlleleProposal>& proposals, AssemblyCounts& counts,
                                const RealignRunner& run_tasks) const {
     vector<pair<int, string>> alleles;

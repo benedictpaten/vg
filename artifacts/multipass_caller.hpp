@@ -645,6 +645,13 @@ private:
     /// records that it is the first site of, between its bound nodes.
     StrandAcross strand_across(const StagedSite& site) const;
 
+    /// Fill `cut_sites` from the breaks of the alleles that each assembled site is called with, before
+    /// the runs of flat records are made.
+    void collect_phase_breaks();
+
+    /// Cut the phase of `run`, of the sites of `plan`, where its sites are cut.
+    void cut_run_phase(const FlatRunPlan& plan, FlatRun& run) const;
+
     const PathPositionHandleGraph& graph;
 
     /// The read-likelihood genotyper, which also writes its fields into each record.
@@ -703,6 +710,8 @@ private:
     unordered_map<size_t, vector<size_t>> fill_marks_of;
     /// The fill of each run of flat records with fill, placed on its strands.
     unordered_map<const FlatRun*, StrandFill> flat_fill;
+    /// By record key, the assembled sites whose strands are cut where no reads link them.
+    unordered_map<size_t, CutSite> cut_sites;
 
     /// Whether to genotype the child chains of each genotyped site, and write a called traversal
     /// whose symbolic allele equals the reference traversal's as the reference allele.
@@ -772,6 +781,9 @@ private:
     /// With `--check-output`, what each strand spells across each top-level site, for the
     /// check of the called paths (see `check_graph_out`).
     vector<StrandAcross> strands_across;
+
+    /// Where the called paths are cut inside assembled alleles.
+    vector<OutputGraph::WalkCut> walk_cuts;
     /// Write the output graph and GAF from the mosaic's called paths.
     void write_graph_out();
     /// Writes the flat records (see `set_flatten_records`), and counts them for the report.

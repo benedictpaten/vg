@@ -205,9 +205,13 @@ OutputGraph::OutputGraph(const HandleGraph& graph, const vector<CalledPath>& pat
         }
     }
     // The walks.
+    entered.assign(graph.max_node_id() - graph.min_node_id() + 1, false);
     for (const CalledPath& path : paths) {
         vector<gbwt::node_type>& walk = path_walks.emplace_back();
+        vector<pair<size_t, gbwt::node_type>>& begins = step_begins.emplace_back();
         for (const CalledPath::Step& step : path.steps) {
+            begins.emplace_back(walk.size(), step.node);
+            entered[gbwt::Node::id(step.node) - graph.min_node_id()] = true;
             const bool reverse = gbwt::Node::is_reverse(step.node);
             if (!changes(step)) {
                 translate(step.node, walk);
@@ -255,6 +259,99 @@ void OutputGraph::translate(gbwt::node_type visit, vector<gbwt::node_type>& out)
     } else {
         append_oriented(pieces->second, gbwt::Node::is_reverse(visit), out);
     }
+}
+
+size_t OutputGraph::cut_walks(vector<CalledPath>& paths, const vector<WalkCut>& sites) {
+    map<pair<string, int>, vector<const WalkCut*>> on_strand;
+    for (const WalkCut& site : sites) {
+        on_strand[{site.contig, site.strand}].push_back(&site);
+    }
+    unordered_set<const WalkCut*> crossed;
+    vector<CalledPath> pieces;
+    vector<vector<gbwt::node_type>> walks;
+    // Of each strand, the piece after a site's last cut, which may go on into the strand's next path.
+    map<pair<string, int>, size_t> last_of;
+    for (size_t k = 0; k < paths.size(); ++k) {
+        const vector<gbwt::node_type>& walk = path_walks[k];
+        const pair<string, int> strand{paths[k].contig, paths[k].strand};
+        // Where the walk is cut: the index of the first node after the cut, and what is after it.
+        vector<tuple<size_t, size_t, size_t>> at;
+        for (const WalkCut* site : on_strand[strand]) {
+            const auto& begins = step_begins[k];
+            const auto from = std::ranges::find(begins, site->start, &pair<size_t, gbwt::node_type>::second);
+            const auto to = std::find_if(from, begins.end(), [&](const auto& step) { return step.second == site->end; });
+            if (to == begins.end()) {
+                continue;
+            }
+            // Bases put after the start bound are of the site.
+            const size_t bound = length_of_bound(site->start);
+            size_t index = from->first;
+            for (size_t bases = 0; index < to->first && bases < bound; ++index) {
+                bases += length(gbwt::Node::id(walk[index]));
+            }
+            vector<size_t> ends{0};
+            for (size_t i = index; i < to->first; ++i) {
+                ends.push_back(ends.back() + length(gbwt::Node::id(walk[i])));
+            }
+            if (ends.back() != site->length) {
+                continue;
+            }
+            crossed.insert(site);
+            for (size_t c = 0; c < site->cuts.size(); ++c) {
+                auto near = std::ranges::lower_bound(ends, site->cuts[c]);
+                if (near != ends.begin() && (near == ends.end() || *near - site->cuts[c] > site->cuts[c] - *(near - 1))) {
+                    --near;
+                }
+                at.emplace_back(index + (size_t)(near - ends.begin()), site->phase_sets[c], site->blocks[c]);
+            }
+        }
+        std::ranges::stable_sort(at, {}, [](const auto& cut) { return std::get<0>(cut); });
+        size_t begin = 0;
+        // The strand's piece before goes on into this path, which starts with the node that it ends
+        // with.
+        const auto open = last_of.find(strand);
+        if (open != last_of.end() && pieces[open->second].phase_set == paths[k].phase_set
+            && !walk.empty() && walks[open->second].back() == walk.front()) {
+            begin = 1;
+        }
+        const size_t joined = begin == 1 ? open->second : pieces.size();
+        if (begin == 0) {
+            pieces.push_back(CalledPath{paths[k].contig, paths[k].strand, paths[k].phase_set, paths[k].phase_block, {}});
+            walks.emplace_back();
+        } else {
+            pieces[joined].phase_block = paths[k].phase_block;
+        }
+        last_of.erase(strand);
+        size_t piece = joined;
+        for (const auto& [to, phase_set, block] : at) {
+            // Two cuts at the end of one node leave nothing between them.
+            if (to > begin) {
+                if (to < walk.size()) {
+                    cut_edges.emplace_back(walk[to - 1], walk[to]);
+                }
+                walks[piece].insert(walks[piece].end(), walk.begin() + (ptrdiff_t)begin, walk.begin() + (ptrdiff_t)to);
+                begin = to;
+                piece = pieces.size();
+                pieces.push_back(CalledPath{paths[k].contig, paths[k].strand, phase_set, block, {}});
+                walks.emplace_back();
+            } else {
+                pieces[piece].phase_set = phase_set;
+                pieces[piece].phase_block = block;
+            }
+        }
+        walks[piece].insert(walks[piece].end(), walk.begin() + (ptrdiff_t)begin, walk.end());
+        if (!at.empty()) {
+            last_of[strand] = piece;
+        }
+    }
+    paths = std::move(pieces);
+    path_walks = std::move(walks);
+    step_begins.clear();
+    return sites.size() - crossed.size();
+}
+
+size_t OutputGraph::length_of_bound(gbwt::node_type bound) const {
+    return graph.get_length(graph.get_handle(gbwt::Node::id(bound)));
 }
 
 size_t OutputGraph::length(nid_t id) const {
@@ -352,12 +449,10 @@ void OutputGraph::write_gfa(ostream& out, const gbwt::GBWT& index, const vector<
     const nid_t first_id = graph.min_node_id();
     vector<bool> kept(graph.max_node_id() - first_id + 1, false);
     vector<handle_t> to_visit;
-    for (const CalledPath& path : paths) {
-        for (const CalledPath::Step& step : path.steps) {
-            if (!kept[gbwt::Node::id(step.node) - first_id]) {
-                kept[gbwt::Node::id(step.node) - first_id] = true;
-                to_visit.push_back(graph.get_handle(gbwt::Node::id(step.node)));
-            }
+    for (size_t i = 0; i < entered.size(); ++i) {
+        if (entered[i]) {
+            kept[i] = true;
+            to_visit.push_back(graph.get_handle(first_id + (nid_t)i));
         }
     }
     while (!to_visit.empty()) {
@@ -451,7 +546,7 @@ void OutputGraph::write_gfa(ostream& out, const gbwt::GBWT& index, const vector<
         for (const vector<gbwt::node_type>& walk : path_walks) {
             total += walk.empty() ? 0 : walk.size() - 1;
         }
-        edges.reserve(total);
+        edges.reserve(total + cut_edges.size());
         for (auto& block : block_edges) {
             edges.insert(edges.end(), block.begin(), block.end());
             vector<pair<gbwt::node_type, gbwt::node_type>>().swap(block);
@@ -462,11 +557,16 @@ void OutputGraph::write_gfa(ostream& out, const gbwt::GBWT& index, const vector<
             edges.emplace_back(gbwt::Node::encode(pieces[k - 1], false), gbwt::Node::encode(pieces[k], false));
         }
     }
+    auto add_step = [&edges](gbwt::node_type from, gbwt::node_type to) {
+        edges.push_back(std::min(make_pair(from, to), make_pair(gbwt::Node::reverse(to), gbwt::Node::reverse(from))));
+    };
     for (const vector<gbwt::node_type>& walk : path_walks) {
         for (size_t k = 1; k < walk.size(); ++k) {
-            edges.push_back(std::min(make_pair(walk[k - 1], walk[k]),
-                                     make_pair(gbwt::Node::reverse(walk[k]), gbwt::Node::reverse(walk[k - 1]))));
+            add_step(walk[k - 1], walk[k]);
         }
+    }
+    for (const auto& [from, to] : cut_edges) {
+        add_step(from, to);
     }
     const vector<char> first = first_of_each(edges);
     write_in_order(out, edges.size() / GFA_LINES_PER_TASK + 1, 2 * threads,
@@ -691,6 +791,16 @@ bool place_on_walk(const Alignment& forward, int64_t shift, const vector<gbwt::n
     return path.mapping_size() > 0;
 }
 
+optional<size_t> RebuiltSiteReads::phase_set_at(size_t from, size_t to, size_t bound) const {
+    const size_t middle = from + (to - from) / 2;
+    if (cuts.empty() || middle < reads->site_from || middle >= reads->site_to) {
+        return std::nullopt;
+    }
+    const size_t before = reads->site_from + bound;
+    const auto piece = std::ranges::upper_bound(cuts, middle - std::min(middle, before));
+    return phase_sets.at((size_t)(piece - cuts.begin()));
+}
+
 GafCounts write_gaf(const string& in, const string& out, const OutputGraph& graph,
                     const vector<CalledPath>& paths, const vector<RebuiltSiteReads>& rebuilt,
                     const function<optional<pair<int, size_t>>(string_view)>& strand_of,
@@ -702,6 +812,8 @@ GafCounts write_gaf(const string& in, const string& out, const OutputGraph& grap
     // aligns, by read name.
     map<string, Alignment> moved;
     map<string, size_t> aligned_bases;
+    // The PS of the reads on alleles whose phase is cut.
+    unordered_map<string, size_t> phase_set_of;
     for (const RebuiltSiteReads& site : rebuilt) {
         // The called path of the site's strand that crosses it, and where its start bound node
         // begins on the path.
@@ -729,11 +841,12 @@ GafCounts write_gaf(const string& in, const string& out, const OutputGraph& grap
         }
         const vector<gbwt::node_type>& walk = graph.walks()[found->first];
         const int64_t shift = (int64_t)found->second - (int64_t)site.reads->site_from;
-        for (const auto& [name, record] : site.reads->by_read) {
+        for (const auto& [name, packed] : site.reads->by_read) {
             const optional<pair<int, size_t>> strand = strand_of(name);
             if (!strand || strand->first != site.strand || moved.contains(name)) {
                 continue;
             }
+            const Alignment record = packed.unpack();
             Alignment forward = record;
             const bool backward = record.path().mapping_size() > 0
                                   && record.path().mapping(0).position().is_reverse();
@@ -744,6 +857,18 @@ GafCounts write_gaf(const string& in, const string& out, const OutputGraph& grap
                     return (int64_t)std::min(RealignedReads::node_length,
                                              total > begin ? total - begin : 0);
                 });
+            }
+            if (!site.cuts.empty()) {
+                optional<pair<size_t, size_t>> on;
+                for (const Mapping& mapping : forward.path().mapping()) {
+                    const size_t at = (size_t)(mapping.position().node_id() - 1) * RealignedReads::node_length
+                                      + (size_t)mapping.position().offset();
+                    on = make_pair(on ? on->first : at, at + (size_t)mapping_from_length(mapping));
+                }
+                const size_t bound = graph.length(gbwt::Node::id(site.start));
+                if (const auto phase_set = on ? site.phase_set_at(on->first, on->second, bound) : std::nullopt) {
+                    phase_set_of.emplace(name, *phase_set);
+                }
             }
             Alignment on_walk;
             if (!place_on_walk(forward, shift, walk, output_sequence, on_walk)) {
@@ -802,7 +927,10 @@ GafCounts write_gaf(const string& in, const string& out, const OutputGraph& grap
         }
         ++counts.records;
         const string name = text.substr(0, text.find('\t'));
-        const optional<pair<int, size_t>> strand = strand_of(name);
+        optional<pair<int, size_t>> strand = strand_of(name);
+        if (const auto cut = phase_set_of.find(name); strand && cut != phase_set_of.end()) {
+            strand->second = cut->second;
+        }
         const string tags = strand ? "\tHP:i:" + to_string(strand->first + 1) + "\tPS:i:"
                                          + to_string(strand->second)
                                    : string();

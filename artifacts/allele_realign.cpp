@@ -34,12 +34,12 @@ void write_read(ostream& out, const string& name, const string& sequence, const 
 /// Write the reads numbered `begin` to `end` in `order` of `reads` to the file `path`, the read
 /// numbered `k` under the name `k`: as FASTQ where `qualities`, and as FASTA otherwise. Return
 /// whether it was written.
-static bool write_reads(const string& path, const vector<Alignment>& reads,
+static bool write_reads(const string& path, const vector<ReadRecord>& reads,
                         const vector<size_t>& order, size_t begin, size_t end, bool qualities) {
     std::ofstream out(path);
     for (size_t k = begin; k < end; ++k) {
-        const Alignment& read = reads[order[k]];
-        write_read(out, to_string(k), read.sequence(), read.quality(), qualities);
+        const ReadBases& read = *reads[order[k]].bases;
+        write_read(out, to_string(k), read.sequence, read.quality, qualities);
     }
     out.close();
     return !out.fail();
@@ -60,12 +60,12 @@ static string giraffe_malloc_conf() {
 
 /// Align the reads in the file `reads_file`, each named by its number, to the allele whose graph
 /// and indexes are in `directory`, with giraffe on `threads` threads writing to `output` there,
-/// and put each read's alignment in `aligned` by its number, where it has one. Runs on other reads
+/// and give `keep` each read's alignment with its number, where it has one. Runs on other reads
 /// of the same directory can run at once. Return false where giraffe fails, with `error` saying
 /// why.
 static bool run_giraffe(const RealignParams& params, size_t threads, const string& directory,
                         const string& reads_file, const string& output, size_t reads,
-                        vector<optional<Alignment>>& aligned, string& error) {
+                        const function<void(size_t, Alignment&)>& keep, string& error) {
     vector<string> arguments{params.vg, "giraffe", "-Z", "allele.gbz", "-d", "allele.dist", "-m",
                              "allele.min", "-z", "allele.zipcodes", "-t", to_string(threads),
                              "-f", reads_file, "-o", "gam", "-b", params.preset};
@@ -86,8 +86,8 @@ static bool run_giraffe(const RealignParams& params, size_t threads, const strin
     std::ifstream in(directory + "/" + output);
     vg::io::for_each<Alignment>(in, [&](Alignment& alignment) {
         const size_t k = std::stoul(alignment.name());
-        if (k < reads && alignment.path().mapping_size() > 0 && !aligned[k]) {
-            aligned[k] = std::move(alignment);
+        if (k < reads && alignment.path().mapping_size() > 0) {
+            keep(k, alignment);
         }
     });
     return true;
@@ -126,21 +126,21 @@ static bool build_indexes(const RealignParams& params, const string& directory,
     return true;
 }
 
-Realigned realign_reads(const vector<string>& alleles, const vector<Alignment>& reads,
+Realigned realign_reads(const vector<string>& alleles, const vector<ReadRecord>& reads,
                         const RealignParams& params) {
     Realigned out;
     // The reads with one record, in the order of their names.
     map<string, size_t> records;
-    for (const Alignment& read : reads) {
-        ++records[read.name()];
+    for (const ReadRecord& read : reads) {
+        ++records[read.name];
     }
     vector<size_t> order;
     for (size_t k = 0; k < reads.size(); ++k) {
-        if (records.at(reads[k].name()) == 1) {
+        if (records.at(reads[k].name) == 1) {
             order.push_back(k);
         }
     }
-    std::ranges::sort(order, {}, [&](size_t k) -> const string& { return reads[k].name(); });
+    std::ranges::sort(order, {}, [&](size_t k) -> const string& { return reads[k].name; });
     // Each allele is aligned to once: an allele equal to one before it has its alignments.
     vector<size_t> first_of(alleles.size());
     // For each allele aligned to: its directory with its graph and indexes, each read's alignment
@@ -148,7 +148,7 @@ Realigned realign_reads(const vector<string>& alleles, const vector<Alignment>& 
     struct Target {
         size_t allele = 0;
         string directory;
-        vector<optional<Alignment>> aligned;
+        vector<optional<PackedAlignment>> aligned;
         string error;
     };
     vector<Target> targets;
@@ -162,6 +162,18 @@ Realigned realign_reads(const vector<string>& alleles, const vector<Alignment>& 
             target.aligned.resize(order.size());
         }
     }
+    // An alignment is packed as it is read, under the read's name and the lower of the two mapping
+    // qualities, as the alignments of all of a large site's reads to each allele take many times the
+    // reads.
+    auto keep = [&](Target& target, size_t k, Alignment& alignment) {
+        if (target.aligned[k]) {
+            return;
+        }
+        const ReadRecord& read = reads[order[k]];
+        alignment.set_name(read.name);
+        alignment.set_mapping_quality(std::min(alignment.mapping_quality(), read.mapping_quality));
+        target.aligned[k].emplace(std::move(alignment), read.bases);
+    };
     // Each allele's graph and indexes are built at once, each on threads of its own: an allele of
     // megabases takes tens of seconds, much of it on one thread.
     {
@@ -191,8 +203,8 @@ Realigned realign_reads(const vector<string>& alleles, const vector<Alignment>& 
                                  / targets.size());
         runs = std::clamp<size_t>(order.size() / params.batch_reads, 1, wanted);
     }
-    const bool qualities = std::ranges::all_of(reads, [](const Alignment& read) {
-        return read.quality().size() == read.sequence().size() && !read.sequence().empty();
+    const bool qualities = std::ranges::all_of(reads, [](const ReadRecord& read) {
+        return read.bases->quality.size() == read.bases->sequence.size() && !read.bases->sequence.empty();
     });
     // For each run of reads: its first read, its file, and whether the file was written.
     struct ReadsFile {
@@ -238,8 +250,8 @@ Realigned realign_reads(const vector<string>& alleles, const vector<Alignment>& 
                 return;
             }
             run_giraffe(params, threads, target.directory, path,
-                        "reads_" + to_string(file.begin) + ".gam", order.size(), target.aligned,
-                        errors[i]);
+                        "reads_" + to_string(file.begin) + ".gam", order.size(),
+                        [&](size_t k, Alignment& alignment) { keep(target, k, alignment); }, errors[i]);
         }});
     }
     if (params.run_tasks) {
@@ -265,15 +277,10 @@ Realigned realign_reads(const vector<string>& alleles, const vector<Alignment>& 
     }
     out.by_allele.resize(alleles.size());
     for (Target& target : targets) {
-        map<string, Alignment>& aligned_to = out.by_allele[target.allele];
+        map<string, PackedAlignment>& aligned_to = out.by_allele[target.allele];
         for (size_t k = 0; k < order.size(); ++k) {
             if (target.aligned[k]) {
-                Alignment& alignment = *target.aligned[k];
-                const Alignment& read = reads[order[k]];
-                alignment.set_name(read.name());
-                alignment.set_mapping_quality(std::min(alignment.mapping_quality(),
-                                                       read.mapping_quality()));
-                aligned_to.emplace(read.name(), std::move(alignment));
+                aligned_to.emplace(reads[order[k]].name, std::move(*target.aligned[k]));
             }
         }
     }
@@ -328,9 +335,13 @@ static void for_each_edit(const Alignment& read, size_t length,
 /// Return the bases of an allele of `length` bases from the first to the last of those of `read`
 /// that `own`, its alignment to it, matches and `other`, that to the other allele, does not: that
 /// one has no base there, or another, or lacks the allele's next. Return nothing where there are
-/// none.
+/// none. Add to `alike`, for some of the read's bases that both match, the place on each allele, that
+/// of `own` at index `strand`.
 static optional<pair<size_t, size_t>> told_apart(const Alignment& own, const Alignment& other,
-                                                 size_t length, size_t other_length) {
+                                                 size_t length, size_t other_length, int strand,
+                                                 AllelePlaces& alike) {
+    // One base in so many is enough to line up stretches of thousands.
+    constexpr size_t EACH = 64;
     constexpr size_t nowhere = std::numeric_limits<size_t>::max();
     // Each read base's place on the allele it matches there, and whether the alignment passes over
     // bases of the allele just before it.
@@ -354,6 +365,11 @@ static optional<pair<size_t, size_t>> told_apart(const Alignment& own, const Ali
     const auto [elsewhere, passes_there] = matches(other, other_length);
     optional<pair<size_t, size_t>> span;
     for (size_t i = 0; i < place.size(); ++i) {
+        if (i % EACH == 0 && place[i] != nowhere && elsewhere[i] != nowhere) {
+            array<size_t, 2>& both = alike.emplace_back();
+            both[strand] = place[i];
+            both[1 - strand] = elsewhere[i];
+        }
         if (place[i] != nowhere && (elsewhere[i] == nowhere || (passes_there[i] && !passes[i]))) {
             span = span ? pair(std::min(span->first, place[i]), std::max(span->second, place[i] + 1))
                         : pair(place[i], place[i] + 1);
@@ -364,7 +380,9 @@ static optional<pair<size_t, size_t>> told_apart(const Alignment& own, const Ali
 
 PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
                  const function<bool(const string&)>& counted) {
-    PairFit fit{.linked = true};
+    PairFit fit;
+    array<vector<pair<size_t, size_t>>, 2> unlinked;
+    AllelePlaces alike;
     for (int strand = 0; strand < 2; ++strand) {
         const RealignedReads& own = *by_allele[strand];
         const RealignedReads& other = *by_allele[1 - strand];
@@ -376,18 +394,19 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
         vector<int32_t> through(own.length + 1, 0);
         // Those with it between two of their bases that only this allele has.
         vector<int32_t> linking(own.length + 1, 0);
-        for (const auto& [name, read] : own.by_read) {
-            if (read.path().mapping_size() == 0) {
+        for (const auto& [name, packed] : own.by_read) {
+            if (!packed.aligned()) {
                 continue;
             }
             const bool on_site = counted(name);
             const auto there = other.by_read.find(name);
             const int64_t elsewhere = there == other.by_read.end()
-                                              || there->second.path().mapping_size() == 0
+                                              || !there->second.aligned()
                                           ? 0 : there->second.score();
-            if (elsewhere > read.score()) {
+            if (elsewhere > packed.score()) {
                 continue;
             }
+            const Alignment read = packed.unpack();
             // A read that fits both alike is counted once.
             fit.score += !on_site || (elsewhere == read.score() && strand == 1) ? 0 : read.score();
             size_t aligned = 0;
@@ -401,8 +420,8 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
             }
             const bool placed = on_site && read.mapping_quality() >= UNEXPLAINED_MAPQ;
             if (elsewhere < read.score()) {
-                if (const auto span = told_apart(read, elsewhere > 0 ? there->second : Alignment(),
-                                                 own.length, other.length)) {
+                if (const auto span = told_apart(read, elsewhere > 0 ? there->second.unpack() : Alignment(),
+                                                 own.length, other.length, strand, alike)) {
                     ++linking[span->first];
                     --linking[span->second];
                 }
@@ -447,9 +466,15 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
         std::partial_sum(across.begin(), across.end(), across.begin());
         std::partial_sum(through.begin(), through.end(), through.begin());
         std::partial_sum(linking.begin(), linking.end(), linking.begin());
-        fit.linked = fit.linked && own.site_from < own.site_to
-                     && std::all_of(linking.begin() + own.site_from, linking.begin() + own.site_to,
-                                    [](int32_t reads) { return reads >= (int32_t)LINKING_READS; });
+        for (size_t at = own.site_from; at < own.site_to; ++at) {
+            if (linking[at] >= (int32_t)LINKING_READS) {
+                continue;
+            }
+            if (unlinked[strand].empty() || unlinked[strand].back().second < at) {
+                unlinked[strand].emplace_back(at, at);
+            }
+            unlinked[strand].back().second = at + 1;
+        }
         for (size_t at = std::max(own.site_from, THROUGH_MARGIN);
              at < own.site_to && at + THROUGH_MARGIN < own.length; ++at) {
             fit.unspanned += through[at] == 0;
@@ -470,6 +495,7 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
             fit.unexplained = std::max(fit.unexplained, past - first);
         }
     }
+    fit.breaks = join_breaks(unlinked, std::move(alike), {by_allele[0]->length, by_allele[1]->length});
     return fit;
 }
 

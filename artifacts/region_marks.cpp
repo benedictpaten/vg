@@ -25,24 +25,41 @@ const char* mark_kind_name(MarkKind kind) {
         return "assembly-dropped";
     case MarkKind::unit_path:
         return "unit-path";
+    case MarkKind::open_phase:
+        return "open-phase";
     }
     return "";
+}
+
+/// Return `stretches` as `A-B,...`.
+static string stretches_text(const Stretches& stretches) {
+    string text;
+    for (const auto& [from, to] : stretches) {
+        text += (text.empty() ? "" : ",") + std::to_string(from) + "-" + std::to_string(to);
+    }
+    return text;
+}
+
+/// Return `numbers` as `A,...`.
+static string numbers_text(const vector<size_t>& numbers) {
+    string text;
+    for (const size_t number : numbers) {
+        text += (text.empty() ? "" : ",") + std::to_string(number);
+    }
+    return text;
 }
 
 string RegionMark::detail() const {
     switch (kind) {
     case MarkKind::nopanel:
         return ".";
-    case MarkKind::fill: {
-        string text = "haplotype=" + std::to_string(strand)
-                      + ";length=" + std::to_string(fill.length)
-                      + ";fill=" + std::to_string(fill.bases()) + ";stretches=";
-        for (size_t i = 0; i < fill.stretches.size(); ++i) {
-            text += (i == 0 ? "" : ",") + std::to_string(fill.stretches[i].first) + "-"
-                    + std::to_string(fill.stretches[i].second);
-        }
-        return text;
-    }
+    case MarkKind::fill:
+        return "haplotype=" + std::to_string(strand) + ";length=" + std::to_string(fill.length)
+               + ";fill=" + std::to_string(fill.bases()) + ";stretches=" + stretches_text(fill.stretches);
+    case MarkKind::open_phase:
+        return "haplotype=" + std::to_string(strand) + ";length=" + std::to_string(fill.length)
+               + ";stretches=" + stretches_text(fill.stretches) + ";cuts=" + numbers_text(cuts)
+               + ";phase_sets=" + numbers_text(phase_sets);
     case MarkKind::assembly_dropped:
         return "reason=" + reason;
     case MarkKind::unit_path:

@@ -263,6 +263,7 @@ void ProposalStep::build_site(const Parts& parts, const AlleleSplicer& splicer,
             proposed.site->assembly_refused = proposed.refused;
             proposed.site->assembly_links_flanks =
                 std::ranges::all_of(proposed.proposals, &AlleleProposal::links_flanks);
+            proposed.site->phase_breaks = proposed.proposals.front().breaks;
         }
     }
     if (proposed.site && assembled && pin && proposed.site->score != nullptr) {

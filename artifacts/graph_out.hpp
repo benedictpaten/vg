@@ -80,6 +80,30 @@ public:
         return added.contains(id) || (graph.has_node(id) && !pieces_of.contains(id));
     }
 
+    /// A site at which the walk of one strand is cut: its bound nodes as the reference takes them,
+    /// the number of the strand's bases between them, the offsets in those of the cuts, in order, the
+    /// `PS` after each cut and a phase block for the piece after it.
+    struct WalkCut {
+        string contig;
+        int strand = 0;
+        gbwt::node_type start = 0;
+        gbwt::node_type end = 0;
+        size_t length = 0;
+        vector<size_t> cuts;
+        vector<size_t> phase_sets;
+        vector<size_t> blocks;
+    };
+
+    /**
+     * Cut the walks at `sites`, each at the end of a node nearest to the cut, so that each piece is a
+     * path of its own, and make `paths`, given to the constructor, the pieces' names. The piece after
+     * a site's last cut goes on into the strand's next path where that has its `PS`. `paths` keep no
+     * steps.
+     *
+     * @return The number of sites that no path crosses from start to end with that many bases.
+     */
+    size_t cut_walks(vector<CalledPath>& paths, const vector<WalkCut>& sites);
+
     /// The length and the bases of an output node.
     size_t length(nid_t id) const;
     string sequence(nid_t id, bool reverse) const;
@@ -113,6 +137,20 @@ public:
     void write_translation(ostream& out) const;
 
 private:
+    /// The node of the input graph's step that each path's walk has at each of its places where a
+    /// step begins, as (index in the walk, oriented input node), in order.
+    vector<vector<pair<size_t, gbwt::node_type>>> step_begins;
+
+    /// The steps between the two sides of each cut of a walk: the allele's bases go on there, and only
+    /// its phase does not, so the graph keeps the edge.
+    vector<pair<gbwt::node_type, gbwt::node_type>> cut_edges;
+
+    /// The input nodes that the called paths enter, by node ID less the least one.
+    vector<bool> entered;
+
+    /// Return the length of an input node.
+    size_t length_of_bound(gbwt::node_type bound) const;
+
     /// Return the cut of a changed step: the bases [p, length - s) of its node, along the node's
     /// forward strand, become the step's bases with p bases cut from the front and s from the
     /// back.
@@ -138,6 +176,16 @@ struct RebuiltSiteReads {
     gbwt::node_type start = 0;
     gbwt::node_type end = 0;
     shared_ptr<const RealignedReads> reads;
+    /// Where the strand's phase is cut inside the site, as offsets in its bases between the bounds, in
+    /// order, and the `PS` of the piece before the first cut and of that after each. Empty where it is
+    /// not cut.
+    vector<size_t> cuts = {};
+    vector<size_t> phase_sets = {};
+
+    /// Return the `PS` of the piece of the site that the middle of [from, to), bases of the allele with
+    /// flanks of which `bound` are the start bound's, is on, or nothing where it is on a flank or the
+    /// site is not cut.
+    optional<size_t> phase_set_at(size_t from, size_t to, size_t bound) const;
 };
 
 /**
@@ -179,7 +227,8 @@ void write_maybe_compressed(const string& path, bool compress,
  * A record whose read has a strand (`strand_of`, giving 0 or 1 and the PS) gets `HP:i:` (strand +
  * 1) and `PS:i:`. A read on the strand of a rebuilt allele in `rebuilt`, which was aligned to the
  * allele and has one record, is written as that alignment, put on the called path of that strand
- * in place of its record. With a split graph, each record's walk is given in the output nodes.
+ * in place of its record. Where the phase is cut inside the allele, the read's PS is that of the piece
+ * its middle is on; one with several records is on no piece and keeps its strand's. With a split graph, each record's walk is given in the output nodes.
  *
  * With `check`, each moved record is checked against the output graph: each
  * mapping is on a node of it, within the node's bases, and the record aligns as many read bases

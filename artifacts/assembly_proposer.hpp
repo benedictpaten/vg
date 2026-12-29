@@ -650,7 +650,7 @@ vector<vector<string>> contigs_given_elsewhere(const vector<map<string, ContigUs
 
 /// Return the records of `source` on the nodes `on_site` or `near` of each read that has a record
 /// on the nodes `on_site`, those of a site the reads are scored at.
-vector<Alignment> records_near(const SiteReadSource& source, const unordered_set<nid_t>& on_site,
+vector<ReadRecord> records_near(const SiteReadSource& source, const unordered_set<nid_t>& on_site,
                                unordered_set<nid_t> near);
 
 /// Return whether `placed` changes the walk by an insertion or deletion of
@@ -1166,27 +1166,20 @@ private:
     /// sites' walks, or on those either strand's walk takes within `realign_flank` bases of the
     /// site, of each read with a record on the nodes of the sites' walks or the strands' walks
     /// across them.
-    vector<Alignment> region_of(const Parts& parts, const vector<const StagedSite*>& scored,
+    vector<ReadRecord> region_of(const Parts& parts, const vector<const StagedSite*>& scored,
                                 const array<optional<Window>, 2>& windows) const;
-
-    /// The names of the reads of `region` with a record on the sites `scored`, made one site: on the
-    /// nodes of their walks and those of `windows`, not on the flanks alone.
-    static unordered_set<string> own_reads(const HandleGraph& graph,
-                                           const vector<const StagedSite*>& scored,
-                                           const array<optional<Window>, 2>& windows,
-                                           const vector<Alignment>& region);
 
     /// Return the reads of `region` aligned to each of `alleles`, a strand and its allele, with
     /// flanks from `windows`, in runs of giraffe that `run_tasks` runs, or none where that fails.
     vector<shared_ptr<RealignedReads>> realigned_to(
-        const array<optional<Window>, 2>& windows, const vector<Alignment>& region,
+        const array<optional<Window>, 2>& windows, const vector<ReadRecord>& region,
         const vector<pair<int, string>>& alleles, const RealignRunner& run_tasks) const;
 
     /// Align `region`, the records of the reads of a site's region, to each of its proposals in
     /// `proposals` with flanks from `windows`, in runs of giraffe that `run_tasks` runs, and set
     /// their `realigned`. Remove the proposals where that fails, counting it in `counts`.
     void realign(const Parts& parts, const array<optional<Window>, 2>& windows,
-                 const vector<Alignment>& region, vector<AlleleProposal>& proposals,
+                 const vector<ReadRecord>& region, vector<AlleleProposal>& proposals,
                  AssemblyCounts& counts,
                  const RealignRunner& run_tasks) const;
 

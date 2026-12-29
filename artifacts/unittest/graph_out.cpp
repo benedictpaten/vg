@@ -125,6 +125,36 @@ TEST_CASE("The called paths of a strand run to the ends of the reference path", 
     }
 }
 
+TEST_CASE("Walks are cut inside a site, and the last piece goes on into the next phase set", "[graph_out]") {
+    bdsg::HashGraph graph;
+    make_line(graph);
+    // Strand 0 has 3,000 bases on node 2. Its next phase set starts at node 3.
+    CalledPath first{"chr1", 0, 100, 100, {step(1), changed(2, string(3'000, 'A')), step(3)}};
+    CalledPath next{"chr1", 0, 900, 900, {step(3), step(3)}};
+    CalledPath other{"chr1", 1, 100, 100, {step(1), step(2), step(3)}};
+    const auto node = [](nid_t id) { return gbwt::Node::encode(id, false); };
+    vector<CalledPath> paths{first, next, other};
+    OutputGraph out(graph, paths, false);
+    const vector<vector<gbwt::node_type>> whole = out.walks();
+    REQUIRE(whole[0].size() == 5);
+    vector<OutputGraph::WalkCut> cuts{{"chr1", 0, node(1), node(3), 3'000, {1'000, 2'100}, {101, 900}, {101, 102}}};
+    REQUIRE(out.cut_walks(paths, cuts) == 0);
+    REQUIRE(paths.size() == 4);
+    // Cut after the first 1,024 bases and after 2,048.
+    REQUIRE(out.walks()[0] == vector<gbwt::node_type>{whole[0][0], whole[0][1]});
+    REQUIRE(out.walks()[1] == vector<gbwt::node_type>{whole[0][2]});
+    REQUIRE(out.walks()[2] == vector<gbwt::node_type>{whole[0][3], whole[0][4], node(3)});
+    REQUIRE((paths[0].phase_block == 100 && paths[1].phase_block == 101 && paths[2].phase_block == 900));
+    REQUIRE((paths[1].phase_set == 101 && paths[2].phase_set == 900));
+    REQUIRE(out.walks()[3] == whole[2]);
+    // A site whose bases are not those the path has is not cut.
+    vector<CalledPath> again{first, next, other};
+    OutputGraph same(graph, again, false);
+    cuts[0].length = 2'999;
+    REQUIRE(same.cut_walks(again, cuts) == 1);
+    REQUIRE(same.walks() == whole);
+}
+
 TEST_CASE("The bases between a site's bound nodes take what the bound steps add, not their changes",
           "[graph_out]") {
     // An insertion just after the start bound node, given with its step, as the splicer gives it.
@@ -250,6 +280,20 @@ TEST_CASE("The GFA has every input path and each called path as a walk of the ca
                          "L\t1\t+\t2\t+\t0M\nL\t2\t+\t3\t+\t0M\nL\t1\t+\t4\t+\t0M\nL\t3\t-\t4\t-\t0M\n"
                          "W\tREF\t0\tchr1\t0\t14\t>1>2>3\n"
                          "W\tHG002.vgcall\t2\tchr1\t5678\t5692\t>1>4>3\n");
+
+    SECTION("Cut inside a site, the walks are two and the rest is the same") {
+        vector<CalledPath> cut{paths[0]};
+        OutputGraph pieces(graph, cut, false);
+        const vector<OutputGraph::WalkCut> cuts{{"chr1", 1, gbwt::Node::encode(1, false), gbwt::Node::encode(3, false),
+                                                 2, {2}, {1235}, {5679}}};
+        REQUIRE(pieces.cut_walks(cut, cuts) == 0);
+        stringstream written;
+        pieces.write_gfa(written, index, cut, "HG002.vgcall");
+        const string whole = gfa.str();
+        REQUIRE(written.str() == whole.substr(0, whole.find("W\tHG002"))
+                                 + "W\tHG002.vgcall\t2\tchr1\t5678\t5688\t>1>4\n"
+                                   "W\tHG002.vgcall\t2\tchr1\t5679\t5683\t>3\n");
+    }
 
     SECTION("In the split form, each edge is written once") {
         // The fifth base of node 1 becomes T: node 1 is cut into 4 ACGT, 5 A and 6 CGT, and 7 T
@@ -397,7 +441,7 @@ TEST_CASE("The GAF tags reads with their strand and moves the reads of a rebuilt
     Edit* match = mapping->add_edit();
     match->set_from_length(6);
     match->set_to_length(6);
-    reads->by_read["moved"] = aligned;
+    reads->by_read.emplace("moved", PackedAlignment(aligned));
     const vector<RebuiltSiteReads> rebuilt{RebuiltSiteReads{0, gbwt::Node::encode(1, false),
                                                             gbwt::Node::encode(3, false), reads}};
     auto strand_of = [](string_view name) -> optional<pair<int, size_t>> {
@@ -409,6 +453,18 @@ TEST_CASE("The GAF tags reads with their strand and moves the reads of a rebuilt
     const string out_name = string(in_name) + ".gaf.gz";
     const GafCounts counts = write_gaf(in_name, out_name, out, paths, rebuilt, strand_of, false, false);
     const vector<string> lines = read_lines(out_name);
+    // Cut after the first base between the bounds, the read whose middle is on the second is in the PS
+    // after the cut, and those that are not on the allele keep theirs.
+    vector<RebuiltSiteReads> cut = rebuilt;
+    cut[0].cuts = {1};
+    cut[0].phase_sets = {1, 77};
+    write_gaf(in_name, out_name, out, paths, cut, strand_of, false, false);
+    const vector<string> cut_lines = read_lines(out_name);
+    REQUIRE(cut_lines[0] == lines[0]);
+    REQUIRE(cut_lines[1].ends_with("\tHP:i:1\tPS:i:77"));
+    REQUIRE(cut_lines[2] == lines[2]);
+    REQUIRE(cut[0].phase_set_at(2, 4, 8) == 1);
+    REQUIRE(!cut[0].phase_set_at(0, 2, 8));
     std::remove(in_name);
     std::remove(out_name.c_str());
     REQUIRE(counts.records == 3);

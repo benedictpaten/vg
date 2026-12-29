@@ -526,6 +526,44 @@ Traversal SpelledWalk::steps_spelling(size_t begin, size_t end) const {
     return Traversal(steps.begin() + (first - starts.begin()), steps.begin() + (last - starts.begin()));
 }
 
+void FlatRun::cut_phase(const vector<PhaseCut>& at) {
+    phase_set_of.assign(cuts.size(), -1);
+    phase_cuts_in.assign(cuts.size(), 0);
+    for (size_t s = 0; s < strands.size() && s < 2; ++s) {
+        // What the strand's differences before this one add to its offset, with `cuts` and its
+        // differences both in reference order.
+        int64_t moved = 0;
+        size_t next = 0;
+        for (size_t c = 0; c < cuts.size(); ++c) {
+            const optional<FlatDifference>& own = cuts[c].on_strand[s];
+            if (!own) {
+                continue;
+            }
+            for (; next < strands[s].differences.size()
+                   && strands[s].differences[next].ref_begin < own->ref_begin; ++next) {
+                const FlatDifference& before = strands[s].differences[next];
+                moved += (int64_t)before.own_size() - (int64_t)(before.ref_end - before.ref_begin);
+            }
+            const auto from = (size_t)((int64_t)own->ref_begin + moved);
+            const auto first = std::ranges::upper_bound(at, from, {}, [s](const PhaseCut& cut) { return cut.at[s]; });
+            const auto last = std::ranges::lower_bound(first, at.end(), from + own->own_size(), {},
+                                                       [s](const PhaseCut& cut) { return cut.at[s]; });
+            if (phase_set_of[c] < 0) {
+                phase_set_of[c] = first == at.begin() ? phase_set : (first - 1)->phase_set;
+            }
+            phase_cuts_in[c] = std::max(phase_cuts_in[c], (size_t)std::max<ptrdiff_t>(last - first, 0));
+        }
+    }
+    for (size_t c = 0; c < cuts.size(); ++c) {
+        if (phase_set_of[c] < 0) {
+            phase_set_of[c] = phase_set;
+        }
+        for (const size_t route : cuts[c].routes) {
+            routes[route]->phase_set = phase_set_of[c];
+        }
+    }
+}
+
 void FlatRun::cut_differences() {
     cuts.clear();
     // Each difference, in the order of its reference bases, then of its bases and then of its
@@ -1158,12 +1196,16 @@ void BlockRecordWriter::cut_flat(const PathPositionHandleGraph& graph, const Fla
             }
         }
         string& gt = fields["GT"].front();
-        std::ranges::replace(gt, run.phase_set >= 0 ? '/' : '|', run.phase_set >= 0 ? '|' : '/');
+        const int64_t phase_set = run.phase_set_of.empty() ? run.phase_set : run.phase_set_of[flat.cuts[i]];
+        std::ranges::replace(gt, phase_set >= 0 ? '/' : '|', phase_set >= 0 ? '|' : '/');
         fields.erase("PS");
         std::erase(line.format, "PS");
-        if (run.phase_set >= 0) {
+        if (phase_set >= 0) {
             line.format.emplace_back("PS");
-            fields["PS"] = {std::to_string(run.phase_set)};
+            fields["PS"] = {std::to_string(phase_set)};
+        }
+        if (!run.phase_cuts_in.empty() && run.phase_cuts_in[flat.cuts[i]] > 0) {
+            line.info[PHASE_BREAKS_INFO] = {std::to_string(run.phase_cuts_in[flat.cuts[i]])};
         }
         // The walk that spells each allele, where whole steps do.
         const FlatCut& cut = run.cuts[flat.cuts[i]];

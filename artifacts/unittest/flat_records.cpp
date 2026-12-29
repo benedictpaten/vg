@@ -20,6 +20,28 @@ namespace unittest {
 
 using namespace vg::multipass;
 
+TEST_CASE("The records of a run have the phase set where each starts on its strand", "[flat_records]") {
+    // Strand 0 has 100 bases more than the reference after base 50, and a base of its own at 200 and
+    // at 400. Strand 1 has a base of its own at 300.
+    FlatRun run;
+    run.reference = string(500, 'A');
+    run.phase_set = 1;
+    run.strands.resize(2);
+    run.strands[0].differences = {FlatDifference{50, 50, string(100, 'C'), {}, {}}, FlatDifference{200, 201, "C", {}, {}},
+                                  FlatDifference{400, 401, "C", {}, {}}};
+    run.strands[1].differences = {FlatDifference{300, 301, "G", {}, {}}};
+    run.cut_differences();
+    REQUIRE(run.cuts.size() == 4);
+    // The strands are cut in the inserted bases, and after 250 bases of the reference.
+    run.cut_phase({{{100, 50}, 2}, {{350, 250}, 3}});
+    REQUIRE(run.phase_set_of == vector<int64_t>{1, 2, 3, 3});
+    REQUIRE(run.phase_cuts_in == vector<size_t>{1, 0, 0, 0});
+    // A base is after the cut before it.
+    run.cut_phase({{{300, 200}, 2}});
+    REQUIRE(run.phase_set_of == vector<int64_t>{1, 2, 2, 2});
+}
+
+
 /// Return whether `records` spell every strand of `run`, whose reference's first base is at
 /// position `first_position`, by the check `vg call` makes with `--check-output`. The
 /// entries of each GT are taken as the strands in order, whichever separator it has.

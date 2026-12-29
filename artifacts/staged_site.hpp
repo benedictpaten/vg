@@ -16,6 +16,7 @@
 #include "descent_policy.hpp"
 #include "linkage_model.hpp"
 #include "panel_lookup.hpp"
+#include "phase_breaks.hpp"
 #include "read_likelihood_caller.hpp"
 #include "region_marks.hpp"
 #include "site_values.hpp"
@@ -210,6 +211,10 @@ struct StagedSite {
     /// Whether the assembly itself says which strand after the site goes on from which before it:
     /// reads link the flanks along the assembled alleles (`AlleleProposal::links_flanks`).
     bool assembly_links_flanks = false;
+
+    /// Where the reads do not say how the assembled alleles go on as strands
+    /// (`AlleleProposal::breaks`), or null.
+    shared_ptr<const PairBreaks> phase_breaks;
 
     /// Return the fill of allele `allele`, or null where it is not assembled.
     const AlleleFill* fill_of(int allele) const {
