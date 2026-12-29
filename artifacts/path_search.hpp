@@ -115,16 +115,35 @@ struct PathAnswer {
     bool margins_proved = false;
     /// How many matchings were made.
     size_t matchings = 0;
+    /// How much of the budget was used.
+    double spent = 0.0;
+    /// How many units each group has that was searched apart from the others.
+    std::vector<int> groups;
+    /// Where there is no `best`, the units of a group that has no paths, or if none is certain not to
+    /// have any, of all groups for which none were found.
+    std::vector<size_t> pathless;
 };
 
 /**
  * Return the cheapest pair of paths, and how much more the others cost, up to `margin`.
  *
- * The search stops when it has used `budget`, in edges of the matchings it made times their nodes.
+ * Units that can take no unitig in common are searched apart, and unitigs and steps that no path can
+ * take from flank to flank are left out of it first.
+ *
+ * For several units it begins with paths that are found one unit at a time, each unit's again and
+ * again beside those of the others until none gets cheaper. They are only to have an answer early: the
+ * search goes on from there and does not depend on them, but for which of two that cost the same it gives.
+ *
+ * The search stops when it has used `budget`, in edges of the matchings it made times their nodes, and
+ * in what it went through to share matchings out among units. All groups have the one budget.
  * What it had found by then is the answer, and not proved. This is a count and not a time so that a
  * call does not depend on what else the machine does.
  */
 PathAnswer cheapest_paths(const PathProblem& problem, double margin, double budget);
+
+/// Look for any paths at all, and stop at the first. `pathless` of what it returns is empty where there
+/// are some, and `proved` says whether it is certain that there are none.
+PathAnswer any_paths(const PathProblem& problem, double budget);
 
 /// Return whether each unit's two paths can be made of the graph at all but for circles and for which
 /// flanks they join.

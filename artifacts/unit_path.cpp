@@ -1417,7 +1417,7 @@ UnitPaths UnitTracer::run() {
     const PathAnswer answer = cheapest_paths(as_problem(), OPEN_MARGIN, SEARCH_BUDGET);
     best.least = answer.least;
     best.proved = answer.proved;
-    if (!answer.best || !answer.proved) {
+    if (!answer.best) {
         best.declined = answer.proved ? "nopath" : "undecided";
         return best;
     }
@@ -1482,7 +1482,7 @@ UnitPaths UnitTracer::alleles_of(const PathAnswer& answer, const vector<int>& ta
     for (int strand = 0; strand < 2; ++strand) {
         const Path& path = paths[strand];
         best.alleles[strand]->one_piece =
-            own_flanks && best.open_phase == 0 && best.open_order == 0 && !at_end(0) && !at_end(1) && !path.start->contig && !path.stop->contig
+            own_flanks && answer.proved && answer.margins_proved && best.open_phase == 0 && best.open_order == 0 && !at_end(0) && !at_end(1) && !path.start->contig && !path.stop->contig
             && std::ranges::all_of(path.steps, &Step::linked)
             && std::ranges::none_of(path.unitigs(), [&](size_t x) { return taken[x / 2] > 1; });
     }
@@ -1631,7 +1631,32 @@ PoolPaths UnitTracer::run_all(vector<UnitTracer>& units) {
     }
     PathProblem problem;
     PathAnswer answer;
-    while (true) {
+    // One budget for all that is searched here, however many units there are and however often.
+    auto count = [&](const PathAnswer& found) {
+        pool.spent += found.spent;
+        pool.matchings += found.matchings;
+    };
+    auto decline = [&](const UnitTracer* unit, const string& why) {
+        UnitPaths& paths = pool.units[(size_t)(unit - units.data())];
+        paths.proved = why != "undecided";
+        paths.declined = why;
+    };
+    // A unit that has no paths alone would leave none for all together.
+    if (units.size() > 1) {
+        vector<const UnitTracer*> with_paths;
+        for (const UnitTracer* unit : tracing) {
+            const PathAnswer alone = any_paths(unit->as_problem(),
+                                               (SEARCH_BUDGET - pool.spent) / (double)(units.size() + 1));
+            count(alone);
+            if (alone.pathless.empty()) {
+                with_paths.push_back(unit);
+            } else {
+                decline(unit, alone.proved ? "nopath" : "undecided");
+            }
+        }
+        tracing = std::move(with_paths);
+    }
+    while (!tracing.empty()) {
         problem = tracing.front()->as_problem();
         problem.units = (int)tracing.size();
         for (size_t k = 1; k < tracing.size(); ++k) {
@@ -1640,45 +1665,34 @@ PoolPaths UnitTracer::run_all(vector<UnitTracer>& units) {
                 problem.fits.push_back(fit);
             }
         }
-        answer = cheapest_paths(problem, OPEN_MARGIN, SEARCH_BUDGET * (double)tracing.size());
-        if (answer.best && answer.proved) {
+        answer = cheapest_paths(problem, OPEN_MARGIN, SEARCH_BUDGET - pool.spent);
+        count(answer);
+        pool.groups = answer.groups;
+        if (answer.best) {
             break;
         }
-        // Those that have none alone are why, or else there is no answer for all of them.
-        vector<const UnitTracer*> with_paths;
-        for (const UnitTracer* unit : tracing) {
-            if (tracing.size() > 1) {
-                const PathAnswer alone = cheapest_paths(unit->as_problem(), 0.0, SEARCH_BUDGET);
-                if (alone.best || !alone.proved) {
-                    with_paths.push_back(unit);
-                    continue;
-                }
+        // The units that share unitigs with none of those without paths are still to be traced.
+        for (const size_t k : answer.pathless) {
+            decline(tracing[k], !answer.proved ? "undecided" : units.size() > 1 ? "crowded" : "nopath");
+            tracing[k] = nullptr;
+        }
+        std::erase(tracing, nullptr);
+    }
+    if (tracing.empty()) {
+        // They are all declined, and where not for one reason it is the least certain that counts.
+        for (const string why : {"undecided", "crowded", "nopath"}) {
+            if (std::ranges::any_of(pool.units, [&](const UnitPaths& one) { return one.declined == why; })) {
+                pool.declined = why;
+                break;
             }
-            UnitPaths& paths = pool.units[(size_t)(unit - units.data())];
-            paths.proved = tracing.size() > 1 || answer.proved;
-            paths.declined = paths.proved ? "nopath" : "undecided";
         }
-        if (with_paths.empty()) {
-            pool.proved = answer.proved;
-            pool.declined = answer.proved ? "nopath" : "undecided";
-            return pool;
-        }
-        if (with_paths.size() == tracing.size()) {
-            pool.least = answer.least;
-            pool.proved = answer.proved;
-            pool.declined = answer.proved ? "crowded" : "undecided";
-            for (const UnitTracer* unit : tracing) {
-                UnitPaths& paths = pool.units[(size_t)(unit - units.data())];
-                paths.proved = answer.proved;
-                paths.declined = pool.declined;
-            }
-            return pool;
-        }
-        tracing = std::move(with_paths);
+        pool.proved = pool.declined != "undecided";
+        pool.least = pool.declined == "crowded" ? answer.least : 0.0;
+        return pool;
     }
     pool.cost = answer.best->cost;
     pool.least = answer.least;
-    pool.proved = true;
+    pool.proved = answer.proved;
     for (const vector<double>* dearer : {&answer.without, &answer.fewer, &answer.more}) {
         pool.margin = std::min(pool.margin, std::ranges::min(*dearer));
     }

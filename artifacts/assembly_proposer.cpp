@@ -3641,7 +3641,7 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
     detail << ";joins=" << paths.joins << ";open-phase=" << paths.open_phase << ";open-order="
            << paths.open_order << ";open-unitigs=" << paths.open_unitigs << ',' << paths.open_bases;
     if (!paths.proved) {
-        detail << ";least=" << paths.least;
+        detail << ";unproved;least=" << paths.least << ";gap=" << paths.cost - paths.least;
     }
     detail << ";left-unitigs=" << paths.left_unitigs << ',' << paths.left_bases;
     for (size_t k = 0; k < paths.apart.size(); ++k) {
