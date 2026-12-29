@@ -791,6 +791,16 @@ bool place_on_walk(const Alignment& forward, int64_t shift, const vector<gbwt::n
     return path.mapping_size() > 0;
 }
 
+optional<size_t> RebuiltSiteReads::phase_set_at(size_t from, size_t to, size_t bound) const {
+    const size_t middle = from + (to - from) / 2;
+    if (cuts.empty() || middle < reads->site_from || middle >= reads->site_to) {
+        return std::nullopt;
+    }
+    const size_t before = reads->site_from + bound;
+    const auto piece = std::ranges::upper_bound(cuts, middle - std::min(middle, before));
+    return phase_sets.at((size_t)(piece - cuts.begin()));
+}
+
 GafCounts write_gaf(const string& in, const string& out, const OutputGraph& graph,
                     const vector<CalledPath>& paths, const vector<RebuiltSiteReads>& rebuilt,
                     const function<optional<pair<int, size_t>>(string_view)>& strand_of,
@@ -802,6 +812,8 @@ GafCounts write_gaf(const string& in, const string& out, const OutputGraph& grap
     // aligns, by read name.
     map<string, Alignment> moved;
     map<string, size_t> aligned_bases;
+    // The PS of the reads on alleles whose phase is cut.
+    unordered_map<string, size_t> phase_set_of;
     for (const RebuiltSiteReads& site : rebuilt) {
         // The called path of the site's strand that crosses it, and where its start bound node
         // begins on the path.
@@ -845,6 +857,18 @@ GafCounts write_gaf(const string& in, const string& out, const OutputGraph& grap
                     return (int64_t)std::min(RealignedReads::node_length,
                                              total > begin ? total - begin : 0);
                 });
+            }
+            if (!site.cuts.empty()) {
+                optional<pair<size_t, size_t>> on;
+                for (const Mapping& mapping : forward.path().mapping()) {
+                    const size_t at = (size_t)(mapping.position().node_id() - 1) * RealignedReads::node_length
+                                      + (size_t)mapping.position().offset();
+                    on = make_pair(on ? on->first : at, at + (size_t)mapping_from_length(mapping));
+                }
+                const size_t bound = graph.length(gbwt::Node::id(site.start));
+                if (const auto phase_set = on ? site.phase_set_at(on->first, on->second, bound) : std::nullopt) {
+                    phase_set_of.emplace(name, *phase_set);
+                }
             }
             Alignment on_walk;
             if (!place_on_walk(forward, shift, walk, output_sequence, on_walk)) {
@@ -903,7 +927,10 @@ GafCounts write_gaf(const string& in, const string& out, const OutputGraph& grap
         }
         ++counts.records;
         const string name = text.substr(0, text.find('\t'));
-        const optional<pair<int, size_t>> strand = strand_of(name);
+        optional<pair<int, size_t>> strand = strand_of(name);
+        if (const auto cut = phase_set_of.find(name); strand && cut != phase_set_of.end()) {
+            strand->second = cut->second;
+        }
         const string tags = strand ? "\tHP:i:" + to_string(strand->first + 1) + "\tPS:i:"
                                          + to_string(strand->second)
                                    : string();

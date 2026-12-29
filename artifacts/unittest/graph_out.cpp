@@ -453,6 +453,18 @@ TEST_CASE("The GAF tags reads with their strand and moves the reads of a rebuilt
     const string out_name = string(in_name) + ".gaf.gz";
     const GafCounts counts = write_gaf(in_name, out_name, out, paths, rebuilt, strand_of, false, false);
     const vector<string> lines = read_lines(out_name);
+    // Cut after the first base between the bounds, the read whose middle is on the second is in the PS
+    // after the cut, and those that are not on the allele keep theirs.
+    vector<RebuiltSiteReads> cut = rebuilt;
+    cut[0].cuts = {1};
+    cut[0].phase_sets = {1, 77};
+    write_gaf(in_name, out_name, out, paths, cut, strand_of, false, false);
+    const vector<string> cut_lines = read_lines(out_name);
+    REQUIRE(cut_lines[0] == lines[0]);
+    REQUIRE(cut_lines[1].ends_with("\tHP:i:1\tPS:i:77"));
+    REQUIRE(cut_lines[2] == lines[2]);
+    REQUIRE(cut[0].phase_set_at(2, 4, 8) == 1);
+    REQUIRE(!cut[0].phase_set_at(0, 2, 8));
     std::remove(in_name);
     std::remove(out_name.c_str());
     REQUIRE(counts.records == 3);

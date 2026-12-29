@@ -176,6 +176,16 @@ struct RebuiltSiteReads {
     gbwt::node_type start = 0;
     gbwt::node_type end = 0;
     shared_ptr<const RealignedReads> reads;
+    /// Where the strand's phase is cut inside the site, as offsets in its bases between the bounds, in
+    /// order, and the `PS` of the piece before the first cut and of that after each. Empty where it is
+    /// not cut.
+    vector<size_t> cuts = {};
+    vector<size_t> phase_sets = {};
+
+    /// Return the `PS` of the piece of the site that the middle of [from, to), bases of the allele with
+    /// flanks of which `bound` are the start bound's, is on, or nothing where it is on a flank or the
+    /// site is not cut.
+    optional<size_t> phase_set_at(size_t from, size_t to, size_t bound) const;
 };
 
 /**
@@ -217,7 +227,8 @@ void write_maybe_compressed(const string& path, bool compress,
  * A record whose read has a strand (`strand_of`, giving 0 or 1 and the PS) gets `HP:i:` (strand +
  * 1) and `PS:i:`. A read on the strand of a rebuilt allele in `rebuilt`, which was aligned to the
  * allele and has one record, is written as that alignment, put on the called path of that strand
- * in place of its record. With a split graph, each record's walk is given in the output nodes.
+ * in place of its record. Where the phase is cut inside the allele, the read's PS is that of the piece
+ * its middle is on; one with several records is on no piece and keeps its strand's. With a split graph, each record's walk is given in the output nodes.
  *
  * With `check`, each moved record is checked against the output graph: each
  * mapping is on a node of it, within the node's bases, and the record aligns as many read bases

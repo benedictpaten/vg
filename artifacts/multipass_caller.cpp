@@ -1467,6 +1467,10 @@ void MultiPassCaller::render_retained_records() {
                                     gbwt::Node::encode(graph.get_id(walk.front()), graph.get_is_reverse(walk.front())),
                                     gbwt::Node::encode(graph.get_id(walk.back()), graph.get_is_reverse(walk.back())),
                                     site.alleles.realigned[*trav]});
+                                if (const auto cut = cut_sites.find(site.record_key); cut != cut_sites.end()) {
+                                    rebuilt_reads.back().cuts = cut->second.cuts[strand];
+                                    rebuilt_reads.back().phase_sets = cut->second.phase_sets;
+                                }
                             }
                         } else if (!site.alleles.spelled_by_walk(*trav)) {
                             kept.add_edit_site(graph, site.record_key, strand,
