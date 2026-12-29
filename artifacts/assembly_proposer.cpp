@@ -165,7 +165,9 @@ struct AssemblyProposer::Unit {
     /// `AssemblyOptions::pool_near`, whether it was made of several units, whose sites are then never
     /// made one site.
     bool pooled = false;
-    /// Where its reads are assembled with other units', the names of those taken on its own nodes.
+    /// Where its reads are assembled with other units', or under `AssemblyOptions::charge_own_reads`,
+    /// the names of those that reach the unit itself, with `min_window_bases` bases or more on its
+    /// nodes between its flanks.
     unordered_set<string> own_reads;
     /// Whether it is a repeat run (`repeat_runs`).
     bool repeat = false;
@@ -2860,6 +2862,39 @@ unordered_set<nid_t> AssemblyProposer::read_nodes(const Parts& parts, const vect
     return in_window;
 }
 
+unordered_set<nid_t> AssemblyProposer::nodes_between_flanks(const Parts& parts,
+                                                          const vector<StagedSite*>& sites,
+                                                          const Unit& unit) const {
+    unordered_set<nid_t> nodes;
+    vector<pair<handle_t, handle_t>> site_bounds;
+    auto add_walks = [&](const array<optional<Window>, 2>& windows) {
+        for (const optional<Window>& window : windows) {
+            if (window) {
+                for (const handle_t& node : window->walk) {
+                    nodes.insert(parts.graph->get_id(node));
+                }
+            }
+        }
+    };
+    auto add_site = [&](const StagedSite& site) {
+        if (!parts.sites->is_edit(site.net)) {
+            site_bounds.emplace_back(parts.sites->get_site_start(site.net),
+                                     parts.sites->get_site_end(site.net));
+        }
+    };
+    for (size_t k = 0; k < unit.members.size(); ++k) {
+        add_walks(unit.windows[k]);
+        add_site(*sites[unit.members[k]]);
+    }
+    if (unit.span) {
+        add_walks(unit.span->windows);
+        for (const StagedSite* site : unit.span->sites) {
+            add_site(*site);
+        }
+    }
+    return unit_read_nodes(*parts.graph, site_bounds, std::move(nodes));
+}
+
 void AssemblyProposer::prepare(const Parts& parts, const vector<StagedSite*>& sites,
                                const vector<Unit*>& pool) const {
     const PathPositionHandleGraph& graph = *parts.graph;
@@ -2867,7 +2902,9 @@ void AssemblyProposer::prepare(const Parts& parts, const vector<StagedSite*>& si
     // The bound nodes of each unit's sites, which a read spanning the unit visits, and the nodes
     // the reads are taken on, those of every unit.
     vector<unordered_set<nid_t>> bounds(pool.size());
-    vector<unordered_set<nid_t>> nodes_of(pool.size());
+    // Where each unit is charged by its own reads, the nodes of each itself, without its flanks.
+    const bool charge_own = pool.size() > 1 || options.charge_own_reads;
+    vector<unordered_set<nid_t>> itself(pool.size());
     unordered_set<nid_t> in_window;
     // Each site of the units, with its windows.
     vector<pair<const StagedSite*, const array<optional<Window>, 2>*>> members;
@@ -2887,7 +2924,9 @@ void AssemblyProposer::prepare(const Parts& parts, const vector<StagedSite*>& si
             in_window = std::move(nodes);
         } else {
             in_window.insert(nodes.begin(), nodes.end());
-            nodes_of[p] = std::move(nodes);
+        }
+        if (charge_own) {
+            itself[p] = nodes_between_flanks(parts, sites, one);
         }
     }
     const vector<pair<nid_t, nid_t>> ranges = id_ranges(in_window);
@@ -2914,10 +2953,10 @@ void AssemblyProposer::prepare(const Parts& parts, const vector<StagedSite*>& si
             unit.short_reads.note(0, on_window, min_window_bases);
             return;
         }
-        for (size_t p = 0; p < pool.size() && pool.size() > 1; ++p) {
+        for (size_t p = 0; p < pool.size() && charge_own; ++p) {
             size_t on_unit = 0;
             for (const nid_t id : nodes) {
-                on_unit += nodes_of[p].contains(id) ? graph.get_length(graph.get_handle(id)) : 0;
+                on_unit += itself[p].contains(id) ? graph.get_length(graph.get_handle(id)) : 0;
             }
             if (on_unit >= min_window_bases) {
                 pool[p]->own_reads.insert(aln.name());
@@ -3061,7 +3100,15 @@ void AssemblyProposer::finish_pool(const Parts& parts, const vector<StagedSite*>
                                    AssemblyCounts& counts, ostream& report,
                                    const RealignRunner& run_tasks) const {
     Unit& first = *pool.front();
+    auto charge = [](Unit& unit) {
+        for (Assembly& assembly : unit.assemblies) {
+            assembly.result.unitigs.share = own_shares(assembly.result.unitig_reads, unit.own_reads);
+        }
+    };
     if (pool.size() == 1) {
+        if (options.charge_own_reads) {
+            charge(first);
+        }
         finish(parts, sites, first, selected, proposed, build, counts, report, run_tasks);
         first = Unit();
         return;
@@ -3077,9 +3124,7 @@ void AssemblyProposer::finish_pool(const Parts& parts, const vector<StagedSite*>
         } else {
             unit.assemblies = std::move(assemblies);
         }
-        for (Assembly& assembly : unit.assemblies) {
-            assembly.result.unitigs.share = own_shares(assembly.result.unitig_reads, unit.own_reads);
-        }
+        charge(unit);
         if (p > 0 && has_reads) {
             unit.directory = temp_file::create_directory();
         }

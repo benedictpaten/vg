@@ -247,6 +247,10 @@ struct AssemblyOptions {
     /// them a repeat run, and the sites of units pooled are made alleles one by one, as before units
     /// were pooled by their links alone. Kept for comparing the two; not for use.
     bool pool_near = false;
+    /// Whether a unit assembled by itself is, as units assembled together always are, charged for a
+    /// unitig that its paths leave out only by the share of the unitig's reads that reach the unit
+    /// itself (`own_shares`), and not for reads on its flanks alone.
+    bool charge_own_reads = false;
     int64_t pool_distance = 5'000'000;
     /// Which stretches of a chain are assembled as one site because they hold copies of a repeat
     /// that the reads cannot tell apart (`repeat_units`).
@@ -711,7 +715,8 @@ bool walk_on(const PathPositionHandleGraph& graph, const AlleleSplicer& splicer,
  * copies of one another: many repeats send reads to a few sinks. Each unit keeps its sites, its run
  * and its flanks, and its alleles are the paths between those through the one graph. The unitigs its
  * paths leave out are the other units' for the most part, so it is charged for each only the share of
- * the unitig's reads that are its own (`own_shares`); otherwise its paths would run through the other
+ * the unitig's reads that reach the unit itself (`own_shares`). Reads on its flanks alone do not
+ * count, as what they make can be of beyond the flanks. Otherwise its paths would run through the other
  * units, which cost more to leave out than any join does to take. A call of some
  * chromosomes alone reads only their units, so it does not pool units with partners on others; it
  * says where a unit has reads that point to one.
@@ -888,6 +893,11 @@ private:
                                     const vector<const array<optional<Window>, 2>*>& windows,
                                     const Span* span, unordered_set<nid_t>& bounds,
                                     size_t& window_nodes) const;
+
+    /// Return the nodes of `unit` itself: those of its sites and of its run, whatever walk is called
+    /// there, and not those of its flanks.
+    unordered_set<nid_t> nodes_between_flanks(const Parts& parts, const vector<StagedSite*>& sites,
+                                              const Unit& unit) const;
 
     /// A unit as `link_units` is given it: its sites, their windows, and its run, if it has one.
     struct LinkedUnit {
