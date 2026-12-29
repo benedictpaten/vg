@@ -13,6 +13,7 @@
 
 #include "../src/utility.hpp"
 #include "external_program.hpp"
+#include "stage_timer.hpp"
 
 namespace vg::multipass {
 
@@ -174,6 +175,7 @@ Realigned realign_reads(const vector<string>& alleles, const vector<ReadRecord>&
         alignment.set_mapping_quality(std::min(alignment.mapping_quality(), read.mapping_quality));
         target.aligned[k].emplace(std::move(alignment), read.bases);
     };
+    StageTimer timed("realignment: indexes", 5.0);
     // Each allele's graph and indexes are built at once, each on threads of its own: an allele of
     // megabases takes tens of seconds, much of it on one thread.
     {
@@ -187,6 +189,7 @@ Realigned realign_reads(const vector<string>& alleles, const vector<ReadRecord>&
             builder.join();
         }
     }
+    timed.next("realignment: giraffe");
     // The runs of giraffe. Each run loads its allele's indexes again and starts on few reads at a
     // time, so an allele's reads are split only as far as it takes for the alleles' runs to fill
     // the runs that can go at once three times over, and into runs of no fewer than
