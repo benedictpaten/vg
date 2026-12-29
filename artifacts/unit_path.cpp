@@ -520,17 +520,18 @@ void UnitTracer::find_steps() {
     }
     for (const auto& [ends, overlaps] : ends_on) {
         // Overlaps that the assembler gives no link for, not so long that the two ends' alignments
-        // leave some of one out. One shorter than those it gives costs what one of its own would.
+        // leave some of one out, nor much shorter than those it does give, as reads link the longest.
         const auto& [x, y] = ends;
         const auto back = ends_on.find({flip(y), flip(x)});
         if (back == ends_on.end()) {
             continue;
         }
+        const double least = options.near_longest * (double)std::max(longest[x], longest[flip(y)]);
         const size_t most = std::min({2 * options.tip, unitigs[x].second.size() - 1,
                                       unitigs[y].second.size() - 1});
         for (const auto& [overlap, differences] : overlaps) {
             for (const auto& [other, other_differences] : back->second) {
-                if (overlap > most
+                if ((double)overlap < least || overlap > most
                     || std::max(overlap, other) - std::min(overlap, other) > options.end_slack) {
                     continue;
                 }

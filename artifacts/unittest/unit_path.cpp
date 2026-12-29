@@ -144,6 +144,11 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         REQUIRE(paths.alleles[0]->contigs == vector<string>{"b+", "c+"});
         REQUIRE(right_alleles(paths));
         REQUIRE(paths.worst == Approx(2.0));
+        // Where by half as much again, that c is not linked says that it is not next.
+        const string far = strands[0].substr(60'000, 15'000) + sequences.make(20'000);
+        const UnitPaths apart = trace({unitigs[0], unitigs[1], unitigs[2], {"e", far}}, {},
+                                      {{"b", false, "e", false, 15'000}});
+        REQUIRE((apart.one_path || !apart.declined.empty()));
     }
     SECTION("A contig gives the bases between two unitigs") {
         const UnitPaths paths = trace({{"a", strands[1]}, {"b", strands[0].substr(0, 70'000)},
