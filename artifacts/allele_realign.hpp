@@ -103,9 +103,11 @@ struct PairFit {
     size_t unspanned = 0;
     /// The sum over the reads of the score of each one's better alignment, 0 for one with none.
     int64_t score = 0;
-    /// Whether reads link the two flanks along either allele: some `LINKING_READS` have each of the
+    /// Whether reads link the two flanks along each allele: some `LINKING_READS` have each of the
     /// site's bases between two of the read's own that this allele has and the other lacks. Reads
     /// that run through where the alleles are alike fit both, and do not say how the strands go on.
+    /// Along one of them alone, reads of both strands may be linked by a base that the other has
+    /// wrong.
     bool linked = false;
 
     /// Return whether the reads find either of the first two at fault.

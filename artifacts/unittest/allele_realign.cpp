@@ -325,6 +325,25 @@ TEST_CASE("Reads speak against a pair of alleles that lacks one strand's", "[all
     REQUIRE(alike.unspanned == 0);
     REQUIRE(alike.unexplained == 0);
     REQUIRE(!alike.linked);
+    // One of the two has a wrong base in that stretch, as one of two unitigs of it may, and each goes
+    // on as the other strand after it. Reads of both strands have the right base, so that along one
+    // allele they go from difference to difference. Along the other none has the wrong one.
+    const array<string, 2> crossed{first.substr(0, 14'000) + second.substr(14'000),
+                                   second.substr(0, 14'000) + first.substr(14'000)};
+    array<string, 2> wrong = crossed;
+    wrong[1][14'000] = wrong[1][14'000] == 'A' ? 'C' : 'A';
+    array<RealignedReads, 2> reads;
+    for (int a = 0; a < 2; ++a) {
+        reads[a].length = wrong[a].size();
+        reads[a].site_from = 5'000;
+        reads[a].site_to = 23'000;
+        for (size_t k = 0; k < 60; ++k) {
+            const size_t at = (k / 2) * 1'000;
+            reads[a].by_read.emplace(std::to_string(k), aligned(wrong[a], (k % 2 == 0 ? first : second).substr(at, 10'000),
+                                                                at, k % 4 < 2));
+        }
+    }
+    REQUIRE(!pair_fit({&reads[0], &reads[1]}, [](const string&) { return true; }).linked);
 }
 
 TEST_CASE("A pair of alleles is replaced only where the reads find it at fault and another less so",

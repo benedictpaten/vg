@@ -364,7 +364,7 @@ static optional<pair<size_t, size_t>> told_apart(const Alignment& own, const Ali
 
 PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
                  const function<bool(const string&)>& counted) {
-    PairFit fit;
+    PairFit fit{.linked = true};
     for (int strand = 0; strand < 2; ++strand) {
         const RealignedReads& own = *by_allele[strand];
         const RealignedReads& other = *by_allele[1 - strand];
@@ -447,9 +447,9 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
         std::partial_sum(across.begin(), across.end(), across.begin());
         std::partial_sum(through.begin(), through.end(), through.begin());
         std::partial_sum(linking.begin(), linking.end(), linking.begin());
-        fit.linked = fit.linked || (own.site_from < own.site_to
-                                    && std::all_of(linking.begin() + own.site_from, linking.begin() + own.site_to,
-                                                   [](int32_t reads) { return reads >= (int32_t)LINKING_READS; }));
+        fit.linked = fit.linked && own.site_from < own.site_to
+                     && std::all_of(linking.begin() + own.site_from, linking.begin() + own.site_to,
+                                    [](int32_t reads) { return reads >= (int32_t)LINKING_READS; });
         for (size_t at = std::max(own.site_from, THROUGH_MARGIN);
              at < own.site_to && at + THROUGH_MARGIN < own.length; ++at) {
             fit.unspanned += through[at] == 0;
