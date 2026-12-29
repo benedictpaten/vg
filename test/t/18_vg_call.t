@@ -9,7 +9,7 @@ PATH=../bin:$PATH # for vg
 # FORMAT field shifts every later one, which broke four assertions here that were not
 # testing field order at all -- one of them silently compared BL against a GQ threshold.
 
-plan tests 259
+plan tests 262
 
 # Toy example of hand-made pileup (and hand inspected truth) to make sure some
 # obvious (and only obvious) SNPs are detected by vg call
@@ -1472,3 +1472,53 @@ vg call rcn.gbz --read-likelihood --gam rcn.gam -t 1 -s samp --read-consensus 2>
 is "$(cmp -s rcn.implied.vcf rcn.explicit.vcf && grep -vc '^#' rcn.explicit.vcf)" "2" \
    "call: --read-consensus gives the same calls with and without --read-likelihood"
 rm -f rcn.gfa rcn.gbz rcn.json rcn.gam rcn.implied.vcf rcn.explicit.vcf
+
+# --assemble-alleles: a graph of 100 bubbles 1 kb apart, the 50th of 20 kb on each side, and error-free
+# 15 kb reads of a sample whose second haplotype has 5 kb that is not in the graph in the middle of that.
+# No read spans the bubble. The random bases come from a generator of the test's own, the same in any awk.
+if command -v hifiasm > /dev/null && command -v minimap2 > /dev/null; then
+  awk -v gfa=asm.gfa -v fa=asm.reads.fa '
+function base() { seed = (seed * 16807) % 2147483647; return substr("ACGT", int(seed / 65536) % 4 + 1, 1) }
+function bases(n,   s) { s = ""; while (n-- > 0) s = s base(); return s }
+BEGIN {
+  seed = 7; n = 100; walk0 = ""; walk1 = ""
+  print "H\tVN:Z:1.1\tRS:Z:GRCh" > gfa
+  for (i = 0; i <= n; i++) {
+    s = bases(999); id = 3 * i + 1
+    print "S\t" id "\t" s > gfa
+    h0 = h0 s; h1 = h1 s; walk0 = walk0 ">" id; walk1 = walk1 ">" id
+    if (i < n) {
+      # The 50th has 20 kb on either side. The insertion is in the middle of one.
+      a = i == 49 ? bases(20000) : "A"; c = i == 49 ? bases(20000) : "C"
+      print "S\t" id + 1 "\t" a > gfa; print "S\t" id + 2 "\t" c > gfa
+      print "L\t" id "\t+\t" id + 1 "\t+\t0M" > gfa; print "L\t" id "\t+\t" id + 2 "\t+\t0M" > gfa
+      print "L\t" id + 1 "\t+\t" id + 3 "\t+\t0M" > gfa; print "L\t" id + 2 "\t+\t" id + 3 "\t+\t0M" > gfa
+      own = i == 49 ? substr(c, 1, 10000) bases(5000) substr(c, 10001) : c
+      h0 = h0 a; h1 = h1 own; walk0 = walk0 ">" id + 1; walk1 = walk1 ">" id + 2
+      len += 999 + length(a)
+    }
+  }
+  len += 999
+  print "W\tGRCh\t0\tchr1\t0\t" len "\t" walk0 > gfa
+  print "W\tpanel\t1\tchr1\t0\t" len "\t" walk0 > gfa; print "W\tpanel\t2\tchr1\t0\t" len "\t" walk1 > gfa
+  for (at = 1; at + 14999 <= length(h1); at += 600) {
+    if (at + 14999 <= length(h0)) printf ">a%d\n%s\n", ++k, substr(h0, at, 15000) > fa
+    printf ">b%d\n%s\n", ++k, substr(h1, at + 300, 15000) > fa
+  }
+}'
+  vg gbwt -G asm.gfa --gbz-format -g asm.gbz 2>/dev/null
+  vg autoindex -G asm.gbz -w lr-giraffe -p asm 2>/dev/null
+  vg giraffe -b hifi -Z asm.gbz -d asm.dist -m asm.longread.withzip.min -z asm.longread.zipcodes \
+      -f asm.reads.fa > asm.gam 2>/dev/null
+  vg call asm.gbz --read-likelihood --phased --gam asm.gam --preset hifi --read-consensus \
+      --assemble-alleles --progress -s samp -t 4 --fasta-out asm.fa > asm.vcf 2> asm.err
+  is "$(grep -c 'result=taken' asm.err)" "1" "call: --assemble-alleles finds two paths through the contig graph of a site no read spans, with --preset hifi"
+  is "$(awk '/^>/ {if (n) print n; n = 0; next} {n += length($0)} END {print n}' asm.fa | sort -n | tr '\n' ' ')" "120998 125998 " \
+     "and writes the 5 kb that the graph does not have, in one haplotype"
+  is "$(grep -c 'agree on what neither path.s allele has at 0 places in 50000 bases, 0 bases no read runs through' asm.err)" "1" \
+     "and the reads say nothing against the alleles"
+  rm -f asm.gfa asm.reads.fa asm.gbz asm.dist asm.longread.withzip.min asm.longread.zipcodes asm.gam \
+      asm.vcf asm.err asm.fa
+else
+  for i in 1 2 3; do is 1 1 "call: --assemble-alleles not tested, as hifiasm or minimap2 is not on PATH"; done
+fi
