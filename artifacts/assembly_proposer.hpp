@@ -492,6 +492,31 @@ array<vector<BoundCandidate>, 2> bound_candidates(
         const function<optional<ScaffoldBoundPair>(int, const handle_t&)>& position,
         size_t& stopped);
 
+/// The guides of a unit's two strands with its bounds moved outward, and the places its start bound
+/// and its end bound moved to, where they did.
+struct GrownGuides {
+    array<ScaffoldGuide, 2> guides;
+    array<optional<ScaffoldBoundPair>, 2> moves;
+};
+
+/**
+ * Return `guides`, those of a unit assembled as `graph` and `contigs`, with its bounds moved outward
+ * to where its assembly has what is called next to it, or nothing where they need not or cannot
+ * move.
+ *
+ * A path starts and ends where unitigs hold the flanks (`trace_unit`), which they do only as far as
+ * what is called there is right. Where the bases of a flank next to the unit align to no unitig and
+ * no contig, by what `trace_unit` asks of a flank, there is no path. Where the flank does align
+ * further out, what is called up to there is as wrong as the unit, and so is part of it. The bound
+ * moves to the first of its side's `candidates`, nearest first, that is no nearer than that on
+ * either strand, and again until the flanks align. A unit whose flanks all align next to it, as those
+ * of any unit with paths do, is left as it is.
+ */
+optional<GrownGuides> grown_to_assembly(const UnitigGraph& graph, const vector<NamedBases>& contigs,
+                                        const array<ScaffoldGuide, 2>& guides,
+                                        const array<vector<BoundCandidate>, 2>& candidates,
+                                        const PathAligner& align, const UnitPathOptions& options = {});
+
 /// The visits of one read to the steps of a walk, by step index, the steps at which it has a
 /// large indel, and those at which it departs from both of the site's called walks
 /// (`departure_mappings`).
@@ -957,6 +982,14 @@ private:
                                const array<optional<Window>, 2>& tail_windows,
                                const vector<const array<optional<Window>, 2>*>& windows) const;
 
+    /// Return the places the bounds of the site or run of the top-level sites `members`, with
+    /// `windows`, may move to (`bound_candidates`), stopping at the bounds of the other sites
+    /// selected, which adds to `stopped`.
+    array<vector<BoundCandidate>, 2> candidates_of(const Parts& parts, const Selected& selected,
+                                                   const vector<size_t>& members,
+                                                   const array<optional<Window>, 2>& windows,
+                                                   size_t& stopped) const;
+
     /// Scaffold `contigs` along the guides of `windows`, those of the site or run `label` of the
     /// top-level sites `members` of `selected`, with the bound pairs `bound_candidates` gives,
     /// stopping at the bounds of the other sites selected.
@@ -1007,7 +1040,7 @@ private:
                                    const RealignRunner& run_tasks,
                                    bool* refused = nullptr, PathCheck* check = nullptr) const;
 
-    /// Where the scaffolder moved a bound of `done`, a site or run of `unit` whose first and last
+    /// Where the scaffolder or `grown_to_assembly` moved a bound of `done`, a site or run of `unit` whose first and last
     /// sites have the windows `head_windows` and `tail_windows` and whose sites have `windows`,
     /// make one site across the run grown to the sites the moved bounds are at (`run_of`,
     /// `make_span`, `file_run`), add its proposals to `proposed` and return its span. Where a
@@ -1099,11 +1132,13 @@ private:
 
     /// Set the long runs of one base of each of `alleles`, of the site or run with `windows`, to the
     /// lengths they are called with (`keep_called_run_lengths`), and return what was done. Nothing is
-    /// where a strand does not cross it. `crossed` is as `surely_called` has it.
+    /// where a strand does not cross it, nor from its bounds to where they moved, `moves`. `crossed`
+    /// is as `surely_called` has it.
     RunLengthCounts keep_run_lengths(const Parts& parts, const Selected& selected,
                                      const unordered_set<size_t>& crossed,
                                      const array<optional<Window>, 2>& windows,
-                                     array<optional<ScaffoldedAllele>, 2>& alleles) const;
+                                     array<optional<ScaffoldedAllele>, 2>& alleles,
+                                     const array<optional<ScaffoldBoundPair>, 2>& moves = {}) const;
 
     /// Return the alleles that the paths through the contig graph of `unit`'s assembly give the site
     /// or run `label` of the top-level sites `members` with `windows` (`trace_unit`), their long runs

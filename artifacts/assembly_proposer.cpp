@@ -173,6 +173,8 @@ struct AssemblyProposer::Unit {
     /// (`trace_pool`), between the flanks of `pool_windows`.
     optional<UnitPaths> pool_paths;
     const array<optional<Window>, 2>* pool_windows = nullptr;
+    /// Where the bounds of its site or run moved for those paths (`grown_to_assembly`).
+    array<optional<ScaffoldBoundPair>, 2> pool_moves;
     /// Whether it is a repeat run (`repeat_runs`).
     bool repeat = false;
     /// Its report line on its reads, under `AssemblyOptions::report`, written once all units'
@@ -3268,26 +3270,10 @@ struct AssemblyProposer::Scaffolding {
     size_t candidates_stopped = 0;
 };
 
-AssemblyProposer::Scaffolding AssemblyProposer::scaffold(const Parts& parts,
-                                                         const Selected& selected,
-                                                         const vector<ScaffoldContig>& contigs,
-                                                         const string& label,
-                                                         const vector<size_t>& members,
-                                                         const array<optional<Window>, 2>& windows) const {
+array<vector<BoundCandidate>, 2> AssemblyProposer::candidates_of(
+        const Parts& parts, const Selected& selected, const vector<size_t>& members,
+        const array<optional<Window>, 2>& windows, size_t& stopped) const {
     const PathPositionHandleGraph& graph = *parts.graph;
-    Scaffolding done{.label = label, .members = members, .windows = &windows};
-    array<optional<ScaffoldGuide>, 2> guides;
-    array<size_t, 2> site_ends{0, 0};
-    for (int strand = 0; strand < 2; ++strand) {
-        if (const optional<Window>& window = windows[strand]) {
-            guides[strand] = ScaffoldGuide{window->guide_before, called_bases(window->steps),
-                                           window->guide_after};
-            site_ends[strand] = guides[strand]->before.size() + guides[strand]->called.size();
-        }
-    }
-    if (contigs.empty()) {
-        return done;
-    }
     // A bound may move to the outer bound node of a top-level site of the chain beyond it, where
     // each strand's guide has the node, up to the bound of another site or run the proposer
     // assembles.
@@ -3309,16 +3295,38 @@ AssemblyProposer::Scaffolding AssemblyProposer::scaffold(const Parts& parts,
                 if (found == on.end()) {
                     return std::nullopt;
                 }
-                pair[strand] = side == 0 ? found->second : site_ends[strand] + found->second;
+                pair[strand] = side == 0 ? found->second
+                                         : window->guide_before.size()
+                                               + called_bases(window->steps).size() + found->second;
                 any = true;
             }
         }
         return any ? optional<ScaffoldBoundPair>(pair) : std::nullopt;
     };
-    done.candidates = bound_candidates(graph, selected.starts_of, selected.ends_of,
+    return bound_candidates(graph, selected.starts_of, selected.ends_of,
                                        selected.starts, selected.flipped_ends, members.front(),
                                        members.back(), flank_bases, stops, position,
-                                       done.candidates_stopped);
+                                       stopped);
+}
+
+AssemblyProposer::Scaffolding AssemblyProposer::scaffold(const Parts& parts,
+                                                         const Selected& selected,
+                                                         const vector<ScaffoldContig>& contigs,
+                                                         const string& label,
+                                                         const vector<size_t>& members,
+                                                         const array<optional<Window>, 2>& windows) const {
+    Scaffolding done{.label = label, .members = members, .windows = &windows};
+    array<optional<ScaffoldGuide>, 2> guides;
+    for (int strand = 0; strand < 2; ++strand) {
+        if (const optional<Window>& window = windows[strand]) {
+            guides[strand] = ScaffoldGuide{window->guide_before, called_bases(window->steps),
+                                           window->guide_after};
+        }
+    }
+    if (contigs.empty()) {
+        return done;
+    }
+    done.candidates = candidates_of(parts, selected, members, windows, done.candidates_stopped);
     for (const vector<BoundCandidate>& side : done.candidates) {
         for (const BoundCandidate& candidate : side) {
             done.pairs.push_back(candidate.pair);
@@ -3524,8 +3532,13 @@ unique_ptr<AssemblyProposer::Span> AssemblyProposer::grow(
         }
     }
     if (grown) {
+        PathCheck check{.scaffolded = [&]() {
+            return scaffold(parts, selected, contigs, grown->label, grown->run.members, grown->windows)
+                .result.alleles;
+        }};
         if (const optional<SpanRefusal> refused = file_run(parts, unit, *grown, result, proposed,
-                                                           build, counts, report, run_tasks)) {
+                                                           build, counts, report, run_tasks, nullptr,
+                                                           done.traced ? &check : nullptr)) {
             grown.reset();
             why = *refused;
         }
@@ -3819,7 +3832,8 @@ string AssemblyProposer::surely_called(const Parts& parts, const Selected& selec
 
 RunLengthCounts AssemblyProposer::keep_run_lengths(
         const Parts& parts, const Selected& selected, const unordered_set<size_t>& crossed,
-        const array<optional<Window>, 2>& windows, array<optional<ScaffoldedAllele>, 2>& alleles) const {
+        const array<optional<Window>, 2>& windows, array<optional<ScaffoldedAllele>, 2>& alleles,
+        const array<optional<ScaffoldBoundPair>, 2>& moves) const {
     RunLengthCounts lengths;
     if (options.homopolymer_min_run == 0 || !windows[0] || !windows[1]) {
         return lengths;
@@ -3828,6 +3842,15 @@ RunLengthCounts AssemblyProposer::keep_run_lengths(
     array<string, 2> called;
     for (int strand = 0; strand < 2; ++strand) {
         called[strand] = surely_called(parts, selected, crossed, *windows[strand]);
+        // The assembly does not have what is called of a flank up to a moved bound.
+        const size_t start = windows[strand]->guide_before.size();
+        const size_t end = start + called_bases(windows[strand]->steps).size();
+        if (moves[0]) {
+            called[strand].insert(0, start - (*moves[0])[strand], 'N');
+        }
+        if (moves[1]) {
+            called[strand].append((*moves[1])[strand] - end, 'N');
+        }
     }
     for (optional<ScaffoldedAllele>& allele : alleles) {
         if (!allele || allele->contig_bases == 0) {
@@ -3884,6 +3907,122 @@ optional<size_t> AssemblyProposer::flank_to_unit(const Parts& parts, const Selec
     return reached ? std::optional<size_t>(clear) : std::nullopt;
 }
 
+/// Return how many bases of each strand's flank, before the unit (first) and after it, come before the
+/// first that a unitig or contig aligns with, or nothing for a flank none does: 0 where the one that
+/// aligns is near enough to the unit for a path to end there (`trace_unit`), or where the chromosome
+/// ends.
+static array<array<optional<size_t>, 2>, 2> flanks_unlike(const vector<NamedBases>& assembled,
+                                                          const array<ScaffoldGuide, 2>& guides,
+                                                          const PathAligner& align,
+                                                          const UnitPathOptions& options) {
+    array<array<optional<size_t>, 2>, 2> unlike;
+    vector<NamedBases> flanks;
+    for (int side = 0; side < 2; ++side) {
+        const bool at_end = std::ranges::all_of(guides, [&](const ScaffoldGuide& guide) {
+            return (side == 0 ? guide.path_starts : guide.path_ends)
+                   && (side == 0 ? guide.before : guide.after).size() < options.min_overlap;
+        });
+        for (int strand = 0; strand < 2; ++strand) {
+            if (at_end) {
+                unlike[side][strand] = 0;
+                continue;
+            }
+            const string& flank = side == 0 ? guides[strand].before : guides[strand].after;
+            const size_t near = std::min(options.near_flank, flank.size());
+            flanks.emplace_back(std::to_string(side) + std::to_string(strand),
+                                side == 0 ? flank.substr(flank.size() - near) : flank.substr(0, near));
+        }
+    }
+    if (flanks.empty()) {
+        return unlike;
+    }
+    for (const PathHit& hit : align(flanks, assembled)) {
+        if (hit.target_to - hit.target_from < options.min_overlap) {
+            continue;
+        }
+        const int side = hit.query[0] - '0';
+        optional<size_t>& least = unlike[side][hit.query[1] - '0'];
+        const size_t beyond = side == 0 ? hit.query_length - hit.query_to : hit.query_from;
+        least = std::min(least.value_or(beyond), beyond <= options.end_slack ? 0 : beyond);
+    }
+    return unlike;
+}
+
+optional<GrownGuides> grown_to_assembly(const UnitigGraph& graph, const vector<NamedBases>& contigs,
+                                        const array<ScaffoldGuide, 2>& guides,
+                                        const array<vector<BoundCandidate>, 2>& candidates,
+                                        const PathAligner& align, const UnitPathOptions& options) {
+    vector<NamedBases> assembled;
+    for (const auto& [name, bases] : graph.unitigs) {
+        assembled.emplace_back(name + "+", bases);
+        assembled.emplace_back(name + "-", reverse_complement(bases));
+    }
+    assembled.insert(assembled.end(), contigs.begin(), contigs.end());
+    GrownGuides grown{.guides = guides};
+    while (!assembled.empty()) {
+        const auto unlike = flanks_unlike(assembled, grown.guides, align, options);
+        bool moved = false;
+        for (int side = 0; side < 2; ++side) {
+            if (!unlike[side][0] || !unlike[side][1]) {
+                return nullopt;
+            }
+            if (*unlike[side][0] == 0 && *unlike[side][1] == 0) {
+                continue;
+            }
+            // The first place at which both strands are past what is unlike the assembly.
+            const auto place = std::ranges::find_if(candidates[side], [&](const BoundCandidate& at) {
+                for (int strand = 0; strand < 2; ++strand) {
+                    const ScaffoldGuide& guide = grown.guides[strand];
+                    const size_t start = guide.before.size(), end = start + guide.called.size();
+                    const size_t all = end + guide.after.size();
+                    if (side == 0 ? at.pair[strand] + *unlike[side][strand] > start
+                                  : at.pair[strand] < end + *unlike[side][strand] || at.pair[strand] > all) {
+                        return false;
+                    }
+                }
+                return true;
+            });
+            if (place == candidates[side].end()) {
+                return nullopt;
+            }
+            for (int strand = 0; strand < 2; ++strand) {
+                ScaffoldGuide& guide = grown.guides[strand];
+                if (side == 0) {
+                    guide.called.insert(0, guide.before, place->pair[strand]);
+                    guide.before.resize(place->pair[strand]);
+                } else {
+                    const size_t more = place->pair[strand] - guide.before.size() - guide.called.size();
+                    guide.called.append(guide.after, 0, more);
+                    guide.after.erase(0, more);
+                }
+            }
+            grown.moves[side] = place->pair;
+            moved = true;
+        }
+        if (!moved) {
+            break;
+        }
+    }
+    return grown.moves[0] || grown.moves[1] ? optional<GrownGuides>(std::move(grown)) : nullopt;
+}
+
+/// Return where `moves` are, as the report says it: how far on each strand from the bounds of
+/// `guides`.
+static string moves_text(const array<optional<ScaffoldBoundPair>, 2>& moves,
+                         const array<ScaffoldGuide, 2>& guides) {
+    std::ostringstream text;
+    for (int side = 0; side < 2; ++side) {
+        if (moves[side]) {
+            const auto by = [&](int strand) {
+                const size_t start = guides[strand].before.size(), at = (*moves[side])[strand];
+                return side == 0 ? start - at : at - start - guides[strand].called.size();
+            };
+            text << (side == 0 ? " its start by " : " its end by ") << by(0) << ',' << by(1);
+        }
+    }
+    return text.str();
+}
+
 void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>& sites,
                                   const Selected& selected, const vector<Unit*>& pool, const vector<Assembly>& assemblies,
                                   ostream& report) const {
@@ -3896,6 +4035,8 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
     struct Traced {
         Unit* unit;
         array<ScaffoldGuide, 2> guides;
+        // The bases taken off the start of each strand's flank before it.
+        array<size_t, 2> cut{0, 0};
     };
     vector<Traced> together;
     vector<unordered_set<nid_t>> itself;
@@ -3928,6 +4069,7 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
                            << ": its flank " << (after ? "after" : "before") << " it stops after "
                            << *clear << " of " << guide.size()
                            << " bases, where another unit assembled with it is" << endl;
+                    one.cut[strand] += after ? 0 : guide.size() - *clear;
                     guide = after ? guide.substr(0, *clear) : guide.substr(guide.size() - *clear);
                     (after ? one.guides[strand].path_ends : one.guides[strand].path_starts) = false;
                     if (*clear < UnitPathOptions().min_overlap) {
@@ -3952,6 +4094,38 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
         }
     }
     UnitigGraph graph = assembled.unitigs;
+    const PathAligner align = minimap2_aligner(pool.front()->directory, omp_get_max_threads());
+    for (Traced& one : together) {
+        // The candidates' places are on the whole flanks.
+        const vector<size_t> members = one.unit->span ? one.unit->span->run.members
+                                                      : vector<size_t>{one.unit->top_members.front()};
+        size_t stopped = 0;
+        array<vector<BoundCandidate>, 2> candidates =
+            candidates_of(parts, selected, members, *one.unit->pool_windows, stopped);
+        for (vector<BoundCandidate>& side : candidates) {
+            std::erase_if(side, [&](const BoundCandidate& at) {
+                return at.pair[0] < one.cut[0] || at.pair[1] < one.cut[1];
+            });
+            for (BoundCandidate& at : side) {
+                at.pair = {at.pair[0] - one.cut[0], at.pair[1] - one.cut[1]};
+            }
+        }
+        try {
+            if (optional<GrownGuides> grown = grown_to_assembly(graph, named, one.guides, candidates, align)) {
+                report << "[vg call] assembly unit " << one.unit->name << ": its assembly does not have what is"
+                       << " called next to it, so it grows," << moves_text(grown->moves, one.guides) << endl;
+                one.guides = std::move(grown->guides);
+                one.unit->pool_moves = grown->moves;
+                for (optional<ScaffoldBoundPair>& move : one.unit->pool_moves) {
+                    if (move) {
+                        *move = {(*move)[0] + one.cut[0], (*move)[1] + one.cut[1]};
+                    }
+                }
+            }
+        } catch (const std::runtime_error& error) {
+            report << "[vg call] assembly unit " << one.unit->name << ": " << error.what() << endl;
+        }
+    }
     // A unit with no paths is left out and the rest searched again, so that they are not charged for
     // what it leaves.
     while (together.size() > 1) {
@@ -3965,8 +4139,7 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
         const auto start = std::chrono::steady_clock::now();
         PoolPaths found;
         try {
-            found = trace_units(graph, named, guides,
-                                minimap2_aligner(pool.front()->directory, omp_get_max_threads()));
+            found = trace_units(graph, named, guides, align);
         } catch (const std::runtime_error& error) {
             found.declined = error.what();
         }
@@ -3991,6 +4164,12 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
         }
         if (with_paths.size() == together.size()) {
             for (size_t u = 0; u < with_paths.size(); ++u) {
+                for (int strand = 0; strand < 2; ++strand) {
+                    if (optional<ScaffoldedAllele>& allele = found.units[u].alleles[strand]) {
+                        allele->start += with_paths[u].cut[strand];
+                        allele->end += with_paths[u].cut[strand];
+                    }
+                }
                 with_paths[u].unit->pool_paths = std::move(found.units[u]);
             }
             break;
@@ -4007,8 +4186,15 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
     UnitPaths paths;
     RunLengthCounts lengths;
     const bool with_pool = unit.pool_paths && unit.pool_windows == &windows;
+    array<optional<ScaffoldBoundPair>, 2> moves;
+    array<vector<BoundCandidate>, 2> candidates;
+    size_t stopped = 0;
+    if (windows[0] && windows[1]) {
+        candidates = candidates_of(parts, selected, members, windows, stopped);
+    }
     if (with_pool) {
         paths = *unit.pool_paths;
+        moves = unit.pool_moves;
         if (paths.open_shared > 0) {
             // Another unit could as well have a stretch of these alleles, so they do not say what
             // is on one strand on both sides of it.
@@ -4023,14 +4209,22 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
     } else if (!windows[0] || !windows[1]) {
         paths.declined = "one_strand";
     } else {
-        const array<ScaffoldGuide, 2> guides = guides_of(windows);
+        array<ScaffoldGuide, 2> guides = guides_of(windows);
         vector<NamedBases> named;
         for (const ScaffoldContig& contig : contigs) {
             named.emplace_back(contig.name, contig.bases);
         }
+        const UnitigGraph& graph = unit.assemblies.front().result.unitigs;
+        const PathAligner align = minimap2_aligner(unit.directory, omp_get_max_threads());
         try {
-            paths = trace_unit(unit.assemblies.front().result.unitigs, named, guides,
-                               minimap2_aligner(unit.directory, omp_get_max_threads()));
+            if (optional<GrownGuides> grown = grown_to_assembly(graph, named, guides, candidates, align)) {
+                report << "[vg call] assembly unit " << unit.name << " site " << label
+                       << ": its assembly does not have what is called next to it, so it grows,"
+                       << moves_text(grown->moves, guides) << endl;
+                guides = std::move(grown->guides);
+                moves = grown->moves;
+            }
+            paths = trace_unit(graph, named, guides, align);
         } catch (const std::runtime_error& error) {
             report << "[vg call] assembly unit " << unit.name << ": " << error.what() << endl;
             paths.declined = "not_aligned";
@@ -4038,7 +4232,7 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
     }
     const bool taken = paths.declined.empty();
     if (taken) {
-        lengths = keep_run_lengths(parts, selected, crossed, windows, paths.alleles);
+        lengths = keep_run_lengths(parts, selected, crossed, windows, paths.alleles, moves);
     }
     if (taken) {
         ++counts.traced;
@@ -4086,6 +4280,12 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
     Scaffolding traced{.label = label, .members = members, .windows = &windows};
     traced.result.alleles = std::move(paths.alleles);
     traced.traced = true;
+    for (int side = 0; side < 2; ++side) {
+        if (moves[side]) {
+            traced.result.moves[side] = ScaffoldBoundMove{.pair = *moves[side]};
+            traced.candidates = candidates;
+        }
+    }
     traced.one_path = paths.one_path;
     traced.unused = paths.unused;
     traced.run_lengths = lengths;
@@ -4204,10 +4404,14 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
         for (bool by_graph = graph_first; ; by_graph = false) {
             across = alleles_of(span.label, span.run.members, crossed, span.windows, by_graph);
             counted = across->result.counters;
+            const bool moved = across->result.moves[0] || across->result.moves[1];
             grown = grow(parts, unit, selected, contigs, *across,
                          unit.windows[position(span.run.members.front())],
                          unit.windows[position(span.run.members.back())], windows, proposed, build,
                          counts, report, run_tasks);
+            if (!grown && moved && left_to_scaffolder(*across, true, "not_grown")) {
+                continue;
+            }
             bool refused = false;
             PathCheck check{.scaffolded = [&]() {
                 return scaffolded(contigs, span.label, span.run.members, crossed, span.windows)
@@ -4263,8 +4467,15 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
     for (size_t k = 0; k < unit.members.size() && !run_made; ++k) {
         const StagedSite& site = *sites[unit.members[k]];
         count_used(done[k].candidates_stopped, done[k].result.counters);
+        const bool moved = done[k].result.moves[0] || done[k].result.moves[1];
         if (grow(parts, unit, selected, site_contigs[k], done[k], unit.windows[k], unit.windows[k],
                  {&unit.windows[k]}, proposed, build, counts, report, run_tasks)) {
+            continue;
+        }
+        if (moved && left_to_scaffolder(done[k], true, "not_grown")) {
+            done[k] = scaffolded(site_contigs[k], done[k].label, done[k].members, {},
+                                 unit.windows[k]);
+            --k;
             continue;
         }
         string why_none;

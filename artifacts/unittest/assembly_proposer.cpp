@@ -1376,6 +1376,124 @@ TEST_CASE("Units are pooled by their reads' links both ways alone, wherever they
     }
 }
 
+TEST_CASE("A unit grows to where its assembly has what is called next to it", "[assembly_proposer][grown_units]") {
+    std::minstd_rand random(5);
+    auto bases = [&](size_t length) {
+        string made;
+        while (made.size() < length) {
+            made += "ACGT"[random() / 7 % 4];
+        }
+        return made;
+    };
+    // Each query's longest stretches that a target has too, of those that a 50-mer of it at every
+    // 50th base finds.
+    const PathAligner align = [](const vector<NamedBases>& queries, const vector<NamedBases>& targets) {
+        vector<PathHit> hits;
+        for (const auto& [query, q] : queries) {
+            for (const auto& [target, t] : targets) {
+                for (size_t from = 0; from + 50 <= q.size();) {
+                    const size_t at = t.find(q.substr(from, 50));
+                    if (at == string::npos) {
+                        from += 50;
+                        continue;
+                    }
+                    size_t before = 0, after = 50;
+                    while (before < std::min(from, at) && q[from - before - 1] == t[at - before - 1]) {
+                        ++before;
+                    }
+                    while (from + after < q.size() && at + after < t.size() && q[from + after] == t[at + after]) {
+                        ++after;
+                    }
+                    hits.push_back(PathHit{.query = query, .query_length = q.size(), .query_from = from - before,
+                                           .query_to = from + after, .target = target, .target_length = t.size(),
+                                           .target_from = at - before, .target_to = at + after});
+                    from += after;
+                }
+            }
+        }
+        return hits;
+    };
+    const string left = bases(20'000), right = bases(20'000);
+    // Two strands of 300 and 400 called bases, whose flanks the assembly has all of.
+    array<ScaffoldGuide, 2> guides{ScaffoldGuide{left, bases(300), right}, ScaffoldGuide{left, bases(400), right}};
+    // It has them on a unitig that is read backwards.
+    UnitigGraph graph;
+    graph.unitigs = {{"utg1", reverse_complement(left + bases(350) + right)}};
+    // Places 1,500, 4,200 and 9,000 bases from the bounds of both strands.
+    array<vector<BoundCandidate>, 2> candidates;
+    for (const size_t out : {1'500, 4'200, 9'000}) {
+        candidates[0].push_back({out, {20'000 - out, 20'000 - out}});
+        candidates[1].push_back({out, {20'300 + out, 20'400 + out}});
+    }
+    auto grown = [&](const vector<NamedBases>& contigs = {}) {
+        return grown_to_assembly(graph, contigs, guides, candidates, align);
+    };
+
+    SECTION("It is left as it is where the flanks are the assembly's") {
+        REQUIRE(!grown());
+    }
+    SECTION("It is left as it is where what is unlike the assembly is less than a path may end from the flank") {
+        guides[0].after.replace(0, 900, bases(900));
+        REQUIRE(!grown());
+    }
+    SECTION("Its end moves past what is unlike the assembly on either strand") {
+        guides[0].after.replace(0, 2'100, bases(2'100));
+        guides[1].after.replace(0, 4'000, bases(4'000));
+        const array<string, 2> all{guides[0].before + guides[0].called + guides[0].after,
+                                   guides[1].before + guides[1].called + guides[1].after};
+        const auto made = grown();
+        REQUIRE(made);
+        REQUIRE(!made->moves[0]);
+        REQUIRE(made->moves[1] == ScaffoldBoundPair{24'500, 24'600});
+        for (int strand = 0; strand < 2; ++strand) {
+            const ScaffoldGuide& guide = made->guides[strand];
+            REQUIRE(guide.before + guide.called + guide.after == all[strand]);
+            REQUIRE(guide.before.size() + guide.called.size() == (*made->moves[1])[strand]);
+        }
+        // One strand's flank is enough for a haplotype contig that has it, but not for the other.
+        REQUIRE(grown({{"hap1", guides[0].after}}));
+        REQUIRE(!grown({{"hap1", guides[0].after}, {"hap2", guides[1].after}}));
+    }
+    SECTION("So does its start, and both do") {
+        guides[1].before.replace(20'000 - 1'200, 1'200, bases(1'200));
+        guides[1].after.replace(0, 4'500, bases(4'500));
+        const auto made = grown();
+        REQUIRE(made);
+        REQUIRE(made->moves[0] == ScaffoldBoundPair{18'500, 18'500});
+        REQUIRE(made->moves[1] == ScaffoldBoundPair{29'300, 29'400});
+        REQUIRE(made->guides[1].before == guides[1].before.substr(0, 18'500));
+        REQUIRE(made->guides[1].called.size() == 1'500 + 400 + 9'000);
+    }
+    SECTION("It moves on where the assembly parts from what is called again") {
+        // A repeat of 6,000 bases next to 3,000 that the assembly has not.
+        guides[0].after.replace(0, 1'400, bases(1'400));
+        guides[0].after.replace(7'000, 1'500, bases(1'500));
+        const auto made = grown();
+        REQUIRE(made);
+        // From 1,500 there are 5,500 bases alike, which are enough.
+        REQUIRE(made->moves[1] == ScaffoldBoundPair{21'800, 21'900});
+        guides[0].after.replace(6'000, 1'000, bases(1'000));
+        // From 1,500 there are but 4,500 now, so it goes on from 8,500.
+        REQUIRE(grown()->moves[1] == ScaffoldBoundPair{29'300, 29'400});
+    }
+    SECTION("It cannot where the assembly has nothing of a flank, or no place is far enough") {
+        guides[0].after = bases(20'000);
+        REQUIRE(!grown());
+        guides[0].after = right;
+        guides[0].after.replace(0, 10'000, bases(10'000));
+        REQUIRE(!grown());
+    }
+    SECTION("The end of a chromosome is none") {
+        for (ScaffoldGuide& guide : guides) {
+            guide.after = bases(3'000);
+            guide.path_ends = true;
+        }
+        REQUIRE(!grown());
+        guides[1].before.replace(20'000 - 1'200, 1'200, bases(1'200));
+        REQUIRE(grown()->moves[0] == ScaffoldBoundPair{18'500, 18'500});
+    }
+}
+
 TEST_CASE("Groups that share a unit are one pool", "[assembly_proposer][pool_links]") {
     REQUIRE(united({}, 3).empty());
     REQUIRE(united({{1}, {}}, 3).empty());
