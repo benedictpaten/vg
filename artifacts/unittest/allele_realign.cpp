@@ -300,9 +300,9 @@ TEST_CASE("Reads speak against a pair of alleles that lacks one strand's", "[all
     // A read runs through bases whether its record is mostly on the site or not.
     REQUIRE(fit(strands, 12'000, 13'000, "0.").unspanned == 0);
     // Reads link the site's ends where differences are never further apart than a read is long.
-    REQUIRE(fit(strands, 5'000, 23'000, "").linked);
-    REQUIRE(!fit(strands, 5'000, 27'000, "").linked);
-    REQUIRE(!fit({first, first}, 5'000, 23'000, "").linked);
+    REQUIRE(fit(strands, 5'000, 23'000, "").breaks.empty());
+    REQUIRE(fit(strands, 5'000, 27'000, "").breaks.size() == 1);
+    REQUIRE(fit({first, first}, 5'000, 23'000, "").breaks.size() == 1);
     // Where the strands are alike for 12 kb, reads still run through each base there, but none has
     // a difference on either side.
     const string apart = second;
@@ -324,7 +324,9 @@ TEST_CASE("Reads speak against a pair of alleles that lacks one strand's", "[all
     }();
     REQUIRE(alike.unspanned == 0);
     REQUIRE(alike.unexplained == 0);
-    REQUIRE(!alike.linked);
+    // The last difference before is at 7 kb and the first after at 21 kb.
+    REQUIRE(alike.breaks.size() == 1);
+    REQUIRE(alike.breaks.front() == PhaseBreak{{{{7'001, 21'000}, {7'001, 21'000}}}, {14'000, 14'000}});
     // One of the two has a wrong base in that stretch, as one of two unitigs of it may, and each goes
     // on as the other strand after it. Reads of both strands have the right base, so that along one
     // allele they go from difference to difference. Along the other none has the wrong one.
@@ -343,7 +345,9 @@ TEST_CASE("Reads speak against a pair of alleles that lacks one strand's", "[all
                                                                 at, k % 4 < 2));
         }
     }
-    REQUIRE(!pair_fit({&reads[0], &reads[1]}, [](const string&) { return true; }).linked);
+    const PairFit apart_again = pair_fit({&reads[0], &reads[1]}, [](const string&) { return true; });
+    REQUIRE(apart_again.breaks.size() == 1);
+    REQUIRE((apart_again.breaks[0].cut[0] > 8'000 && apart_again.breaks[0].cut[0] < 20'000));
 }
 
 TEST_CASE("A pair of alleles is replaced only where the reads find it at fault and another less so",

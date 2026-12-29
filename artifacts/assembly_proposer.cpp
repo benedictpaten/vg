@@ -4060,7 +4060,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
     if (!proposals.empty() && !options.no_realign) {
         const vector<Alignment> region = region_of(parts, scored, both);
         realign(parts, both, region, proposals, counts, run_tasks);
-        if (!proposals.empty() && check != nullptr) {
+        if (!proposals.empty()) {
             const unordered_set<string> own = own_reads(graph, scored, both, region);
             auto fit_of = [&](const array<shared_ptr<const RealignedReads>, 2>& reads) {
                 return pair_fit({reads[0].get(), reads[1].get()},
@@ -4088,15 +4088,25 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                 for (const optional<ScaffoldedAllele>& allele : scaffolded) {
                     fit.unspanned += allele ? allele->fill_bases : 0;
                 }
+                array<string, 2> alleles;
+                array<size_t, 2> before;
+                for (int strand = 0; strand < 2; ++strand) {
+                    const auto proposal = std::ranges::find(proposals, strand, &AlleleProposal::strand);
+                    alleles[strand] = proposal != proposals.end() ? proposal->allele : called_bases(both[strand]->steps);
+                    before[strand] = both[strand]->before.size();
+                }
+                const auto breaks = make_shared<const PairBreaks>(breaks_of(fit.breaks, alleles, before));
                 for (AlleleProposal& proposal : proposals) {
-                    proposal.links_flanks = proposal.links_flanks && !fit.flawed() && fit.linked;
+                    proposal.links_flanks = breaks->breaks.empty();
+                    proposal.breaks = breaks;
                 }
                 std::ostringstream line;
                 line << "[vg call] assembly unit " << unit_name << " site " << label << ": the reads"
                      << " agree on what neither path's allele has at " << fit.unexplained
                      << " places in " << UNEXPLAINED_WINDOW << " bases, " << fit.unspanned
-                     << " bases no read runs through or filled in";
-                if (fit.flawed()) {
+                     << " bases no read runs through or filled in, " << breaks->breaks.size()
+                     << " places no read links across";
+                if (fit.flawed() && check != nullptr) {
                     const array<optional<ScaffoldedAllele>, 2> others = check->scaffolded();
                     vector<pair<int, string>> alleles;
                     for (int strand = 0; strand < 2; ++strand) {
@@ -4122,7 +4132,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                 }
                 report << line.str() << endl;
             }
-            if (check->worse) {
+            if (check != nullptr && check->worse) {
                 proposals.clear();
             }
             if (!proposals.empty() && proposals.front().links_flanks) {

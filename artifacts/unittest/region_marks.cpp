@@ -28,6 +28,9 @@ TEST_CASE("A fill mark counts its fill and names its stretches", "[region_marks]
                              .kind = MarkKind::assembly_dropped, .reason = "not_made"};
     REQUIRE(dropped.detail() == "reason=not_made");
     REQUIRE(RegionMark{.kind = MarkKind::nopanel}.detail() == ".");
+    const RegionMark open{.kind = MarkKind::open_phase, .strand = 0, .fill = {.length = 90, .stretches = {{10, 30}}},
+                          .cuts = {20}, .phase_sets = {101, 250}};
+    REQUIRE(open.detail() == "haplotype=0;length=90;stretches=10-30;cuts=20;phase_sets=101,250");
 }
 
 TEST_CASE("The fill bases of a stretch are those it shares with the fill", "[region_marks]") {

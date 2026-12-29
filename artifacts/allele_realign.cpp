@@ -328,9 +328,13 @@ static void for_each_edit(const Alignment& read, size_t length,
 /// Return the bases of an allele of `length` bases from the first to the last of those of `read`
 /// that `own`, its alignment to it, matches and `other`, that to the other allele, does not: that
 /// one has no base there, or another, or lacks the allele's next. Return nothing where there are
-/// none.
+/// none. Add to `alike`, for some of the read's bases that both match, the place on each allele, that
+/// of `own` at index `strand`.
 static optional<pair<size_t, size_t>> told_apart(const Alignment& own, const Alignment& other,
-                                                 size_t length, size_t other_length) {
+                                                 size_t length, size_t other_length, int strand,
+                                                 AllelePlaces& alike) {
+    // One base in so many is enough to line up stretches of thousands.
+    constexpr size_t EACH = 64;
     constexpr size_t nowhere = std::numeric_limits<size_t>::max();
     // Each read base's place on the allele it matches there, and whether the alignment passes over
     // bases of the allele just before it.
@@ -354,6 +358,11 @@ static optional<pair<size_t, size_t>> told_apart(const Alignment& own, const Ali
     const auto [elsewhere, passes_there] = matches(other, other_length);
     optional<pair<size_t, size_t>> span;
     for (size_t i = 0; i < place.size(); ++i) {
+        if (i % EACH == 0 && place[i] != nowhere && elsewhere[i] != nowhere) {
+            array<size_t, 2>& both = alike.emplace_back();
+            both[strand] = place[i];
+            both[1 - strand] = elsewhere[i];
+        }
         if (place[i] != nowhere && (elsewhere[i] == nowhere || (passes_there[i] && !passes[i]))) {
             span = span ? pair(std::min(span->first, place[i]), std::max(span->second, place[i] + 1))
                         : pair(place[i], place[i] + 1);
@@ -364,7 +373,9 @@ static optional<pair<size_t, size_t>> told_apart(const Alignment& own, const Ali
 
 PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
                  const function<bool(const string&)>& counted) {
-    PairFit fit{.linked = true};
+    PairFit fit;
+    array<vector<pair<size_t, size_t>>, 2> unlinked;
+    AllelePlaces alike;
     for (int strand = 0; strand < 2; ++strand) {
         const RealignedReads& own = *by_allele[strand];
         const RealignedReads& other = *by_allele[1 - strand];
@@ -402,7 +413,7 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
             const bool placed = on_site && read.mapping_quality() >= UNEXPLAINED_MAPQ;
             if (elsewhere < read.score()) {
                 if (const auto span = told_apart(read, elsewhere > 0 ? there->second : Alignment(),
-                                                 own.length, other.length)) {
+                                                 own.length, other.length, strand, alike)) {
                     ++linking[span->first];
                     --linking[span->second];
                 }
@@ -447,9 +458,15 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
         std::partial_sum(across.begin(), across.end(), across.begin());
         std::partial_sum(through.begin(), through.end(), through.begin());
         std::partial_sum(linking.begin(), linking.end(), linking.begin());
-        fit.linked = fit.linked && own.site_from < own.site_to
-                     && std::all_of(linking.begin() + own.site_from, linking.begin() + own.site_to,
-                                    [](int32_t reads) { return reads >= (int32_t)LINKING_READS; });
+        for (size_t at = own.site_from; at < own.site_to; ++at) {
+            if (linking[at] >= (int32_t)LINKING_READS) {
+                continue;
+            }
+            if (unlinked[strand].empty() || unlinked[strand].back().second < at) {
+                unlinked[strand].emplace_back(at, at);
+            }
+            unlinked[strand].back().second = at + 1;
+        }
         for (size_t at = std::max(own.site_from, THROUGH_MARGIN);
              at < own.site_to && at + THROUGH_MARGIN < own.length; ++at) {
             fit.unspanned += through[at] == 0;
@@ -470,6 +487,7 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
             fit.unexplained = std::max(fit.unexplained, past - first);
         }
     }
+    fit.breaks = join_breaks(unlinked, std::move(alike), {by_allele[0]->length, by_allele[1]->length});
     return fit;
 }
 

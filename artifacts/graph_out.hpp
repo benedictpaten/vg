@@ -80,6 +80,30 @@ public:
         return added.contains(id) || (graph.has_node(id) && !pieces_of.contains(id));
     }
 
+    /// A site at which the walk of one strand is cut: its bound nodes as the reference takes them,
+    /// the number of the strand's bases between them, the offsets in those of the cuts, in order, the
+    /// `PS` after each cut and a phase block for the piece after it.
+    struct WalkCut {
+        string contig;
+        int strand = 0;
+        gbwt::node_type start = 0;
+        gbwt::node_type end = 0;
+        size_t length = 0;
+        vector<size_t> cuts;
+        vector<size_t> phase_sets;
+        vector<size_t> blocks;
+    };
+
+    /**
+     * Cut the walks at `sites`, each at the end of a node nearest to the cut, so that each piece is a
+     * path of its own, and make `paths`, given to the constructor, the pieces' names. The piece after
+     * a site's last cut goes on into the strand's next path where that has its `PS`. `paths` keep no
+     * steps.
+     *
+     * @return The number of sites that no path crosses from start to end with that many bases.
+     */
+    size_t cut_walks(vector<CalledPath>& paths, const vector<WalkCut>& sites);
+
     /// The length and the bases of an output node.
     size_t length(nid_t id) const;
     string sequence(nid_t id, bool reverse) const;
@@ -113,6 +137,13 @@ public:
     void write_translation(ostream& out) const;
 
 private:
+    /// The node of the input graph's step that each path's walk has at each of its places where a
+    /// step begins, as (index in the walk, oriented input node), in order.
+    vector<vector<pair<size_t, gbwt::node_type>>> step_begins;
+
+    /// Return the length of an input node.
+    size_t length_of_bound(gbwt::node_type bound) const;
+
     /// Return the cut of a changed step: the bases [p, length - s) of its node, along the node's
     /// forward strand, become the step's bases with p bases cut from the front and s from the
     /// back.

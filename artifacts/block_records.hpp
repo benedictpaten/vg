@@ -152,6 +152,11 @@ struct FlatRun {
     vector<FlatStrand> strands;
     /// The phase set the strands are ordered in, or -1 where their order is not known.
     int64_t phase_set = -1;
+    /// The phase set of each of `cuts`, where the run's strands are cut (see `cut_phase`), or none
+    /// where all have `phase_set`.
+    vector<int64_t> phase_set_of;
+    /// With them, the number of cuts inside the bases that a strand has in each record.
+    vector<size_t> phase_cuts_in;
     /// The run's records, in reference order (see `cut_differences`).
     vector<FlatCut> cuts;
     /// Of a run cut against a fragment: the fragment, and the offset along its path of the
@@ -172,6 +177,16 @@ struct FlatRun {
      * where a record of another of its differences covers some of those bases.
      */
     void cut_differences();
+
+    /// A cut of the two strands: its offset in the sequence of each, and the phase set after it.
+    struct PhaseCut {
+        array<size_t, 2> at;
+        int64_t phase_set;
+    };
+
+    /// Give each of `cuts`, and the runs of its routes, the phase set where it starts on the first
+    /// strand that has a difference there, for strands cut at `at`, in order.
+    void cut_phase(const vector<PhaseCut>& at);
 };
 
 /// The part of the flat records of a run that one site writes: the records it owns (see

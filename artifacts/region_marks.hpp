@@ -29,6 +29,9 @@ using namespace std;
 /// rebuilt allele keeps from the strand's earlier call.
 constexpr const char* FILL_BASES_INFO = "FB";
 
+/// The INFO field with the number of breaks of phase inside a record's alleles.
+constexpr const char* PHASE_BREAKS_INFO = "PB";
+
 /// Stretches of a sequence, each as 0-based half-open offsets in it, in order and not
 /// overlapping.
 using Stretches = vector<pair<size_t, size_t>>;
@@ -57,7 +60,10 @@ enum class MarkKind {
     /// The site's reads were assembled and the result is not used.
     assembly_dropped,
     /// A site or run sought in the contig graph of its assembly, with what its paths gave.
-    unit_path
+    unit_path,
+    /// An output haplotype's allele at the site is a rebuilt one that no reads link across in
+    /// places, where its phase set is cut.
+    open_phase
 };
 
 /// Return the name of `kind` as the regions file writes it.
@@ -72,9 +78,14 @@ struct RegionMark {
     int64_t end = 0;
     MarkKind kind = MarkKind::nopanel;
     /// Of a `fill` mark: the output haplotype (the field of the phased GT, written as
-    /// `haplotype=`), and the fill of its allele.
+    /// `haplotype=`), and the fill of its allele. Of an `open_phase` mark, `fill` has the stretches
+    /// that no reads link.
     int strand = -1;
     AlleleFill fill;
+    /// Of an `open_phase` mark: where the haplotype is cut in each stretch, and the `PS` of the
+    /// piece before the first cut and of that after each.
+    vector<size_t> cuts;
+    vector<size_t> phase_sets;
     /// Of an `assembly_dropped` mark: why the assembly is not used. Of a `unit_path` mark: the whole
     /// detail column.
     string reason;
@@ -83,7 +94,8 @@ struct RegionMark {
      * Return the mark's detail column: `.` for `nopanel`;
      * `haplotype=H;length=L;fill=F;stretches=A-B,...` for `fill`, the stretches as 0-based
      * half-open offsets in the allele; `reason=R` for `assembly_dropped`;
-     * `reason` as it is for `unit_path`.
+     * `reason` as it is for `unit_path`; `haplotype=H;length=L;stretches=A-B,...;cuts=C,...;
+     * phase_sets=P,Q,...` for `open_phase`.
      */
     string detail() const;
 };

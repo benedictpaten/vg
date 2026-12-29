@@ -125,6 +125,36 @@ TEST_CASE("The called paths of a strand run to the ends of the reference path", 
     }
 }
 
+TEST_CASE("Walks are cut inside a site, and the last piece goes on into the next phase set", "[graph_out]") {
+    bdsg::HashGraph graph;
+    make_line(graph);
+    // Strand 0 has 3,000 bases on node 2. Its next phase set starts at node 3.
+    CalledPath first{"chr1", 0, 100, 100, {step(1), changed(2, string(3'000, 'A')), step(3)}};
+    CalledPath next{"chr1", 0, 900, 900, {step(3), step(3)}};
+    CalledPath other{"chr1", 1, 100, 100, {step(1), step(2), step(3)}};
+    const auto node = [](nid_t id) { return gbwt::Node::encode(id, false); };
+    vector<CalledPath> paths{first, next, other};
+    OutputGraph out(graph, paths, false);
+    const vector<vector<gbwt::node_type>> whole = out.walks();
+    REQUIRE(whole[0].size() == 5);
+    vector<OutputGraph::WalkCut> cuts{{"chr1", 0, node(1), node(3), 3'000, {1'000, 2'100}, {101, 900}, {101, 102}}};
+    REQUIRE(out.cut_walks(paths, cuts) == 0);
+    REQUIRE(paths.size() == 4);
+    // Cut after the first 1,024 bases and after 2,048.
+    REQUIRE(out.walks()[0] == vector<gbwt::node_type>{whole[0][0], whole[0][1]});
+    REQUIRE(out.walks()[1] == vector<gbwt::node_type>{whole[0][2]});
+    REQUIRE(out.walks()[2] == vector<gbwt::node_type>{whole[0][3], whole[0][4], node(3)});
+    REQUIRE((paths[0].phase_block == 100 && paths[1].phase_block == 101 && paths[2].phase_block == 900));
+    REQUIRE((paths[1].phase_set == 101 && paths[2].phase_set == 900));
+    REQUIRE(out.walks()[3] == whole[2]);
+    // A site whose bases are not those the path has is not cut.
+    vector<CalledPath> again{first, next, other};
+    OutputGraph same(graph, again, false);
+    cuts[0].length = 2'999;
+    REQUIRE(same.cut_walks(again, cuts) == 1);
+    REQUIRE(same.walks() == whole);
+}
+
 TEST_CASE("The bases between a site's bound nodes take what the bound steps add, not their changes",
           "[graph_out]") {
     // An insertion just after the start bound node, given with its step, as the splicer gives it.

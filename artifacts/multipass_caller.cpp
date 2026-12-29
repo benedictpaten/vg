@@ -746,6 +746,9 @@ bool MultiPassCaller::align_flat_run(const FlatRunPlan& plan, FlatRefusal& refus
     // The records are phased as the record of the run's first site is.
     run->phase_set = emit_phasing && orders_strands(phase) ? (int64_t)phase.phase_set : -1;
     block_records.route_flat(graph, *run);
+    if (run->phase_set >= 0) {
+        cut_run_phase(plan, *run);
+    }
     // Each record is written by the site that owns it. Every site of the run gets a part, so
     // that its own lines are left out, even where it owns no record.
     vector<pair<StagedSite*, size_t>> owners = flat_owners(plan, *run, ploidy);
@@ -1059,6 +1062,13 @@ static const char* const FB_HEADER_LINE =
     "strands that carry the ALT; 0 where none are, and . where the ALT's bases cannot be placed "
     "on the rebuilt allele. The exact stretches are in the --marks-out file\">";
 
+/// The header line of INFO/PB.
+static const char* const PB_HEADER_LINE =
+    "##INFO=<ID=PB,Number=1,Type=Integer,Description=\"Phase breaks (--assemble-alleles): the number of "
+    "places inside the record's alleles that no reads link across, so that the bases of an allele after "
+    "one are not known to be on the same haplotype as those before it. PS is that of the alleles' first "
+    "base. Left out where there is none. The exact places are in the --marks-out file\">";
+
 /// The header line of INFO/CR.
 static const char* const CR_HEADER_LINE =
     "##INFO=<ID=CR,Number=0,Type=Flag,Description=\"Read consensus (--read-consensus): the "
@@ -1148,7 +1158,9 @@ void MultiPassCaller::add_header_lines() {
             "genotype is comparable only with others carrying the same PS. With --read-phasing, "
             "a phase set ends where no read links the heterozygous sites on either side, nor the "
             "assembly the sides of an assembled site, unless "
-            "--phase-panel-join is given. Otherwise there is one per chain, so blocks are "
+            "--phase-panel-join is given; and inside an assembled allele where no reads link its two "
+            "sides, whatever is given. Otherwise "
+            "there is one per chain, so blocks are "
             "chromosome-scale, because the phase comes from the haplotype panel. Not the INFO/PS "
             "emitted under -A, which is a parent snarl pointer\">");
     }
@@ -1161,6 +1173,7 @@ void MultiPassCaller::add_header_lines() {
     if (assembly.enabled()) {
         output.add_info_line(AS_HEADER_LINE);
         output.add_info_line(FB_HEADER_LINE);
+        output.add_info_line(PB_HEADER_LINE);
     }
     if (flatten_records) {
         output.add_info_line(SB_HEADER_LINE);
@@ -1383,6 +1396,7 @@ void MultiPassCaller::render_retained_records() {
         [&]() {
             splicer.index(staged_sites, emit_phasing);
             rendered_sites = staged_sites.by_key();
+            collect_phase_breaks();
             plan_flat_records();
             collect_assembly_marks();
             if (nested_check || check_paths) {
@@ -1471,6 +1485,7 @@ void MultiPassCaller::render_retained_records() {
     // The runs are freed with their sites, so their fill is let go too.
     flat_fill.clear();
     fill_marks_of.clear();
+    cut_sites.clear();
     staged_sites.for_each([&](StagedSite& site) {
         if (sites.is_edit(site.net)) {
             edit_record_ids.emplace(sites.canonical(site.net), site.id);
@@ -1478,6 +1493,93 @@ void MultiPassCaller::render_retained_records() {
     });
     splicer.clear();
     staged_sites.release_unrendered();
+}
+
+void MultiPassCaller::collect_phase_breaks() {
+    cut_sites.clear();
+    if (!emit_phasing) {
+        return;
+    }
+    // The top-level sites of each contig in order, for the phase set that each cut site's last piece
+    // is of.
+    map<string, vector<pair<size_t, size_t>>> places;
+    for (const LinkageCollector::PhaseCall& call : phase_table.calls()) {
+        if (call.level == 0) {
+            places[call.contig].emplace_back(call.position, call.phase_set);
+        }
+    }
+    for (auto& [contig, at] : places) {
+        std::ranges::sort(at);
+    }
+    size_t cuts = 0;
+    size_t called_otherwise = 0;
+    staged_sites.for_each([&](const StagedSite& site) {
+        const LinkageCollector::PhaseCall* phase = phase_table.rendered(site.record_key);
+        if (!site.phase_breaks || site.phase_breaks->breaks.empty() || phase == nullptr || phase->ploidy != 2
+            || !orders_strands(*phase)) {
+            return;
+        }
+        const vector<pair<size_t, size_t>>& at = places[phase->contig];
+        const auto after = std::ranges::upper_bound(at, phase->position, {}, &pair<size_t, size_t>::first);
+        const StrandAcross across = strand_across(site);
+        optional<CutSite> cut = cut_site(*site.phase_breaks, across.strands, phase->phase_set,
+                                         after == at.end() ? std::nullopt : optional<size_t>(after->second),
+                                         phase->position);
+        if (!cut) {
+            ++called_otherwise;
+            return;
+        }
+        cuts += cut->blocks.size();
+        for (int strand = 0; strand < 2 && graph_out.enabled(); ++strand) {
+            walk_cuts.push_back(OutputGraph::WalkCut{
+                phase->contig, strand, across.start, across.end, cut->length[strand], cut->cuts[strand],
+                vector<size_t>(cut->phase_sets.begin() + 1, cut->phase_sets.end()), cut->blocks});
+        }
+        cut_sites.emplace(site.record_key, std::move(*cut));
+    });
+    cerr << "[vg call] phase inside assembled alleles: cut at " << cuts << " places in " << cut_sites.size()
+         << " sites that no reads link across; " << called_otherwise
+         << " sites with such places are called with other alleles and are not cut" << endl;
+}
+
+void MultiPassCaller::cut_run_phase(const FlatRunPlan& plan, FlatRun& run) const {
+    vector<FlatRun::PhaseCut> at;
+    for (const StagedSite* site : plan.sites) {
+        const auto found = cut_sites.find(site->record_key);
+        if (found == cut_sites.end() || run.strands.size() != 2) {
+            continue;
+        }
+        const CutSite& cut = found->second;
+        array<optional<size_t>, 2> begins;
+        for (int strand = 0; strand < 2; ++strand) {
+            Traversal walk;
+            StepSequences steps;
+            if (splicer.strand_walk(*site, strand, walk, steps)) {
+                string interior;
+                for (size_t k = 1; k + 1 < walk.size(); ++k) {
+                    interior += steps.empty() ? graph.get_sequence(walk[k]) : steps[k];
+                }
+                if (interior.size() == cut.length[strand]) {
+                    begins[strand] = interior_offset(run.strands[strand].walk, run.strands[strand].sequence, walk,
+                                                     interior);
+                }
+            }
+        }
+        if (!begins[0] || !begins[1]) {
+#pragma omp critical (cerr)
+            cerr << "warning [vg call]: the records of site " << site->id
+                 << " keep one phase set though no reads link its alleles in places, as they cannot be placed on"
+                 << " its run" << endl;
+            continue;
+        }
+        for (size_t i = 0; i < cut.blocks.size(); ++i) {
+            at.push_back(FlatRun::PhaseCut{{*begins[0] + cut.cuts[0][i], *begins[1] + cut.cuts[1][i]},
+                                           (int64_t)cut.phase_sets[i + 1]});
+        }
+    }
+    if (!at.empty()) {
+        run.cut_phase(at);
+    }
 }
 
 StrandAcross MultiPassCaller::strand_across(const StagedSite& site) const {
@@ -1760,22 +1862,6 @@ void MultiPassCaller::write_graph_out() {
         cerr << "[vg call] graph-out check FAILED: " << failure << endl;
     }
     GafCounts counts;
-    if (!graph_out.graph_path.empty()) {
-        write_maybe_compressed(graph_out.graph_path, graph_out.compress, [&](ostream& file) {
-            out.write_gfa(file, *panel_lookup.gbwt(), paths, sample_name + ".vgcall");
-        });
-        if (graph_out.split) {
-            ofstream table(graph_out.graph_path + ".translation");
-            out.write_translation(table);
-        }
-    }
-    if (!graph_out.fasta_path.empty()) {
-        // Compressed where the name says so, with BGZF, which a FASTA index can be made of.
-        write_maybe_compressed(graph_out.fasta_path, graph_out.fasta_path.ends_with(".gz"),
-                               [&](ostream& file) {
-            out.write_fasta(file, paths, sample_name + ".vgcall");
-        });
-    }
     if (!graph_out.gaf_path.empty()) {
         // A read's PS is the VCF's, which names its phase set within the contig.
         vector<size_t> phase_set_of(phase_set_ids.size());
@@ -1797,6 +1883,29 @@ void MultiPassCaller::write_graph_out() {
              << " with a strand; " << counts.moved_reads << " reads moved to a rebuilt allele as "
              << counts.moved_records << " records, " << counts.not_moved << " left as they were"
              << endl;
+    }
+    // Each haplotype is cut where the VCF's phase sets are inside assembled alleles.
+    if (!walk_cuts.empty()) {
+        const size_t whole = out.cut_walks(paths, walk_cuts);
+        cerr << "[vg call] graph-out: " << paths.size() << " paths once cut inside assembled alleles; "
+             << whole << " site strands with no path to cut" << endl;
+        walk_cuts.clear();
+    }
+    if (!graph_out.graph_path.empty()) {
+        write_maybe_compressed(graph_out.graph_path, graph_out.compress, [&](ostream& file) {
+            out.write_gfa(file, *panel_lookup.gbwt(), paths, sample_name + ".vgcall");
+        });
+        if (graph_out.split) {
+            ofstream table(graph_out.graph_path + ".translation");
+            out.write_translation(table);
+        }
+    }
+    if (!graph_out.fasta_path.empty()) {
+        // Compressed where the name says so, with BGZF, which a FASTA index can be made of.
+        write_maybe_compressed(graph_out.fasta_path, graph_out.fasta_path.ends_with(".gz"),
+                               [&](ostream& file) {
+            out.write_fasta(file, paths, sample_name + ".vgcall");
+        });
     }
     if (check) {
         cerr << "[vg call] graph-out check: " << paths.size() << " paths, " << compared
@@ -1937,6 +2046,16 @@ void MultiPassCaller::collect_assembly_marks() {
         if (!span) {
             return;
         }
+        if (const auto cut = cut_sites.find(site.record_key); cut != cut_sites.end()) {
+            for (int strand = 0; strand < 2; ++strand) {
+                marks.push_back(RegionMark{.path = span->contig, .start = span->start, .end = span->end,
+                                           .kind = MarkKind::open_phase, .strand = strand,
+                                           .fill = {.length = cut->second.length[strand],
+                                                    .stretches = cut->second.stretches[strand]},
+                                           .cuts = cut->second.cuts[strand],
+                                           .phase_sets = cut->second.phase_sets});
+            }
+        }
         // The strands are those the render writes, from the phase it writes them in.
         bool carried = false;
         for (int strand = 0; strand < 2; ++strand) {
@@ -2026,6 +2145,9 @@ void MultiPassCaller::add_fill_field(const StagedSite& site, SiteRecord& record)
     vcflib::Variant& variant = record.variant;
     if (!assembly.enabled() || !variant.infoFlags.contains("AS")) {
         return;
+    }
+    if (const auto cut = cut_sites.find(site.record_key); cut != cut_sites.end()) {
+        variant.info[PHASE_BREAKS_INFO] = {std::to_string(cut->second.blocks.size())};
     }
     vector<string> values(variant.alt.size(), record.alleles_merged ? "." : "0");
     const auto found = fill_marks_of.find(site.record_key);

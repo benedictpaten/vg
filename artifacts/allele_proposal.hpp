@@ -16,6 +16,7 @@
 #include <vg/vg.pb.h>
 
 #include "materialized_site.hpp"
+#include "phase_breaks.hpp"
 #include "staged_site.hpp"
 
 namespace vg::multipass {
@@ -42,14 +43,15 @@ struct AlleleProposal {
     /// contig is placed there.
     AlleleFill fill;
     /// Whether reads link the flank before the site to the one after it along the assembled alleles
-    /// of both strands, of which only one may be proposed, as the other is what is called: each is
-    /// a path through the contig graph that holds an end of each flank of its strand, and fits them
-    /// better than the other strand's, whose every step is an overlap that the assembler found
-    /// between reads, and that shares no unitig with the other; and, where the reads were aligned to
-    /// them, they find no fault with them, and link the flanks along each of them
-    /// (`PairFit::linked`). Two unitigs may be of a stretch that is alike in both strands, whose
-    /// reads do not say which of them goes on as which.
+    /// of both strands, of which only one may be proposed, as the other is what is called:
+    /// where the reads were aligned to them, `breaks` has none. Where they were not, each is a path
+    /// through the contig graph that holds an end of each flank of its strand, and fits them better
+    /// than the other strand's, whose every step is an overlap that the assembler found between
+    /// reads, and that shares no unitig with the other.
     bool links_flanks = false;
+    /// Of the assembled alleles of the site, where the reads aligned to them do not say how they go
+    /// on as strands, or null where none were. The proposals of a site share it.
+    shared_ptr<const PairBreaks> breaks;
     /// The allele in the graph: a walk from the site's first bound node to its last, and
     /// changes to the bases of its steps so that it spells `allele` between the bounds (see
     /// `CandidateAlleles::edits`). The changes are empty where the walk spells `allele`. There
