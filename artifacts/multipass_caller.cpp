@@ -906,9 +906,7 @@ void MultiPassCaller::plan_flat_records() {
     // The sites under the sites of each run that is written, and the edit sites between them.
     vector<vector<size_t>> under(runs.size());
     vector<vector<size_t>> between(runs.size());
-#pragma omp parallel for schedule(dynamic, 1)
-    for (size_t k = 0; k < longest_first.size(); ++k) {
-        const size_t r = longest_first[k];
+    auto align_run = [&](size_t r) {
         StageTimer one("flat run of " + std::to_string(run_bases[r]) + " bases", 5.0);
         auto write = [&](const FlatRunPlan& plan) {
             FlatRefusal refused{};
@@ -942,6 +940,16 @@ void MultiPassCaller::plan_flat_records() {
                 write(FlatRunPlan{{site}, {}, {}});
             }
         }
+    };
+    // A run of megabases takes minutes, long after the others have ended. So those are aligned one
+    // after another first, each on all threads, and then the others side by side.
+    size_t apart = 0;
+    while (apart < longest_first.size() && run_bases[longest_first[apart]] >= flat_run_apart_bases) {
+        align_run(longest_first[apart++]);
+    }
+#pragma omp parallel for schedule(dynamic, 1)
+    for (size_t k = apart; k < longest_first.size(); ++k) {
+        align_run(longest_first[k]);
     }
     size_t nested = 0;
     size_t edits = 0;
