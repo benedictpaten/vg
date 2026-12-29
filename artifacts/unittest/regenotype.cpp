@@ -156,6 +156,36 @@ TEST_CASE("a het whose reads are all placed by the phase costs nothing, whatever
     }
 }
 
+TEST_CASE("a genotype that a certain read rules out stays impossible when phased", "[regenotype]") {
+    // With a mismapping floor of 0, a read that fits neither allele of a het rules it out in the
+    // direct pass and on either strand, and what is left of the two is not a number.
+    AlleleReadLikelihoodsBuilder builder(3, 0.0, 0.95);
+    auto ev = make_unique<PhaseReadEvidence>();
+    ev->n_alleles = 3;
+    const double none = -numeric_limits<double>::infinity();
+    for (size_t i = 0; i < 9; ++i) {
+        vector<double> fits(3, none);
+        fits[i % 3] = 0.0;
+        builder.add_read(fits, 0.0, string{(char)('A' + i)}, 150);
+        ev->read_key.push_back(i + 1);
+    }
+    AlleleReadLikelihoods matrix = builder.build();
+    map<vector<int>, double> gl;
+    for (const auto& [genotype, ll] : matrix.score_genotypes(2)) {
+        gl[genotype] = ll;
+    }
+    REQUIRE(gl.at({0, 1}) == none);
+    matrix.attach_phase_evidence(std::move(ev));
+    const auto kept = matrix.take_phase_evidence();
+    RegenotypeParams params;
+    RegenotypeCounters counters;
+    LambdaTable lambda = confident(*kept, 5.0);
+    phase_aware_correction(*kept, model(lambda, params), RunKey{1, NO_RUN}, 0, {}, gl, counters);
+    for (const auto& [genotype, ll] : gl) {
+        REQUIRE(ll == none);
+    }
+}
+
 TEST_CASE("homozygous likelihoods never move, at any temper", "[regenotype]") {
     // A homozygote's mixture collapses to rel(r, a) whatever the weights are. This is what
     // confines the correction to re-ranking hets against each other and hets against homs.

@@ -1,4 +1,6 @@
 #include "linkage_model.hpp"
+#include "read_weights.hpp"
+#include "../src/crash.hpp"
 #include "../src/log.hpp"
 
 #include <map>
@@ -242,11 +244,19 @@ LinkageCollector::Relation LinkageCollector::relate_to_parent(const CrossingSet&
     return r;
 }
 
+/// Return whether a genotype with ln likelihood `ln_likelihood` is possible. One of -infinity is not: it
+/// was not scored, or another is pinned. Crashes at a value that is not a likelihood (see
+/// `is_ln_likelihood`).
+static bool is_possible(double ln_likelihood) {
+    crash_unless(is_ln_likelihood(ln_likelihood));
+    return ln_likelihood > -numeric_limits<double>::infinity();
+}
+
 /// Fill `per_genotype` with a site's genotype likelihoods, shifted so the best is exp(0) = 1.
 static void build_emission_scale(const LinkageModel::Site& site, vector<double>& per_genotype) {
     double best = -numeric_limits<double>::infinity();
     for (double v : site.genotype_ln_likelihood) {
-        if (std::isfinite(v)) {
+        if (is_possible(v)) {
             best = max(best, v);
         }
     }
@@ -254,7 +264,7 @@ static void build_emission_scale(const LinkageModel::Site& site, vector<double>&
     if (std::isfinite(best)) {
         for (size_t g = 0; g < site.genotype_ln_likelihood.size(); ++g) {
             double v = site.genotype_ln_likelihood[g];
-            per_genotype[g] = std::isfinite(v) ? exp(v - best) : 0.0;
+            per_genotype[g] = is_possible(v) ? exp(v - best) : 0.0;
         }
     }
 }
@@ -675,7 +685,7 @@ static vector<size_t> plausible_alleles(const LinkageModel::Site& site, size_t i
     const vector<double>& ll = site.genotype_ln_likelihood;
     double best = -numeric_limits<double>::infinity();
     for (double v : ll) {
-        if (std::isfinite(v)) {
+        if (is_possible(v)) {
             best = max(best, v);
         }
     }
@@ -684,7 +694,7 @@ static vector<size_t> plausible_alleles(const LinkageModel::Site& site, size_t i
     }
     vector<size_t> order;
     for (size_t g = 0; g < ll.size(); ++g) {
-        if (std::isfinite(ll[g]) && ll[g] >= best - PLAUSIBLE_LN_MARGIN) {
+        if (is_possible(ll[g]) && ll[g] >= best - PLAUSIBLE_LN_MARGIN) {
             order.push_back(g);
         }
     }
@@ -1443,14 +1453,14 @@ void LinkageModel::haploid_emission(const Site& site, size_t n_hap, vector<doubl
     // the numbers in range without changing any ratio.
     double best = -numeric_limits<double>::infinity();
     for (double v : site.genotype_ln_likelihood) {
-        if (std::isfinite(v)) {
+        if (is_possible(v)) {
             best = max(best, v);
         }
     }
     per_allele.assign(n, 0.0);
     for (size_t a = 0; a < n && a < site.genotype_ln_likelihood.size(); ++a) {
         double v = site.genotype_ln_likelihood[a];
-        per_allele[a] = std::isfinite(v) && std::isfinite(best) ? exp(v - best) : 0.0;
+        per_allele[a] = is_possible(v) && std::isfinite(best) ? exp(v - best) : 0.0;
     }
 
     double sum = 0.0;

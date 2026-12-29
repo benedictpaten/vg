@@ -8,6 +8,7 @@
 #include <omp.h>
 
 #include "../src/alignment.hpp"
+#include "../src/crash.hpp"
 #include "off_panel.hpp"
 #include "string_aligner.hpp"
 #include "../src/path.hpp"
@@ -156,6 +157,7 @@ double AlleleReadLikelihoods::genotype_likelihood(const vector<int>& genotype,
         total += log((1.0 - e_r) * mixture + e_r);
     }
 
+    crash_unless(is_ln_likelihood(total));
     return with_depth ? total + depth_term(genotype) : total;
 }
 

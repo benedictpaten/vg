@@ -234,6 +234,35 @@ TEST_CASE("Confident reads count as very nearly whole reads of depth",
     REQUIRE(m.observed_reads() == Approx(30.0 * 0.98));
 }
 
+TEST_CASE("A ln likelihood is a number below infinity", "[allele_likelihood]") {
+    const double none = -numeric_limits<double>::infinity();
+    REQUIRE(is_ln_likelihood(0.0));
+    REQUIRE(is_ln_likelihood(-1e300));
+    REQUIRE(is_ln_likelihood(none));
+    REQUIRE(!is_ln_likelihood(-none));
+    REQUIRE(!is_ln_likelihood(numeric_limits<double>::quiet_NaN()));
+    REQUIRE(!is_ln_likelihood(none - none));
+}
+
+TEST_CASE("Likelihoods are finite at sites of very many reads and any lengths",
+          "[allele_likelihood]") {
+    for (const size_t event : {300, 50'000, 1'300'000}) {
+        for (const pair<size_t, size_t>& reads : vector<pair<size_t, size_t>>{
+                 {340'000, 0}, {0, 340'000}, {1, 339'999}, {170'000, 170'000}}) {
+            AlleleReadLikelihoodsBuilder builder(2, 0.02, 0.95);
+            for (size_t i = 0; i < reads.first + reads.second; ++i) {
+                const bool second = i >= reads.first;
+                builder.add_read({second ? -40.0 : 0.0, second ? 0.0 : -40.0}, 0.02, "", 150);
+            }
+            builder.set_allele_lengths({event + 2, 2});
+            const AlleleReadLikelihoods matrix = builder.build();
+            for (const auto& [genotype, ll] : matrix.score_genotypes(2)) {
+                REQUIRE(isfinite(ll));
+            }
+        }
+    }
+}
+
 TEST_CASE("A length-weighted mixture recovers a heterozygous deletion",
           "[allele_likelihood]") {
     // Allele 0 is a 2000 bp long allele, allele 1 a deletion leaving 300 bp. Twenty

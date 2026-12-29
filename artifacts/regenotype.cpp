@@ -8,6 +8,7 @@
 #include <omp.h>
 
 #include "parallel_sort.hpp"
+#include "../src/crash.hpp"
 
 
 namespace vg {
@@ -612,6 +613,16 @@ PairReadTerms pair_read_terms(const PhaseReadEvidence& ev, const vector<ReadTilt
     return terms;
 }
 
+/// Add `correction` to the ln likelihood `ll` of a genotype. An impossible genotype stays impossible:
+/// the reads that rule it out do so on any strand, so its correction has no value.
+void correct(double& ll, double correction) {
+    if (ll == -std::numeric_limits<double>::infinity()) {
+        return;
+    }
+    ll += correction;
+    crash_unless(is_ln_likelihood(ll));
+}
+
 /// Return whether every allele of `g` is the same.
 bool is_homozygous(const vector<int>& g) {
     for (size_t i = 1; i < g.size(); ++i) {
@@ -685,7 +696,7 @@ bool haploid_inclusion_correction(const PhaseReadEvidence& ev, const StrandModel
     for (auto& [g, ll] : gl) {
         // The inclusion correction applies only at ploidy 1.
         if (g.size() == 1 && g[0] >= 0 && (size_t)g[0] < ev.n_alleles) {
-            ll += haploid_allele_correction(ev, g[0], incl, incl_reversed, grouping);
+            correct(ll, haploid_allele_correction(ev, g[0], incl, incl_reversed, grouping));
             ++corrected;
         }
     }
@@ -752,7 +763,7 @@ bool phase_aware_correction(const PhaseReadEvidence& ev, const StrandModel& stra
         if (before != nullptr && g == *before && frame_is_own) {
             reversed_called = prefers_other_order(strand0_allele, a, b, forward, reverse);
         }
-        ll += max(forward, reverse) - over_groups(terms.unphased);
+        correct(ll, max(forward, reverse) - over_groups(terms.unphased));
         ++corrected;
     }
     if (corrected == 0) {
