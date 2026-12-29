@@ -14,6 +14,7 @@
 
 #include "../src/utility.hpp"
 #include "external_program.hpp"
+#include "path_search.hpp"
 
 namespace vg::multipass {
 
@@ -123,20 +124,19 @@ PathAligner minimap2_aligner(const string& directory, int threads) {
 
 namespace {
 
-/// The most times the paths take one unitig, both together: once each, or one of them twice.
-constexpr int MOST_USES = 2;
+/// A pair of paths that costs no more than this above the cheapest is as good: it is one read, or one
+/// difference, and a little for rounding.
+constexpr double OPEN_MARGIN = 1.001;
 
-/// Tells apart choices that cost the same.
-constexpr double TIE = 1e-3;
+/// How long the search for the paths goes on, in nodes times edges of the graphs it matches. A unit of
+/// 900 unitigs and 150,000 steps takes a third of it, and all of it is a minute or two.
+constexpr double SEARCH_BUDGET = 1e11;
 
 /// A unitig is like a flank where it has one difference from it in this many bases or fewer.
 constexpr size_t FLANK_LIKE = 500;
 
 /// A cost below which two choices are the same.
 constexpr double EVEN = 1e-6;
-
-/// The least a unitig left out or shared costs for the flow to be tried without that.
-constexpr double WORTH_A_TRY = 5.0;
 
 /// Return the oriented sequence of `at`, twice a sequence's place and one more where it is reversed,
 /// read the other way.
@@ -187,98 +187,6 @@ struct Path {
     }
 };
 
-/// The cheapest flow through a graph where what an arc costs is a convex function of its flow.
-class ConvexFlow {
-public:
-    explicit ConvexFlow(size_t nodes) : least(nodes), by(nodes), seen(nodes) {}
-
-    /// Add an arc for up to `most` units, the k-th of which costs `price(k)`, never less than the
-    /// one before. Return its number.
-    size_t add(size_t from, size_t to, vector<double> prices, int flow = 0) {
-        arcs.push_back(Arc{from, to, std::move(prices), flow});
-        return arcs.size() - 1;
-    }
-
-    /// Move units round cycles of arcs for as long as that saves. No flow with as much from and to
-    /// each node is cheaper then.
-    void improve() {
-        while (move_round_a_cycle()) {
-        }
-    }
-
-    int flow(size_t arc) const { return arcs[arc].flow; }
-
-private:
-    struct Arc {
-        size_t from = 0;
-        size_t to = 0;
-        vector<double> prices;
-        int flow = 0;
-    };
-
-    /// One more unit along an arc, or one fewer.
-    struct Move {
-        size_t from, to, arc;
-        int change;
-        double cost;
-    };
-
-    bool move_round_a_cycle();
-
-    vector<Arc> arcs;
-    vector<double> least;
-    vector<size_t> by;
-    vector<size_t> seen;
-};
-
-bool ConvexFlow::move_round_a_cycle() {
-    vector<Move> moves;
-    for (size_t a = 0; a < arcs.size(); ++a) {
-        const Arc& arc = arcs[a];
-        if (arc.flow < (int)arc.prices.size()) {
-            moves.push_back(Move{arc.from, arc.to, a, 1, arc.prices[arc.flow]});
-        }
-        if (arc.flow > 0) {
-            moves.push_back(Move{arc.to, arc.from, a, -1, -arc.prices[arc.flow - 1]});
-        }
-    }
-    // Bellman and Ford's search from everywhere at once. The moves that last lowered each node
-    // form a cycle only where it costs less than nothing.
-    constexpr size_t none = numeric_limits<size_t>::max();
-    std::ranges::fill(least, 0.0);
-    std::ranges::fill(by, none);
-    for (bool lowered = true; lowered;) {
-        lowered = false;
-        for (size_t m = 0; m < moves.size(); ++m) {
-            const Move& move = moves[m];
-            if (least[move.from] + move.cost < least[move.to] - EVEN) {
-                least[move.to] = least[move.from] + move.cost;
-                by[move.to] = m;
-                lowered = true;
-            }
-        }
-        std::ranges::fill(seen, none);
-        for (size_t start = 0; start < by.size(); ++start) {
-            size_t at = start;
-            while (by[at] != none && seen[at] == none) {
-                seen[at] = start;
-                at = moves[by[at]].from;
-            }
-            if (by[at] == none || seen[at] != start) {
-                continue;
-            }
-            const size_t first = at;
-            do {
-                const Move& move = moves[by[at]];
-                arcs[move.arc].flow += move.change;
-                at = move.from;
-            } while (at != first);
-            return true;
-        }
-    }
-    return false;
-}
-
 /// The work of `trace_unit`. An oriented unitig, or contig, is twice its place, and one more where
 /// it is reversed.
 class UnitTracer {
@@ -304,40 +212,38 @@ private:
     /// differences it alone has, its sampled 31-mers in no other and not in the flanks over 31.
     vector<double> own_evidence() const;
 
-    /// The cheapest flow of the two paths.
+    /// How often two paths take each step and each unitig, and each strand's fit of its flank before
+    /// the unit and of that after it.
     struct Flow {
-        double cost = 0.0;
-        /// How often it takes each step, and each unitig.
         vector<int> steps;
         vector<int> unitigs;
-        /// Each strand's fit of its flank before the unit and of that after it.
         array<array<const FlankFit*, 2>, 2> ends{};
-        /// The dearest step that it takes more often one way round than the other, so that it is
-        /// not two paths, if any.
-        optional<size_t> uneven;
     };
-
-    /// What is settled of a step: nothing, that it is not taken, or that it is.
-    enum class Settled : char { no, out, in };
-
-    /// Return the cheapest flow with the steps that `settled` has in, without those it has out, and
-    /// that takes each unitig `most` times or less, or nothing where there is none.
-    optional<Flow> cheapest_flow(const vector<Settled>& settled, const vector<int>& most) const;
 
     /// Return where the end of `flank` at the unit is on `target`, where `hit` aligns the two up to
     /// near it. `side` is 0 for a flank before the unit and 1 for one after it.
     static size_t bound_on(const string& target, const string& flank, const PathHit& hit, int side);
 
-    /// Find the cheapest two paths, one from each strand's flank before the unit and one to each
-    /// strand's after it, and the flow that they are. Return whether there are two.
-    bool find_paths(array<Path, 2>& paths, Flow& flow) const;
+    /// Return the steps, the flank fits and the costs as what `cheapest_paths` searches.
+    PathProblem as_problem() const;
 
-    /// Return whether there is a flow that takes some unitig less often than `flow`.
+    /// Find the cheapest two paths, one from each strand's flank before the unit and one to each
+    /// strand's after it, and how often they take what. Set in `found` how sure they are. Return
+    /// whether there are two.
+    bool find_paths(array<Path, 2>& paths, Flow& flow, UnitPaths& found) const;
+
+    /// Return whether there may be two paths that take some unitig less often than `flow`.
     bool other_than(const Flow& flow) const;
 
-    /// Return the two paths that `flow` is. Where it is none, return nothing and set `astray` to the
-    /// steps of which it should not take one.
-    optional<array<Path, 2>> join_steps(const Flow& flow, vector<size_t>& astray) const;
+    /// Return the two paths that `flow` is.
+    array<Path, 2> join_steps(const Flow& flow) const;
+
+    /// Give each path the strand that both its flanks are of, where one goes from one strand's flank
+    /// to the other's and the flanks on one side fit either as well.
+    void keep_strands(array<Path, 2>& paths) const;
+
+    /// Return how many times the two paths meet where they could change tails and be as good.
+    size_t open_meetings(const array<Path, 2>& paths) const;
 
     /// Change the two paths' tails where they meet, for as long as that is better.
     void change_tails(array<Path, 2>& paths) const;
@@ -402,10 +308,16 @@ private:
     vector<array<vector<tuple<size_t, size_t, size_t, size_t>>, 2>> on_contigs;
     /// Each strand's fits of its flank before the unit and of that after it.
     array<array<vector<FlankFit>, 2>, 2> fits;
+    /// The fit of `strand`'s flank on `side` that is on the same unitig as `end`, if any.
+    const FlankFit* fit_there(int strand, int side, const FlankFit* end) const {
+        const auto own = std::ranges::find(fits[strand][side], end->unitig, &FlankFit::unitig);
+        return own == fits[strand][side].end() ? nullptr : &*own;
+    }
+
     /// What it costs `strand` to have the unitig of `end` at its flank on `side`.
     double fit_cost(int strand, int side, const FlankFit* end) const {
-        const auto own = std::ranges::find(fits[strand][side], end->unitig, &FlankFit::unitig);
-        return own == fits[strand][side].end() ? numeric_limits<double>::infinity() : own->cost;
+        const FlankFit* own = fit_there(strand, side, end);
+        return own == nullptr ? numeric_limits<double>::infinity() : own->cost;
     }
 };
 
@@ -754,169 +666,79 @@ size_t UnitTracer::repeated(const Path& path) const {
     return bases;
 }
 
-optional<UnitTracer::Flow> UnitTracer::cheapest_flow(const vector<Settled>& settled,
-                                                       const vector<int>& most) const {
-    // The flow is of the two paths and of the same two read the other way, so that a unitig has as
-    // much flow each way round as the paths take it, whichever way they do. Each oriented unitig is
-    // an arc from its start, twice its number, to its end. Then come the flanks before the unit and
-    // those after it, each strand's as they are and reversed.
-    const size_t flanks = 2 * unitigs.size();
-    auto flank = [&](int strand, int side, bool reverse) {
-        return flanks + 4 * side + 2 * strand + reverse;
-    };
-    double all = std::accumulate(own.begin(), own.end(), 1.0);
-    ConvexFlow flow(flanks + 8);
-    for (size_t x = 0; x < unitigs.size(); ++x) {
-        vector<double> prices(most[x / 2], 0.0);
-        if (!prices.empty()) {
-            prices[0] = -own[x / 2];
-        }
-        flow.add(2 * x, 2 * x + 1, prices);
-    }
+PathProblem UnitTracer::as_problem() const {
+    PathProblem problem{.left_out = own, .most = vector<int>(own.size(), MOST_USES)};
     for (const Step& step : steps) {
-        all += MOST_USES * (step.cost + TIE);
+        problem.steps.push_back({step.from, step.to, step.cost});
     }
-    for (const auto& strand : fits) {
-        for (const auto& side : strand) {
-            for (const FlankFit& fit : side) {
-                all += fit.cost + TIE;
-            }
-        }
-    }
-    // An arc each way round. The number of the first tells ties apart. The first unit along a step
-    // that is settled to be in pays for any other flow.
-    size_t number = 0;
-    auto add_both = [&](size_t from, size_t to, size_t to_reverse, size_t from_reverse, double cost,
-                        int uses, bool in) {
-        vector<double> prices(uses, cost + TIE * (double)(++number * 7919 % 1009) / 1009.0);
-        if (in) {
-            prices[0] -= all;
-        }
-        const size_t arc = flow.add(from, to, prices);
-        flow.add(to_reverse, from_reverse, prices);
-        return arc;
-    };
-    vector<size_t> step_arcs;
-    for (size_t s = 0; s < steps.size(); ++s) {
-        const Step& step = steps[s];
-        step_arcs.push_back(add_both(2 * step.from + 1, 2 * step.to, 2 * flip(step.to) + 1,
-                                     2 * flip(step.from), step.cost,
-                                     settled[s] == Settled::out ? 0 : MOST_USES,
-                                     settled[s] == Settled::in));
-    }
-    vector<tuple<size_t, int, int, const FlankFit*>> fit_arcs;
     for (int strand = 0; strand < 2; ++strand) {
         for (int side = 0; side < 2; ++side) {
             for (const FlankFit& fit : fits[strand][side]) {
-                const size_t x = fit.unitig;
-                fit_arcs.emplace_back(
-                    side == 0 ? add_both(flank(strand, 0, false), 2 * x, 2 * flip(x) + 1,
-                                         flank(strand, 0, true), fit.cost, 1, false)
-                              : add_both(2 * x + 1, flank(strand, 1, false), flank(strand, 1, true),
-                                         2 * flip(x), fit.cost, 1, false),
-                    strand, side, &fit);
+                problem.fits.push_back({strand, side, fit.unitig, fit.cost});
             }
         }
     }
-    // Start from paths straight from flank to flank, dearer than any others.
-    const double dearer = all * (double)(2 + std::ranges::count(settled, Settled::in));
-    for (int strand = 0; strand < 2; ++strand) {
-        flow.add(flank(strand, 0, false), flank(strand, 1, false), {dearer}, 1);
-        flow.add(flank(strand, 1, true), flank(strand, 0, true), {dearer}, 1);
-    }
-    flow.improve();
-    Flow found;
-    for (const auto& [arc, strand, side, fit] : fit_arcs) {
-        if (flow.flow(arc) > 0) {
-            found.ends[strand][side] = fit;
-            found.cost += fit->cost;
-        }
-    }
-    for (const auto& ends : found.ends) {
-        if (ends[0] == nullptr || ends[1] == nullptr) {
-            return nullopt;
-        }
-    }
-    for (size_t s = 0; s < steps.size(); ++s) {
-        found.steps.push_back(flow.flow(step_arcs[s]));
-        found.cost += found.steps[s] * steps[s].cost;
-        if (found.steps[s] != flow.flow(step_arcs[s] + 1)
-            && (!found.uneven || steps[s].cost > steps[*found.uneven].cost)) {
-            found.uneven = s;
-        }
-        if (settled[s] == Settled::in && found.steps[s] == 0) {
-            return nullopt;
-        }
-    }
-    for (size_t x = 0; x < unitigs.size(); x += 2) {
-        found.unitigs.push_back(flow.flow(x));
-        found.cost += found.unitigs.back() == 0 ? own[x / 2] : 0.0;
-    }
-    return found;
+    return problem;
 }
 
-bool UnitTracer::find_paths(array<Path, 2>& paths, Flow& flow) const {
-    vector<Settled> settled(steps.size(), Settled::no);
-    const vector<int> most(own.size(), MOST_USES);
-    optional<Flow> found = cheapest_flow(settled, most);
-    while (found) {
-        // Where the flow is not two paths, settle one step more: that the dearest of those it takes
-        // unevenly is in, if it can be, or that one of those astray is out, as costs least.
-        vector<pair<size_t, Settled>> ways;
-        if (found->uneven) {
-            ways = {{*found->uneven, Settled::in}};
-        } else {
-            vector<size_t> astray;
-            if (optional<array<Path, 2>> joined = join_steps(*found, astray)) {
-                paths = std::move(*joined);
-                flow = std::move(*found);
-                return true;
+bool UnitTracer::find_paths(array<Path, 2>& paths, Flow& flow, UnitPaths& found) const {
+    const PathAnswer answer = cheapest_paths(as_problem(), OPEN_MARGIN, SEARCH_BUDGET);
+    found.least = answer.least;
+    found.proved = answer.proved;
+    if (!answer.best || !answer.proved) {
+        found.declined = answer.proved ? "nopath" : "undecided";
+        return false;
+    }
+    found.cost = answer.best->cost;
+    flow.steps = answer.best->steps;
+    vector<const FlankFit*> each_fit;
+    for (int strand = 0; strand < 2; ++strand) {
+        for (int side = 0; side < 2; ++side) {
+            for (const FlankFit& fit : fits[strand][side]) {
+                each_fit.push_back(&fit);
             }
-            for (const size_t s : astray) {
-                ways.emplace_back(s, Settled::out);
-            }
-        }
-        const optional<size_t> uneven = found->uneven;
-        found.reset();
-        optional<pair<size_t, Settled>> best;
-        for (const auto& [s, how] : ways) {
-            const Settled before = settled[s];
-            settled[s] = how;
-            if (before != how) {
-                optional<Flow> next = cheapest_flow(settled, most);
-                if (next && (!found || next->cost < found->cost)) {
-                    found = std::move(next);
-                    best = {s, how};
-                }
-            }
-            settled[s] = before;
-        }
-        if (best) {
-            settled[best->first] = best->second;
-        } else if (uneven) {
-            settled[*uneven] = Settled::out;
-            found = cheapest_flow(settled, most);
         }
     }
-    return false;
+    // Half of the ends of unitigs that are taken, as each time takes both.
+    vector<int> ends(own.size(), 0);
+    for (int strand = 0; strand < 2; ++strand) {
+        for (int side = 0; side < 2; ++side) {
+            flow.ends[strand][side] = each_fit[answer.best->fits[strand][side]];
+            ++ends[flow.ends[strand][side]->unitig / 2];
+        }
+    }
+    found.joins = 4;
+    for (size_t s = 0; s < steps.size(); ++s) {
+        ends[steps[s].from / 2] += flow.steps[s];
+        ends[steps[s].to / 2] += flow.steps[s];
+        found.joins += flow.steps[s] > 0;
+    }
+    for (const int count : ends) {
+        flow.unitigs.push_back(count / 2);
+    }
+    found.open_joins = (size_t)std::ranges::count_if(answer.without, [](double more) {
+        return more <= OPEN_MARGIN;
+    });
+    found.margin = std::min(std::ranges::min(answer.without), answer.with_more);
+    paths = join_steps(flow);
+    return true;
 }
 
 bool UnitTracer::other_than(const Flow& flow) const {
-    const vector<Settled> settled(steps.size(), Settled::no);
-    vector<int> most(own.size(), MOST_USES);
+    PathProblem problem = as_problem();
     for (size_t u = 0; u < own.size(); ++u) {
         if (flow.unitigs[u] > 0) {
-            most[u] = flow.unitigs[u] - 1;
-            if (cheapest_flow(settled, most)) {
+            problem.most[u] = flow.unitigs[u] - 1;
+            if (may_have_paths(problem)) {
                 return true;
             }
-            most[u] = MOST_USES;
+            problem.most[u] = MOST_USES;
         }
     }
     return false;
 }
 
-optional<array<Path, 2>> UnitTracer::join_steps(const Flow& flow, vector<size_t>& astray) const {
+array<Path, 2> UnitTracer::join_steps(const Flow& flow) const {
     // A walk along steps, each with the way round it is taken, from one flank to another.
     struct Walk {
         size_t first;
@@ -972,12 +794,9 @@ optional<array<Path, 2>> UnitTracer::join_steps(const Flow& flow, vector<size_t>
                 ended[g] = true;
             }
         }
-        if (walk.to < 0) {
-            return nullopt;
-        }
         walks.push_back(std::move(walk));
     }
-    // What none took is loops from unitigs that one of them passes, or by themselves.
+    // What none took is loops from unitigs that one of them passes.
     for (bool found = true; found;) {
         found = false;
         for (Walk& walk : walks) {
@@ -990,13 +809,9 @@ optional<array<Path, 2>> UnitTracer::join_steps(const Flow& flow, vector<size_t>
             }
         }
     }
-    for (size_t s = 0; s < steps.size(); ++s) {
-        if (left[s] > 0) {
-            astray.push_back(s);
-        }
-    }
-    if (!astray.empty()) {
-        return nullopt;
+    if (std::ranges::any_of(left, [](int uses) { return uses > 0; })
+        || std::ranges::any_of(walks, [](const Walk& walk) { return walk.to < 0; })) {
+        throw std::logic_error("the steps of a unit's alleles are not two paths");
     }
     auto reverse = [&](Walk& walk) {
         walk.first = flip(passed(walk).back());
@@ -1031,12 +846,7 @@ optional<array<Path, 2>> UnitTracer::join_steps(const Flow& flow, vector<size_t>
             }
         }
         if (!met) {
-            for (size_t s = 0; s < steps.size(); ++s) {
-                if (flow.steps[s] > 0) {
-                    astray.push_back(s);
-                }
-            }
-            return nullopt;
+            throw std::logic_error("the steps of a unit's alleles are not two paths");
         }
     }
     array<Path, 2> paths;
@@ -1087,6 +897,57 @@ void UnitTracer::change_tails(array<Path, 2>& paths) const {
         }
         paths = std::move(best);
     }
+}
+
+void UnitTracer::keep_strands(array<Path, 2>& paths) const {
+    const vector<FlankFit>& first = fits[0][1];
+    if (std::ranges::any_of(first, [&](const FlankFit& fit) { return &fit == paths[0].stop; })) {
+        return;
+    }
+    // What it costs more for the strands to change flanks on each side.
+    array<double, 2> more;
+    for (int side = 0; side < 2; ++side) {
+        const FlankFit* a = side == 0 ? paths[0].start : paths[0].stop;
+        const FlankFit* b = side == 0 ? paths[1].start : paths[1].stop;
+        const int of_a = side == 0 ? 0 : 1;
+        more[side] = fit_cost(1 - of_a, side, a) + fit_cost(of_a, side, b) - a->cost - b->cost;
+    }
+    if (std::min(more[0], more[1]) > EVEN) {
+        return;
+    }
+    if (more[0] < more[1]) {
+        std::swap(paths[0], paths[1]);
+        for (int strand = 0; strand < 2; ++strand) {
+            paths[strand].start = fit_there(strand, 0, paths[strand].start);
+        }
+    } else {
+        for (int strand = 0; strand < 2; ++strand) {
+            paths[strand].stop = fit_there(strand, 1, paths[strand].stop);
+        }
+    }
+}
+
+size_t UnitTracer::open_meetings(const array<Path, 2>& paths) const {
+    const array<vector<size_t>, 2> passed{paths[0].unitigs(), paths[1].unitigs()};
+    size_t open = 0;
+    for (size_t i = 1; i < passed[0].size(); ++i) {
+        for (size_t j = 1; j < passed[1].size(); ++j) {
+            // Once for each stretch that both take, where they come to it from different unitigs and
+            // leave it for different ones.
+            if (passed[0][i] != passed[1][j] || passed[0][i - 1] == passed[1][j - 1]) {
+                continue;
+            }
+            const auto [last, other_last] = std::ranges::mismatch(
+                passed[0] | std::views::drop(i), passed[1] | std::views::drop(j));
+            if (last == passed[0].end() && other_last == passed[1].end()) {
+                continue;
+            }
+            const double now = fit_cost(0, 1, paths[0].stop) + fit_cost(1, 1, paths[1].stop);
+            const double changed = fit_cost(0, 1, paths[1].stop) + fit_cost(1, 1, paths[0].stop);
+            open += changed <= now + OPEN_MARGIN;
+        }
+    }
+    return open;
 }
 
 optional<ScaffoldedAllele> UnitTracer::spell(const Path& path, int strand, vector<size_t>& gaps) const {
@@ -1317,11 +1178,12 @@ UnitPaths UnitTracer::run() {
     }
     array<Path, 2> paths;
     Flow flow;
-    if (!find_paths(paths, flow)) {
-        best.declined = "nopath";
+    if (!find_paths(paths, flow, best)) {
         return best;
     }
     change_tails(paths);
+    keep_strands(paths);
+    best.open_meetings = open_meetings(paths);
     for (int strand = 0; strand < 2; ++strand) {
         best.alleles[strand] = spell(paths[strand], strand, best.gaps[strand]);
         best.costs[strand] = {{paths[strand].start->cost, paths[strand].stop->cost}, 0.0, paths[strand].steps.size()};

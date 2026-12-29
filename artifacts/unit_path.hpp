@@ -17,9 +17,8 @@
  * The shorter the reads, the more often the two strands' unitigs meet in one that both have. Nothing
  * here says which strand goes on which way from there. That is a matter of phase and not of what the
  * alleles hold, so all such pairs of paths are one answer, the flow of two through the graph, and
- * the cheapest flow is found, rather than the best among paths listed one by one. Where the
- * cheapest is not two paths, as with a circle apart from them, it is the cheapest found by settling
- * one step at a time whether it is taken.
+ * the cheapest flow is found, rather than the best among paths listed one by one. `cheapest_paths`
+ * finds it, with what the next cheapest would cost.
  */
 
 #include <array>
@@ -124,6 +123,22 @@ struct UnitPaths {
         size_t taken = 0;
     };
     array<Costs, 2> costs;
+    /// What the pair costs, and what no pair costs less than. They are the same where it is certain
+    /// that none is cheaper.
+    double cost = 0.0;
+    double least = 0.0;
+    /// Whether it is certain that no pair is cheaper, or that there is none. There are no alleles where
+    /// it is not.
+    bool proved = false;
+    /// How much dearer the next cheapest pair is, where that is no more than one read or difference,
+    /// and otherwise infinity.
+    double margin = std::numeric_limits<double>::infinity();
+    /// How many steps and flank fits the pair takes, and for how many of them a pair without it is as
+    /// good but for one read or difference.
+    size_t joins = 0;
+    size_t open_joins = 0;
+    /// How often both paths take the same unitigs and nothing says which goes on which way.
+    size_t open_meetings = 0;
     /// The cost of the pair's dearest step or flank fit.
     double worst = 0.0;
     /// The share of what the unitigs hold, reads and differences, that is in neither allele.
@@ -135,6 +150,7 @@ struct UnitPaths {
     /// Whether both strands take the same path, as at a homozygous site.
     bool one_path = false;
     /// Why there are no alleles, or empty where there are: `nopath` where a strand has no path,
+    /// `undecided` where the search for them did not end,
     /// or `one-path` where the strands have only one between them, so that nothing says whether the
     /// site is homozygous or the graph lacks the other strand's, or `short-arm` where
     /// `UnitPathOptions::short_arms` is not set.

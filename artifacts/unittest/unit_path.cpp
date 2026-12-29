@@ -118,6 +118,8 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
     SECTION("Each strand has a unitig of its own, whichever way round it is") {
         const UnitPaths paths = trace({{"a", strands[1]}, {"b", reverse_complement(strands[0])}});
         REQUIRE(paths.declined.empty());
+        REQUIRE((paths.proved && paths.open_joins == 0 && paths.open_meetings == 0));
+        REQUIRE(std::isinf(paths.margin));
         REQUIRE(right_alleles(paths));
         REQUIRE(paths.alleles[0]->contigs == vector<string>{"b-"});
         REQUIRE(paths.alleles[0]->contig_bases == alleles[0].size());
@@ -396,6 +398,10 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         REQUIRE(paths.alleles[1]->bases == alleles[1]);
         REQUIRE(paths.alleles[0]->bases.size() == alleles[0].size());
         REQUIRE(paths.unused > 0.0);
+        // It is said that the other would do. Strand 0's path is one unitig, with a fit at each end.
+        REQUIRE(paths.margin < 1.0);
+        REQUIRE((paths.joins == 4 && paths.open_joins == 2));
+        REQUIRE((paths.proved && paths.least == paths.cost));
     }
     SECTION("A unitig unlike the flank it has to hold is taken, at a dear step") {
         const string unlike = sequences.changed(before, 100) + alleles[0] + after;

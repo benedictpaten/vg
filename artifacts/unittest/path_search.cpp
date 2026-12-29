@@ -1,0 +1,220 @@
+/// \file
+/// Unit tests for the cheapest perfect matching and the search for the cheapest two paths, against
+/// listing all there are in small random graphs.
+
+#include <algorithm>
+#include <cmath>
+#include <functional>
+#include <limits>
+#include <map>
+#include <random>
+#include <set>
+#include <vector>
+
+#include "../../src/unittest/catch.hpp"
+#include "../path_search.hpp"
+#include "../perfect_matching.hpp"
+
+namespace vg::unittest {
+
+using namespace std;
+using namespace vg::multipass;
+
+TEST_CASE("The cheapest perfect matching is the cheapest of all", "[path_search][perfect_matching]") {
+    std::minstd_rand random(5);
+    size_t wrong = 0, none = 0;
+    for (int round = 0; round < 5'000; ++round) {
+        const size_t nodes = 2 * (1 + random() % 5);
+        const size_t dense = 100 + random() % 500, dearest = 1 + random() % 12;
+        vector<MatchingEdge> edges;
+        for (size_t a = 0; a < nodes; ++a) {
+            for (size_t b = a + 1; b < nodes; ++b) {
+                while (random() % 1000 < dense) {
+                    edges.push_back({a, b, (int64_t)(random() % dearest)});
+                }
+            }
+        }
+        // The cheapest matching of each set of nodes.
+        constexpr int64_t never = numeric_limits<int64_t>::max() / 4;
+        vector<int64_t> cheapest((size_t)1 << nodes, never);
+        cheapest[0] = 0;
+        for (size_t some = 1; some < cheapest.size(); ++some) {
+            for (const MatchingEdge& edge : edges) {
+                const size_t two = (size_t)1 << edge.a | (size_t)1 << edge.b;
+                if ((some & two) == two) {
+                    cheapest[some] = std::min(cheapest[some], cheapest[some ^ two] + edge.cost);
+                }
+            }
+        }
+        const optional<PerfectMatching> found = cheapest_perfect_matching(nodes, edges);
+        if (!found) {
+            ++none;
+            wrong += cheapest.back() < never;
+            continue;
+        }
+        wrong += found->cost != cheapest.back();
+        int64_t cost = 0;
+        for (size_t v = 0; v < nodes; ++v) {
+            const MatchingEdge& edge = edges[found->edge_of[v]];
+            wrong += (edge.a != v && edge.b != v) || found->edge_of[edge.a] != found->edge_of[edge.b];
+            cost += edge.a == v ? edge.cost : 0;
+        }
+        wrong += cost != found->cost;
+        for (size_t k = 0; k < edges.size(); ++k) {
+            const size_t rest = (cheapest.size() - 1) ^ (size_t)1 << edges[k].a ^ (size_t)1 << edges[k].b;
+            wrong += found->dearer[k] < 0 || found->cost + found->dearer[k] > cheapest[rest] + edges[k].cost;
+        }
+    }
+    REQUIRE(wrong == 0);
+    REQUIRE((none > 100 && none < 4'900));
+}
+
+namespace {
+
+/// Return what each pair of paths takes, as how often it takes each step and then each fit, and what
+/// it costs.
+map<vector<int>, double> every_pair(const PathProblem& problem) {
+    map<vector<int>, double> pairs;
+    set<vector<int>> seen;
+    vector<int> used(problem.left_out.size(), 0), taken(problem.steps.size() + problem.fits.size(), 0);
+    auto finish = [&]() {
+        double cost = 0.0;
+        for (size_t s = 0; s < problem.steps.size(); ++s) {
+            cost += taken[s] * problem.steps[s].cost;
+        }
+        for (size_t f = 0; f < problem.fits.size(); ++f) {
+            cost += taken[problem.steps.size() + f] * problem.fits[f].cost;
+        }
+        for (size_t u = 0; u < used.size(); ++u) {
+            cost += used[u] == 0 ? problem.left_out[u] : 0.0;
+        }
+        pairs[taken] = cost;
+    };
+    function<void(int, size_t, int)> go_on;
+    auto take = [&](size_t what, size_t to, const function<void()>& next) {
+        if (used[to / 2] < problem.most[to / 2]) {
+            ++used[to / 2];
+            ++taken[what];
+            next();
+            --used[to / 2];
+            --taken[what];
+        }
+    };
+    auto start = [&](int strand, int stopped) {
+        for (size_t f = 0; f < problem.fits.size(); ++f) {
+            const PathProblem::Fit& fit = problem.fits[f];
+            if (fit.strand == strand && fit.side == 0) {
+                take(problem.steps.size() + f, fit.unitig, [&]() { go_on(strand, fit.unitig, stopped); });
+            }
+        }
+    };
+    // `stopped` is the strand whose flank after the unit the first path stopped at.
+    go_on = [&](int strand, size_t at, int stopped) {
+        vector<int> here = taken;
+        here.insert(here.end(), {strand, (int)at, stopped});
+        if (!seen.insert(here).second) {
+            return;
+        }
+        for (size_t f = 0; f < problem.fits.size(); ++f) {
+            const PathProblem::Fit& fit = problem.fits[f];
+            if (fit.side == 1 && fit.unitig == at && fit.strand != stopped) {
+                ++taken[problem.steps.size() + f];
+                strand == 0 ? start(1, fit.strand) : finish();
+                --taken[problem.steps.size() + f];
+            }
+        }
+        for (size_t s = 0; s < problem.steps.size(); ++s) {
+            const PathProblem::Step& step = problem.steps[s];
+            if (step.from == at) {
+                take(s, step.to, [&]() { go_on(strand, step.to, stopped); });
+            }
+            if ((step.to ^ 1) == at && step.from != at) {
+                take(s, step.from ^ 1, [&]() { go_on(strand, step.from ^ 1, stopped); });
+            }
+        }
+    };
+    start(0, -1);
+    return pairs;
+}
+
+}
+
+TEST_CASE("The cheapest two paths are the cheapest of all, and the margins what the others cost more",
+          "[path_search]") {
+    std::minstd_rand random(11);
+    constexpr double margin = 3.5, near = 1e-4;
+    size_t wrong = 0, none = 0, stopped = 0, close = 0;
+    for (int round = 0; round < 3'000; ++round) {
+        PathProblem problem;
+        const size_t unitigs = 1 + random() % 4;
+        for (size_t u = 0; u < unitigs; ++u) {
+            problem.left_out.push_back((double)(random() % 12));
+            problem.most.push_back(random() % 8 != 0 ? MOST_USES : 1);
+        }
+        for (size_t s = random() % (3 * unitigs + 1); s > 0; --s) {
+            problem.steps.push_back({random() % (2 * unitigs), random() % (2 * unitigs), (double)(random() % 9)});
+        }
+        for (int f = 0; f < 4; ++f) {
+            for (size_t some = 1 + random() % 2; some > 0; --some) {
+                problem.fits.push_back({f / 2, f % 2, random() % (2 * unitigs), (double)(random() % 9)});
+            }
+        }
+        const map<vector<int>, double> pairs = every_pair(problem);
+        double least = numeric_limits<double>::infinity();
+        for (const auto& [taken, cost] : pairs) {
+            least = std::min(least, cost);
+        }
+        auto taken_by = [&](const PathPair& pair) {
+            vector<int> taken = pair.steps;
+            taken.resize(taken.size() + problem.fits.size());
+            for (const auto& strand : pair.fits) {
+                for (const size_t fit : strand) {
+                    taken[problem.steps.size() + fit] = 1;
+                }
+            }
+            return taken;
+        };
+        // With little to go on it says so, and what it says is so.
+        for (const double budget : {0.0, 1e3, 1e18}) {
+            const PathAnswer answer = cheapest_paths(problem, margin, budget);
+            stopped += !answer.proved;
+            wrong += answer.least > least + near || (budget > 1e6 && !(answer.proved && answer.margins_proved));
+            if (answer.best) {
+                const auto found = pairs.find(taken_by(*answer.best));
+                wrong += found == pairs.end() || std::abs(found->second - answer.best->cost) > near;
+                wrong += answer.proved && answer.best->cost > least + near;
+            } else {
+                wrong += answer.proved && !pairs.empty();
+            }
+        }
+        const PathAnswer answer = cheapest_paths(problem, margin, 1e18);
+        if (!answer.best) {
+            ++none;
+            continue;
+        }
+        const vector<int> best = taken_by(*answer.best);
+        vector<double> without(best.size(), numeric_limits<double>::infinity());
+        double with_more = numeric_limits<double>::infinity();
+        for (const auto& [taken, cost] : pairs) {
+            if (cost > least + margin) {
+                continue;
+            }
+            bool all = taken != best;
+            for (size_t j = 0; j < best.size(); ++j) {
+                if (taken[j] < best[j]) {
+                    without[j] = std::min(without[j], cost - least);
+                    all = false;
+                }
+            }
+            with_more = all ? std::min(with_more, cost - least) : with_more;
+        }
+        auto same = [&](double a, double b) { return a == b || std::abs(a - b) < near; };
+        wrong += !same(answer.with_more, with_more) || !std::ranges::equal(answer.without, without, same);
+        close += std::isfinite(std::ranges::min(without));
+    }
+    REQUIRE(wrong == 0);
+    // There were such cases.
+    REQUIRE((none > 100 && stopped > 100 && close > 100));
+}
+
+}

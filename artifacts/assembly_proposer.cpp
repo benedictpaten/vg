@@ -3632,7 +3632,16 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
     detail << std::fixed << std::setprecision(1) << "result="
            << (!taken ? paths.declined : paths.one_path ? "one-path" : "taken")
            << ";worst=" << paths.worst << ";unused="
-           << std::setprecision(3) << paths.unused;
+           << std::setprecision(3) << paths.unused << ";cost=" << paths.cost << ";next=";
+    if (std::isfinite(paths.margin)) {
+        detail << paths.margin;
+    } else {
+        detail << '.';
+    }
+    detail << ";open=" << paths.open_joins << '/' << paths.joins << ',' << paths.open_meetings;
+    if (!paths.proved) {
+        detail << ";least=" << paths.least;
+    }
     if (taken && (paths.left_out[0] > 0 || paths.left_out[1] > 0)) {
         detail << ";left-out=" << paths.left_out[0] << ',' << paths.left_out[1];
     }
