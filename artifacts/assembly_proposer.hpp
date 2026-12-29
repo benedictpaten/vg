@@ -236,10 +236,15 @@ struct AssemblyOptions {
     vector<vector<string>> pools;
     /// Whether units are pooled where the reads' secondary records link them (`pool_units`):
     /// each sends at least `pool_link_fraction` of the smaller unit's reads to the other as
-    /// secondaries, and they are within `pool_distance` bases on one reference path. A GAF with
-    /// no secondary records (`tp:A:S`) pools nothing.
+    /// secondaries, wherever the two are. Their reads are assembled together, and each unit keeps
+    /// its sites, its run and its flanks, its alleles built between those from the one assembly. A
+    /// GAF with no secondary records (`tp:A:S`) pools nothing.
     bool auto_pool = true;
     double pool_link_fraction = 0.05;
+    /// Whether only units within `pool_distance` bases on one reference path are pooled, neither of
+    /// them a repeat run, and the sites of units pooled are made alleles one by one, as before units
+    /// were pooled by their links alone. Kept for comparing the two; not for use.
+    bool pool_near = false;
     int64_t pool_distance = 5'000'000;
     /// Which stretches of a chain are assembled as one site because they hold copies of a repeat
     /// that the reads cannot tell apart (`repeat_units`).
@@ -586,15 +591,29 @@ struct PoolLink {
 /// nodes of their sites, 0 where their stretches overlap, or nothing on different paths.
 optional<int64_t> pool_distance_of(const PoolUnit& a, const PoolUnit& b);
 
+/// Return `groups` of the numbers below `count`, with those that share one made one: each of more
+/// than one number, in order, and in the order of their first.
+vector<vector<size_t>> united(const vector<vector<size_t>>& groups, size_t count);
+
 /// Decide which of `units` to pool from `links`, keyed (a, b) with the reads whose primary is in
 /// b's reads and that have a secondary record on a's nodes. A pair is linked where each way's
-/// reads are at least `fraction` of the smaller unit's reads, and the units are on one path at
-/// most `distance` bases apart. Linked pairs are pooled as connected components: a unit is in
+/// reads are at least `fraction` of the smaller unit's reads, and, where `distance` is given, the
+/// units are on one path at most that many bases apart. Linked pairs are pooled as connected components: a unit is in
 /// one assembly only, so a unit linked to two others pools all three. Return each pair with
 /// links, in order, in `found`, and the pools of more than one unit, each in order.
 vector<vector<size_t>> pool_units(const vector<PoolUnit>& units,
                                   const map<pair<size_t, size_t>, size_t>& links,
-                                  double fraction, int64_t distance, vector<PoolLink>& found);
+                                  double fraction, const optional<int64_t>& distance,
+                                  vector<PoolLink>& found);
+
+/// Return, for each unit, how many of the reads named in `secondaries[u]`, those with a secondary
+/// record on its nodes, are in no unit's reads, `primaries`: their primary records are elsewhere, in
+/// a unit that this call does not have, or in none.
+vector<size_t> links_outside(const vector<unordered_set<string>>& secondaries,
+                             const vector<unordered_set<string>>& primaries);
+
+/// Return the audit line that says that `reads` such reads have a secondary record on `unit`.
+string outside_link_line(const PoolUnit& unit, size_t reads);
 
 /// Return the audit line of `link` between `units`.
 string pool_link_line(const vector<PoolUnit>& units, const PoolLink& link);
@@ -673,6 +692,18 @@ bool walk_on(const PathPositionHandleGraph& graph, const AlleleSplicer& splicer,
  * No read shows a rearrangement whose breakpoints are in repeats longer than it, at any site. So the
  * run of sites across the copies of a repeat that the reads cannot tell apart is a unit whatever its
  * reads' alignments show (`repeat_runs`).
+ *
+ * ## Units assembled together
+ *
+ * Where a read fits two copies of a repeat, its primary record can be on the copy it is not of. The
+ * unit of that copy then assembles sequence of the other, whose own unit lacks it. No unit can tell,
+ * but the reads' secondary records say where else they fit. So the units that send each other a large
+ * share of their reads as secondary records (`link_units`) are assembled together, wherever in the
+ * genome they are, from the reads of them all. Links one way alone do not say that the units are
+ * copies of one another: many repeats send reads to a few sinks. Each unit keeps its sites, its run
+ * and its flanks, and its alleles are the paths between those through the one graph. A call of some
+ * chromosomes alone reads only their units, so it does not pool units with partners on others; it
+ * says where a unit has reads that point to one.
  *
  * ## The alleles of an assembled unit
  *
@@ -831,6 +862,8 @@ private:
     struct Unit;
     /// An assembly of a unit's reads.
     struct Assembly;
+    /// The alleles of units assembled together.
+    struct PoolAlleles;
     /// The run of a unit of several sites, made one site.
     struct Span;
     /// A site or run given to the scaffolder, and what it made of it.
@@ -845,21 +878,34 @@ private:
                                     const Span* span, unordered_set<nid_t>& bounds,
                                     size_t& window_nodes) const;
 
-    /// Return the units to pool, each as the indices in `selected` of its sites' first sites,
-    /// where `root` gives each selected site's unit: those the reads' secondary records link
-    /// (`pool_units`), leaving out the units with a site `in_run` marks. A read links unit A to unit B where it is one of B's reads and has a
-    /// secondary record with `min_window_bases` bases or more on A's nodes. Each pair with links
-    /// gets a report line.
-    vector<vector<size_t>> link_units(const Parts& parts, const vector<StagedSite*>& sites,
-                                      const vector<size_t>& selected,
-                                      const vector<array<optional<Window>, 2>>& windows,
-                                      const function<size_t(size_t)>& root,
-                                      const vector<char>& in_run) const;
+    /// A unit as `link_units` is given it: its sites, their windows, and its run, if it has one.
+    struct LinkedUnit {
+        vector<size_t> members;
+        vector<const array<optional<Window>, 2>*> windows;
+        const Span* span = nullptr;
+    };
 
-    /// Join the units that are to be pooled, with `join`, where `root` gives each selected
-    /// site's unit. These are the units the reads' secondary records link (`link_units`), under
-    /// `AssemblyOptions::auto_pool`, and the units `AssemblyOptions::pools` names. Return the
-    /// sites, as indices in `selected`, whose units were pooled.
+    /// Return which of `units` to pool, as indices in it: those the reads' secondary records link
+    /// (`pool_units`), at most `distance` apart on one path where that is given. A read links unit A
+    /// to unit B where it is one of B's reads and has a secondary record with `min_window_bases`
+    /// bases or more on A's nodes. Each pair with links gets a report line, and, with no `distance`,
+    /// each unit with links from reads that no unit of the call has (`links_outside`), as many as
+    /// would do for one way of a pair: a call of one chromosome does not have its partners on
+    /// others.
+    vector<vector<size_t>> link_units(const Parts& parts, const vector<StagedSite*>& sites,
+                                      const vector<LinkedUnit>& units,
+                                      const optional<int64_t>& distance) const;
+
+    /// Find the units of `selected` to assemble together (`Selected::pools`): those the reads'
+    /// secondary records link (`link_units`), under `AssemblyOptions::auto_pool`, and those
+    /// `AssemblyOptions::pools` names. They stay units of their own.
+    void find_pools(const Parts& parts, const vector<StagedSite*>& sites, Selected& selected) const;
+
+    /// Under `AssemblyOptions::pool_near`, make the units that are to be pooled one, with `join`,
+    /// where `root` gives each selected site's unit. These are the units the reads' secondary
+    /// records link (`link_units`), leaving out the units with a site `in_run` marks, and the units
+    /// `AssemblyOptions::pools` names. Return the sites, as indices in `selected`, whose units were
+    /// pooled.
     vector<size_t> pool_together(const Parts& parts, const vector<StagedSite*>& sites,
                                  const vector<size_t>& selected,
                                  const vector<array<optional<Window>, 2>>& windows,
@@ -981,9 +1027,11 @@ private:
     /// span. It changes nothing, so the units' footprints can be found at once.
     WindowFootprint footprint(const Parts& parts, const StagedSite& site, const Unit& unit) const;
 
-    /// Write the reads of `unit` to a directory of its own. It changes nothing but `unit`, so the
-    /// units can be prepared at once.
-    void prepare(const Parts& parts, const vector<StagedSite*>& sites, Unit& unit) const;
+    /// Write the reads of the units `pool`, which are assembled together, to a directory of the
+    /// first's own, which has their assembly. A read of any of them is taken once. It changes
+    /// nothing but those units, so units that are not assembled together can be prepared at once.
+    void prepare(const Parts& parts, const vector<StagedSite*>& sites,
+                 const vector<Unit*>& pool) const;
 
     /// Return the coverage that the genome sizes of the assemblies of a call are computed from:
     /// the one the options give, or else the median read depth measured at the staged sites of
@@ -1004,12 +1052,20 @@ private:
     /// its strands keep an allele, and otherwise each site's proposals one site of its own. Add
     /// those made to `proposed`, what it did to `counts`, and its report lines to `report`.
     /// Units can be finished at once: `build` may be called on several threads at once, and
-    /// nothing else shared is changed.
+    /// nothing else shared is changed. Where `pool` is given, `unit` is one of units assembled
+    /// together, and what no allele uses is counted for them all, with the last.
     void finish(const Parts& parts, const vector<StagedSite*>& sites, Unit& unit,
                 const Selected& selected, vector<SiteProposals>& proposed,
                 const function<void(SiteProposals&)>& build, AssemblyCounts& counts,
                 ostream& report,
-                const RealignRunner& run_tasks) const;
+                const RealignRunner& run_tasks, PoolAlleles* pool = nullptr) const;
+
+    /// Finish each of the units `pool`, which were assembled together, from their one assembly, held
+    /// by the first, one after another, and let go of it. Otherwise as `finish`.
+    void finish_pool(const Parts& parts, const vector<StagedSite*>& sites, const vector<Unit*>& pool,
+                     const Selected& selected, vector<SiteProposals>& proposed,
+                     const function<void(SiteProposals&)>& build, AssemblyCounts& counts,
+                     ostream& report, const RealignRunner& run_tasks) const;
 
     /// Return the bases a strand is called as across `window`, between its bounds, with an N for each
     /// base of a node where the call says nothing of the strand: one of a site with no call, whose

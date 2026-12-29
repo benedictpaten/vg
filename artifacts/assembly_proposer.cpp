@@ -124,6 +124,18 @@ struct AssemblyProposer::Assembly {
     int copies = 2;
 };
 
+/// What the units assembled together leave of their contigs, as each is finished.
+struct AssemblyProposer::PoolAlleles {
+    /// The pool's name, its first unit's.
+    string name;
+    /// How many of its units are not finished.
+    size_t left = 0;
+    /// Whether its contigs are counted.
+    bool counted = false;
+    /// The alleles its finished units offered.
+    vector<ScaffoldedAllele> alleles;
+};
+
 struct AssemblyProposer::Unit {
     /// The sites, as indices of the sites the proposer was given, and their windows.
     vector<size_t> members;
@@ -149,8 +161,9 @@ struct AssemblyProposer::Unit {
     vector<size_t> top_members;
     /// The run of a unit of several sites, where they can be one site.
     unique_ptr<Span> span;
-    /// Whether the unit was made of several by `AssemblyOptions::pools`: its sites are never made
-    /// one site.
+    /// Whether its reads were assembled with other units' (`Selected::pools`), or, under
+    /// `AssemblyOptions::pool_near`, whether it was made of several units, whose sites are then never
+    /// made one site.
     bool pooled = false;
     /// Whether it is a repeat run (`repeat_runs`).
     bool repeat = false;
@@ -1053,6 +1066,9 @@ struct AssemblyProposer::Selected {
     StrandWalks walks;
     /// The units, by their first site.
     map<size_t, Unit> units;
+    /// The units, by their first sites, whose reads are assembled together, each pool in order.
+    /// A unit in none is assembled by itself.
+    vector<vector<size_t>> pools;
     /// The top-level sites with a phase and a call, and their start and end bounds as their
     /// chain reads them.
     vector<StagedSite*> top_level;
@@ -1354,8 +1370,10 @@ AssemblyProposer::Selection AssemblyProposer::select(const Parts& parts,
             reacher = k;
         }
     }
-    const vector<size_t> pooled_sites =
-        pool_together(parts, sites, selected, windows, root, join, in_run);
+    vector<size_t> pooled_sites;
+    if (options.pool_near) {
+        pooled_sites = pool_together(parts, sites, selected, windows, root, join, in_run);
+    }
     vector<char> pooled(selected.size(), 0);
     for (const size_t k : pooled_sites) {
         pooled[root(k)] = 1;
@@ -1376,6 +1394,9 @@ AssemblyProposer::Selection AssemblyProposer::select(const Parts& parts,
     counted.units = units.size();
     index_chains(parts, top_level, *selection.held);
     find_spans(parts, splicer, *selection.held);
+    if (!options.pool_near) {
+        find_pools(parts, sites, *selection.held);
+    }
     return selection;
 }
 
@@ -2070,12 +2091,13 @@ class AssemblyProposer::Crew {
 public:
     /**
      * Make a crew for `proposer` that runs the jobs of `units`, the units of `selected` made from
-     * `sites`, as `dispatcher` orders them. `build` makes each proposal's site. The genome size
+     * `sites`, as `dispatcher` orders them. The units of one of `units` are assembled together: they
+     * are one unit to the dispatcher, and the first of them holds their reads and their assembly. `build` makes each proposal's site. The genome size
      * given to each assembly is computed from `coverage`.
      */
     Crew(const AssemblyProposer& proposer, const Parts& parts, const vector<StagedSite*>& sites,
          const Selected& selected, const function<void(SiteProposals&)>& build,
-         const vector<Unit*>& units, AssemblyJobDispatcher&& dispatcher, double coverage);
+         const vector<vector<Unit*>>& units, AssemblyJobDispatcher&& dispatcher, double coverage);
 
     /// Run every job on `workers` worker threads, and return once every unit is finished. The
     /// worker threads are made once and live until the process ends (`run_on_kept_threads`).
@@ -2161,8 +2183,8 @@ private:
     const vector<StagedSite*>& sites;
     const Selected& selected;
     const function<void(SiteProposals&)>& build;
-    /// The units, by their index among the dispatcher's.
-    vector<Unit*> units;
+    /// The units, those assembled together as one, by their index among the dispatcher's.
+    vector<vector<Unit*>> units;
     /// The dispatcher that says which job starts next, and on how many threads.
     AssemblyJobDispatcher dispatcher;
     /// The coverage that the genome size given to each assembly is computed from.
@@ -2191,7 +2213,7 @@ private:
 AssemblyProposer::Crew::Crew(const AssemblyProposer& proposer, const Parts& parts,
                              const vector<StagedSite*>& sites, const Selected& selected,
                              const function<void(SiteProposals&)>& build,
-                             const vector<Unit*>& units, AssemblyJobDispatcher&& dispatcher,
+                             const vector<vector<Unit*>>& units, AssemblyJobDispatcher&& dispatcher,
                              double coverage)
     : proposer(proposer), parts(parts), sites(sites), selected(selected), build(build),
       units(units), dispatcher(std::move(dispatcher)), coverage(coverage),
@@ -2246,7 +2268,7 @@ void AssemblyProposer::Crew::work() {
         // The report line on a run is made with the lock held, and written after it is let go.
         string start_line;
         if (stop && proposer.options.report) {
-            start_line = assembly_start_line(units[job.unit]->name, job, dispatcher.footprint(job.unit));
+            start_line = assembly_start_line(units[job.unit].front()->name, job, dispatcher.footprint(job.unit));
         }
         int held = job.held;
         lock.unlock();
@@ -2290,26 +2312,26 @@ AssemblyProposer::Crew::JobResult AssemblyProposer::Crew::run_job(const Job& job
     // What the job runs on OpenMP, the placement of an allele and the indexes of an allele, takes
     // the job's threads.
     omp_set_num_threads(job.threads);
-    Unit& unit = *units[job.unit];
+    const vector<Unit*>& pool = units[job.unit];
+    Unit& unit = *pool.front();
     JobResult made;
     if (job.kind == Job::Kind::write_reads) {
-        proposer.prepare(parts, sites, unit);
+        proposer.prepare(parts, sites, pool);
         for (const Assembly& assembly : unit.assemblies) {
             made.read_bases.push_back((double)assembly.bases);
         }
     } else if (job.kind == Job::Kind::finish) {
         UnitResult& result = results[job.unit];
         std::ostringstream report;
-        proposer.finish(parts, sites, unit, selected, result.proposed, build, result.counts, report,
-                        // As many runs of giraffe can go at once as there are threads for runs
-                        // that ask for the most.
-                        RealignRunner{[this, &held](vector<RealignTask>& tasks) {
+        // As many runs of giraffe can go at once as there are threads for runs that ask for the
+        // most.
+        const RealignRunner realigner{[this, &held](vector<RealignTask>& tasks) {
                                           run_giraffe(tasks, held);
                                       },
                                       (size_t)std::max(1, (dispatcher.threads() + realign_threads
-                                                           - 1) / realign_threads)});
-        // The unit's windows and contigs are let go once its alleles are made.
-        unit = Unit();
+                                                           - 1) / realign_threads)};
+        proposer.finish_pool(parts, sites, pool, selected, result.proposed, build, result.counts,
+                             report, realigner);
         // Each unit's report lines are written together, as the unit ends.
         const string lines = report.str();
         if (!lines.empty()) {
@@ -2336,7 +2358,7 @@ AssemblyProposer::Crew::JobResult AssemblyProposer::Crew::run_job(const Job& job
 }
 
 string AssemblyProposer::Crew::job_ended(const Job& job, JobResult& made) {
-    Unit& unit = *units[job.unit];
+    Unit& unit = *units[job.unit].front();
     string lines;
     if (job.kind == Job::Kind::write_reads) {
         dispatcher.reads_written(job.unit, made.read_bases);
@@ -2420,9 +2442,24 @@ vector<SiteProposals> AssemblyProposer::propose(const Parts& parts,
     // Each unit's reads are written, assembled, and then its alleles are cut, placed and aligned,
     // as many units at once as the threads allow, each job when and on the threads the dispatcher
     // says.
-    vector<Unit*> units;
+    vector<vector<Unit*>> units;
+    // The units of a pool take the place of its first.
+    unordered_map<size_t, const vector<size_t>*> pool_of;
+    for (const vector<size_t>& pool : selection.held->pools) {
+        for (const size_t first : pool) {
+            pool_of.emplace(first, &pool);
+        }
+    }
     for (auto& [first, unit] : selection.held->units) {
-        units.push_back(&unit);
+        const auto pool = pool_of.find(first);
+        if (pool == pool_of.end()) {
+            units.push_back({&unit});
+        } else if (pool->second->front() == first) {
+            units.emplace_back();
+            for (const size_t one : *pool->second) {
+                units.back().push_back(&selection.held->units.at(one));
+            }
+        }
     }
     // With no unit, no assembly takes a genome size, so the staged sites are not walked and no
     // depth is reported.
@@ -2430,7 +2467,13 @@ vector<SiteProposals> AssemblyProposer::propose(const Parts& parts,
     vector<WindowFootprint> footprints(units.size());
 #pragma omp parallel for schedule(dynamic, 1)
     for (size_t u = 0; u < units.size(); ++u) {
-        footprints[u] = footprint(parts, *sites[units[u]->members.front()], *units[u]);
+        for (const Unit* unit : units[u]) {
+            const WindowFootprint one = footprint(parts, *sites[unit->members.front()], *unit);
+            footprints[u].window_bases += one.window_bases;
+            footprints[u].span_bases += one.span_bases;
+            footprints[u].repeats.repeated += one.repeats.repeated;
+            footprints[u].repeats.high_copy += one.repeats.high_copy;
+        }
     }
     const int threads = std::max(omp_get_max_threads(), assembler_threads);
     AssemblyJobDispatcher dispatcher(
@@ -2438,7 +2481,7 @@ vector<SiteProposals> AssemblyProposer::propose(const Parts& parts,
         AssemblyJobDispatcher::Limits{.threads = threads, .least = assembler_threads,
                                       .finish_most = finish_threads, .writers = preparing_threads},
         [this, &units](size_t unit, int assembly) {
-            return options.assembler->well_under_way(units[unit]->assemblies[assembly].directory);
+            return options.assembler->well_under_way(units[unit].front()->assemblies[assembly].directory);
         });
     Crew crew(*this, parts, sites, *selection.held, build, units, std::move(dispatcher),
               chosen.coverage);
@@ -2561,6 +2604,30 @@ static map<pair<size_t, size_t>, size_t> count_links(const vector<unordered_set<
     return links;
 }
 
+vector<size_t> links_outside(const vector<unordered_set<string>>& secondaries,
+                             const vector<unordered_set<string>>& primaries) {
+    unordered_set<string> held;
+    for (const unordered_set<string>& names : primaries) {
+        held.insert(names.begin(), names.end());
+    }
+    vector<size_t> outside;
+    for (const unordered_set<string>& names : secondaries) {
+        outside.push_back(std::ranges::count_if(names, [&](const string& name) {
+            return !held.contains(name);
+        }));
+    }
+    return outside;
+}
+
+string outside_link_line(const PoolUnit& unit, size_t reads) {
+    std::ostringstream line;
+    line << std::fixed << std::setprecision(3) << "[vg call] assembly: pool links " << unit.name
+         << " (" << unit.reads << " reads): partner outside this call: " << reads
+         << " reads that no unit of this call has have a secondary on it ("
+         << (double)reads / (double)std::max<size_t>(unit.reads, 1) << " of its reads)";
+    return line.str();
+}
+
 /// Return the names of the units of `pool`, indices in `units`, separated by commas.
 static string unit_names(const vector<size_t>& pool, const vector<PoolUnit>& units) {
     string names;
@@ -2578,11 +2645,29 @@ vector<size_t> AssemblyProposer::pool_together(const Parts& parts, const vector<
                                                const vector<char>& in_run) const {
     vector<size_t> pooled_sites;
     if (options.auto_pool) {
-        // The units the reads' secondary records link are made one (`link_units`).
-        for (const vector<size_t>& pool : link_units(parts, sites, selected, windows, root, in_run)) {
-            for (const size_t k : pool) {
-                join(pool.front(), k);
-                pooled_sites.push_back(k);
+        // The units as they stand, each as its first site's index in `selected` and its sites',
+        // without the repeat runs.
+        map<size_t, vector<size_t>> by_root;
+        for (size_t k = 0; k < selected.size(); ++k) {
+            by_root[root(k)].push_back(k);
+        }
+        vector<size_t> firsts;
+        vector<LinkedUnit> units;
+        for (const auto& [first, ks] : by_root) {
+            if (std::ranges::any_of(ks, [&](size_t k) { return in_run[k] != 0; })) {
+                continue;
+            }
+            firsts.push_back(first);
+            LinkedUnit& unit = units.emplace_back();
+            for (const size_t k : ks) {
+                unit.members.push_back(selected[k]);
+                unit.windows.push_back(&windows[k]);
+            }
+        }
+        for (const vector<size_t>& pool : link_units(parts, sites, units, options.pool_distance)) {
+            for (const size_t u : pool) {
+                join(firsts[pool.front()], firsts[u]);
+                pooled_sites.push_back(firsts[u]);
             }
         }
     }
@@ -2605,28 +2690,52 @@ vector<size_t> AssemblyProposer::pool_together(const Parts& parts, const vector<
     return pooled_sites;
 }
 
-vector<vector<size_t>> AssemblyProposer::link_units(const Parts& parts, const vector<StagedSite*>& sites,
-                                                  const vector<size_t>& selected,
-                                                  const vector<array<optional<Window>, 2>>& windows,
-                                                  const function<size_t(size_t)>& root,
-                                                  const vector<char>& in_run) const {
-    const PathPositionHandleGraph& graph = *parts.graph;
-    // The units as they stand, each as its first site's index in `selected` and its sites'.
+void AssemblyProposer::find_pools(const Parts& parts, const vector<StagedSite*>& sites,
+                                  Selected& selected) const {
     vector<size_t> firsts;
-    map<size_t, vector<size_t>> by_root;
-    for (size_t k = 0; k < selected.size(); ++k) {
-        by_root[root(k)].push_back(k);
-    }
-    vector<vector<size_t>> unit_sites;
-    for (auto& [first, ks] : by_root) {
-        if (std::ranges::any_of(ks, [&](size_t k) { return in_run[k] != 0; })) {
-            continue;
-        }
+    vector<LinkedUnit> units;
+    unordered_map<string, size_t> named;
+    for (const auto& [first, unit] : selected.units) {
+        named[file_safe(sites[unit.members.front()]->id)] = firsts.size();
         firsts.push_back(first);
-        unit_sites.push_back(std::move(ks));
+        LinkedUnit& linked = units.emplace_back(
+            LinkedUnit{.members = unit.members, .windows = {}, .span = unit.span.get()});
+        for (const array<optional<Window>, 2>& both : unit.windows) {
+            linked.windows.push_back(&both);
+        }
     }
-    const size_t count = firsts.size();
-    if (count < 2) {
+    vector<vector<size_t>> pools;
+    if (options.auto_pool) {
+        pools = link_units(parts, sites, units, nullopt);
+    }
+    for (const vector<string>& pool : options.pools) {
+        vector<size_t>& one = pools.emplace_back();
+        for (const string& name : pool) {
+            const auto found = named.find(name);
+            if (found == named.end()) {
+                cerr << "[vg call] assembly: no unit " << name << " to pool" << endl;
+            } else {
+                one.push_back(found->second);
+            }
+        }
+    }
+    for (vector<size_t>& pool : united(pools, units.size())) {
+        for (size_t& u : pool) {
+            u = firsts[u];
+            selected.units.at(u).pooled = true;
+        }
+        selected.pools.push_back(std::move(pool));
+    }
+}
+
+vector<vector<size_t>> AssemblyProposer::link_units(const Parts& parts,
+                                                    const vector<StagedSite*>& sites,
+                                                    const vector<LinkedUnit>& units,
+                                                    const optional<int64_t>& distance) const {
+    const PathPositionHandleGraph& graph = *parts.graph;
+    const size_t count = units.size();
+    // One unit has no other to be pooled with, but can have a partner outside the call.
+    if (count == 0 || (distance && count < 2)) {
         return {};
     }
     vector<unordered_set<nid_t>> nodes(count);
@@ -2634,23 +2743,19 @@ vector<vector<size_t>> AssemblyProposer::link_units(const Parts& parts, const ve
     vector<PoolUnit> described(count);
 #pragma omp parallel for schedule(dynamic, 1)
     for (size_t u = 0; u < count; ++u) {
-        vector<size_t> members;
-        vector<const array<optional<Window>, 2>*> unit_windows;
-        for (const size_t k : unit_sites[u]) {
-            members.push_back(selected[k]);
-            unit_windows.push_back(&windows[k]);
-        }
+        const LinkedUnit& given = units[u];
         unordered_set<nid_t> bounds;
         size_t window_nodes = 0;
-        nodes[u] = read_nodes(parts, sites, members, unit_windows, nullptr, bounds, window_nodes);
+        nodes[u] = read_nodes(parts, sites, given.members, given.windows, given.span, bounds,
+                              window_nodes);
         parts.read_source->for_each_secondary(id_ranges(nodes[u]), [&](const Alignment& aln) {
             if (bases_on_nodes(graph, aln, nodes[u]) >= min_window_bases) {
                 secondaries[u].insert(aln.name());
             }
         });
         PoolUnit& unit = described[u];
-        unit.name = file_safe(sites[members.front()]->id);
-        for (const size_t member : members) {
+        unit.name = file_safe(sites[given.members.front()]->id);
+        for (const size_t member : given.members) {
             widen_to_site(graph, *parts.sites, *sites[member], unit);
         }
     }
@@ -2674,26 +2779,27 @@ vector<vector<size_t>> AssemblyProposer::link_units(const Parts& parts, const ve
     }
     const map<pair<size_t, size_t>, size_t> links = count_links(secondaries, primaries);
     vector<PoolLink> found;
-    const vector<vector<size_t>> pools =
-        pool_units(described, links, options.pool_link_fraction, options.pool_distance, found);
+    vector<vector<size_t>> pools =
+        pool_units(described, links, options.pool_link_fraction, distance, found);
     if (options.report) {
         for (const PoolLink& link : found) {
             cerr << pool_link_line(described, link) << endl;
         }
-    }
-    vector<vector<size_t>> out;
-    for (const vector<size_t>& pool : pools) {
-        vector<size_t> ks;
-        for (const size_t u : pool) {
-            ks.push_back(firsts[u]);
-        }
-        if (options.report) {
+        for (const vector<size_t>& pool : pools) {
             cerr << "[vg call] assembly: pooled by their reads' secondary records: "
                  << unit_names(pool, described) << endl;
         }
-        out.push_back(std::move(ks));
+        if (!distance) {
+            const vector<size_t> outside = links_outside(secondaries, primaries);
+            for (size_t u = 0; u < count; ++u) {
+                if (outside[u] > 0
+                    && (double)outside[u] >= options.pool_link_fraction * (double)described[u].reads) {
+                    cerr << outside_link_line(described[u], outside[u]) << endl;
+                }
+            }
+        }
     }
-    return out;
+    return pools;
 }
 
 unordered_set<nid_t> AssemblyProposer::read_nodes(const Parts& parts, const vector<StagedSite*>& sites,
@@ -2746,19 +2852,33 @@ unordered_set<nid_t> AssemblyProposer::read_nodes(const Parts& parts, const vect
 }
 
 void AssemblyProposer::prepare(const Parts& parts, const vector<StagedSite*>& sites,
-                               Unit& unit) const {
-    unit.name = file_safe(sites[unit.members.front()]->id);
+                               const vector<Unit*>& pool) const {
     const PathPositionHandleGraph& graph = *parts.graph;
-    // The bound nodes of the unit's sites, which a read spanning the unit visits.
-    unordered_set<nid_t> bounds;
-    size_t window_nodes = 0;
-    vector<const array<optional<Window>, 2>*> windows;
-    for (const array<optional<Window>, 2>& both : unit.windows) {
-        windows.push_back(&both);
+    Unit& unit = *pool.front();
+    // The bound nodes of each unit's sites, which a read spanning the unit visits, and the nodes
+    // the reads are taken on, those of every unit.
+    vector<unordered_set<nid_t>> bounds(pool.size());
+    unordered_set<nid_t> in_window;
+    // Each site of the units, with its windows.
+    vector<pair<const StagedSite*, const array<optional<Window>, 2>*>> members;
+    for (size_t p = 0; p < pool.size(); ++p) {
+        Unit& one = *pool[p];
+        one.name = file_safe(sites[one.members.front()]->id);
+        vector<const array<optional<Window>, 2>*> windows;
+        for (size_t k = 0; k < one.members.size(); ++k) {
+            windows.push_back(&one.windows[k]);
+            members.emplace_back(sites[one.members[k]], &one.windows[k]);
+        }
+        size_t window_nodes = 0;
+        unordered_set<nid_t> nodes = read_nodes(parts, sites, one.members, windows,
+                                                one.span.get(), bounds[p], window_nodes);
+        unit.site_nodes += nodes.size() - window_nodes;
+        if (p == 0) {
+            in_window = std::move(nodes);
+        } else {
+            in_window.insert(nodes.begin(), nodes.end());
+        }
     }
-    const unordered_set<nid_t> in_window = read_nodes(parts, sites, unit.members, windows,
-                                                      unit.span.get(), bounds, window_nodes);
-    unit.site_nodes = in_window.size() - window_nodes;
     const vector<pair<nid_t, nid_t>> ranges = id_ranges(in_window);
     map<string, TakenRead> taken;
     // The reads the mapping quality floor drops, which are assembled and scored nowhere.
@@ -2773,9 +2893,12 @@ void AssemblyProposer::prepare(const Parts& parts, const vector<StagedSite*>& si
         for (const nid_t id : nodes) {
             on_window += in_window.contains(id) ? graph.get_length(graph.get_handle(id)) : 0;
         }
-        unit.spanned = unit.spanned || (scored && std::ranges::all_of(bounds, [&](nid_t id) {
-            return nodes.contains(id);
-        }));
+        for (size_t p = 0; p < pool.size(); ++p) {
+            pool[p]->spanned = pool[p]->spanned
+                               || (scored && std::ranges::all_of(bounds[p], [&](nid_t id) {
+                                      return nodes.contains(id);
+                                  }));
+        }
         if (on_window < min_window_bases) {
             unit.short_reads.note(0, on_window, min_window_bases);
             return;
@@ -2812,11 +2935,12 @@ void AssemblyProposer::prepare(const Parts& parts, const vector<StagedSite*>& si
             const auto strand = parts.read_strands->read_strand_of(read_name);
             string line = read_name + '\t' + (strand ? std::to_string(strand->first) : "-") + '\t'
                           + (strand ? std::to_string(strand->second) : "-") + '\t';
-            for (size_t k = 0; k < unit.members.size(); ++k) {
-                const StagedSite& site = *sites[unit.members[k]];
+            for (size_t k = 0; k < members.size(); ++k) {
+                const StagedSite& site = *members[k].first;
+                const array<optional<Window>, 2>& both = *members[k].second;
                 const array<bool, 2> sets = read_sets_of(
                     strand, parts.read_strands->phase_set_of(site.record_key),
-                    {unit.windows[k][0].has_value(), unit.windows[k][1].has_value()});
+                    {both[0].has_value(), both[1].has_value()});
                 line += (k == 0 ? "" : ";") + site.id + ":" + (sets[0] ? "0" : "")
                         + (sets[1] ? "1" : "");
             }
@@ -2831,11 +2955,15 @@ void AssemblyProposer::prepare(const Parts& parts, const vector<StagedSite*>& si
         }
         if (options.report) {
             std::ostringstream line;
-            line << "[vg call] assembly unit " << unit.name << ": " << unit.members.size()
+            line << "[vg call] assembly unit " << unit.name << ": " << members.size()
                  << " sites, reads " << lengths.size() << " bases " << bases << " N50 "
                  << n50_of(lengths) << " strand0 " << labelled[0] << " strand1 " << labelled[1]
                  << " unlabelled " << unlabelled << " discarded-several " << several
-                 << " below-floor " << added << " site-nodes " << unit.site_nodes << '\n';
+                 << " below-floor " << added << " site-nodes " << unit.site_nodes;
+            for (size_t p = 1; p < pool.size(); ++p) {
+                line << (p == 1 ? " assembled together with " : ",") << pool[p]->name;
+            }
+            line << '\n';
             unit.report = line.str();
         }
     }
@@ -2848,24 +2976,28 @@ void AssemblyProposer::prepare(const Parts& parts, const vector<StagedSite*>& si
         names.push_back(read_name);
     }
     unit.directory = temp_file::create_directory();
-    // The unit's phase set, where all its sites share one, and the strands its sites have.
-    size_t phase_set = parts.read_strands->phase_set_of(sites[unit.members.front()]->record_key);
+    // The units' phase set, where all their sites share one, and the strands their sites have.
+    size_t phase_set = parts.read_strands->phase_set_of(members.front().first->record_key);
     array<bool, 2> has{false, false};
-    for (size_t k = 0; k < unit.members.size(); ++k) {
-        if (parts.read_strands->phase_set_of(sites[unit.members[k]]->record_key) != phase_set) {
+    for (const auto& [site, both] : members) {
+        if (parts.read_strands->phase_set_of(site->record_key) != phase_set) {
             phase_set = NO_PHASE_SET;
         }
         for (int strand = 0; strand < 2; ++strand) {
-            has[strand] = has[strand] || unit.windows[k][strand].has_value();
+            has[strand] = has[strand] || (*both)[strand].has_value();
         }
     }
-    const bool apart = !unit.repeat && assembled_apart(options.per_strand, phase_set, has);
-    unit.unseparated = options.per_strand && !apart;
+    // A strand of one unit is no strand of another's, so units assembled together are not taken apart.
+    const bool apart = pool.size() == 1 && !unit.repeat
+                       && assembled_apart(options.per_strand, phase_set, has);
+    for (Unit* one : pool) {
+        one->unseparated = options.per_strand && !apart;
+    }
     if (!apart) {
-        // Reads of a unit whose sites differ in ploidy cover the fewest copies of any of them.
-        int copies = sites[unit.members.front()]->ploidy;
-        for (const size_t member : unit.members) {
-            copies = std::min(copies, sites[member]->ploidy);
+        // Reads of units whose sites differ in ploidy cover the fewest copies of any of them.
+        int copies = members.front().first->ploidy;
+        for (const auto& [site, both] : members) {
+            copies = std::min(copies, site->ploidy);
         }
         const size_t bases = write_reads(unit.directory, taken, names);
         unit.assemblies.push_back(
@@ -2899,6 +3031,40 @@ void AssemblyProposer::prepare(const Parts& parts, const vector<StagedSite*>& si
         for (const string& line : read_lines) {
             out << line << '\n';
         }
+    }
+}
+
+void AssemblyProposer::finish_pool(const Parts& parts, const vector<StagedSite*>& sites,
+                                   const vector<Unit*>& pool, const Selected& selected,
+                                   vector<SiteProposals>& proposed,
+                                   const function<void(SiteProposals&)>& build,
+                                   AssemblyCounts& counts, ostream& report,
+                                   const RealignRunner& run_tasks) const {
+    Unit& first = *pool.front();
+    if (pool.size() == 1) {
+        finish(parts, sites, first, selected, proposed, build, counts, report, run_tasks);
+        first = Unit();
+        return;
+    }
+    // Each unit's alleles are made of the one assembly, between the unit's own flanks.
+    vector<Assembly> assemblies = std::move(first.assemblies);
+    PoolAlleles together{.name = first.name, .left = pool.size()};
+    const bool has_reads = !first.directory.empty();
+    for (size_t p = 0; p < pool.size(); ++p) {
+        Unit& unit = *pool[p];
+        if (p + 1 < pool.size()) {
+            unit.assemblies = assemblies;
+        } else {
+            unit.assemblies = std::move(assemblies);
+        }
+        if (p > 0 && has_reads) {
+            unit.directory = temp_file::create_directory();
+        }
+        vector<SiteProposals> own;
+        finish(parts, sites, unit, selected, own, build, counts, report, run_tasks, &together);
+        std::ranges::move(own, std::back_inserter(proposed));
+        // The unit's windows and contigs are let go once its alleles are made.
+        unit = Unit();
     }
 }
 
@@ -3334,11 +3500,35 @@ optional<int64_t> pool_distance_of(const PoolUnit& a, const PoolUnit& b) {
     return std::max<int64_t>({0, b.start - a.end, a.start - b.end});
 }
 
+vector<vector<size_t>> united(const vector<vector<size_t>>& groups, size_t count) {
+    vector<size_t> root(count);
+    std::iota(root.begin(), root.end(), 0);
+    std::function<size_t(size_t)> find = [&](size_t x) { return root[x] == x ? x : root[x] = find(root[x]); };
+    for (const vector<size_t>& group : groups) {
+        for (const size_t one : group) {
+            const size_t a = find(group.front());
+            const size_t b = find(one);
+            root[std::max(a, b)] = std::min(a, b);
+        }
+    }
+    map<size_t, vector<size_t>> components;
+    for (size_t u = 0; u < count; ++u) {
+        components[find(u)].push_back(u);
+    }
+    vector<vector<size_t>> pools;
+    for (auto& [first, members] : components) {
+        if (members.size() > 1) {
+            pools.push_back(std::move(members));
+        }
+    }
+    return pools;
+}
+
 /// Return what the links between units `a` and `b` show (see `pool_units`): their counts each
 /// way, their shares of the smaller unit's reads, the units' distance, and whether they pool.
 static PoolLink judge_link(const vector<PoolUnit>& units,
                            const map<pair<size_t, size_t>, size_t>& links, size_t a, size_t b,
-                           double fraction, int64_t distance) {
+                           double fraction, const optional<int64_t>& distance) {
     PoolLink link{.a = a, .b = b};
     const auto count = [&links](size_t x, size_t y) {
         const auto at = links.find({x, y});
@@ -3354,9 +3544,9 @@ static PoolLink judge_link(const vector<PoolUnit>& units,
         link.why_not = "links below the share both ways";
     } else if (link.a_share < fraction || link.b_share < fraction) {
         link.why_not = "links below the share one way";
-    } else if (!link.distance.has_value()) {
+    } else if (distance && !link.distance) {
         link.why_not = "not on one reference path";
-    } else if (*link.distance > distance) {
+    } else if (distance && *link.distance > *distance) {
         link.why_not = "too far apart";
     } else {
         link.linked = true;
@@ -3366,7 +3556,8 @@ static PoolLink judge_link(const vector<PoolUnit>& units,
 
 vector<vector<size_t>> pool_units(const vector<PoolUnit>& units,
                                   const map<pair<size_t, size_t>, size_t>& links,
-                                  double fraction, int64_t distance, vector<PoolLink>& found) {
+                                  double fraction, const optional<int64_t>& distance,
+                                  vector<PoolLink>& found) {
     found.clear();
     // Each pair with links either way, once.
     std::set<pair<size_t, size_t>> pairs;
@@ -3375,27 +3566,15 @@ vector<vector<size_t>> pool_units(const vector<PoolUnit>& units,
             pairs.emplace(std::min(ends.first, ends.second), std::max(ends.first, ends.second));
         }
     }
-    vector<size_t> root(units.size());
-    std::iota(root.begin(), root.end(), 0);
-    std::function<size_t(size_t)> find = [&](size_t x) { return root[x] == x ? x : root[x] = find(root[x]); };
+    vector<vector<size_t>> linked;
     for (const auto& [a, b] : pairs) {
         PoolLink link = judge_link(units, links, a, b, fraction, distance);
         if (link.linked) {
-            root[std::max(find(a), find(b))] = std::min(find(a), find(b));
+            linked.push_back({a, b});
         }
         found.push_back(std::move(link));
     }
-    map<size_t, vector<size_t>> components;
-    for (size_t u = 0; u < units.size(); ++u) {
-        components[find(u)].push_back(u);
-    }
-    vector<vector<size_t>> pools;
-    for (auto& [first, members] : components) {
-        if (members.size() > 1) {
-            pools.push_back(std::move(members));
-        }
-    }
-    return pools;
+    return united(linked, units.size());
 }
 
 string pool_link_line(const vector<PoolUnit>& units, const PoolLink& link) {
@@ -3677,7 +3856,7 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
                               const Selected& selected, vector<SiteProposals>& proposed,
                               const function<void(SiteProposals&)>& build, AssemblyCounts& counts,
                               ostream& report,
-                              const RealignRunner& run_tasks) const {
+                              const RealignRunner& run_tasks, PoolAlleles* pool) const {
     // The haplotype contigs of an assembly of all the unit's reads, or the primary contigs of
     // each strand's, which serve that strand.
     vector<ScaffoldContig> contigs;
@@ -3708,7 +3887,9 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
     // unit's run, last.
     if (ran) {
         ++counts.units_assembled;
-        counts.contigs += contigs.size();
+        if (!pool || !std::exchange(pool->counted, true)) {
+            counts.contigs += contigs.size();
+        }
         counts.unit_lines.push_back(
             sites[unit.members.front()]->id + " " + std::to_string(unit.members.size())
             + " sites: " + std::to_string(contigs.size()) + " haplotype contigs; "
@@ -3887,8 +4068,14 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
         }
     }
     std::erase_if(proposed, [](const SiteProposals& one) { return !one.site; });
-    if (ran) {
+    if (ran && !pool) {
         note_left_out(unit.name, contigs, unit.alleles, counts);
+    } else if (ran) {
+        // A contig is left out where no unit of the pool uses it.
+        std::ranges::copy(unit.alleles, std::back_inserter(pool->alleles));
+        if (--pool->left == 0) {
+            note_left_out(pool->name, contigs, pool->alleles, counts);
+        }
     }
     if (unit.directory.empty()) {
         return;

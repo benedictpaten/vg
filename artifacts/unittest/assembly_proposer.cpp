@@ -1333,5 +1333,63 @@ TEST_CASE("Units are pooled where their reads' secondary records link them both 
                    "1000000 bp on chr: pooled");
     }
 }
+
+TEST_CASE("Units are pooled by their reads' links both ways alone, wherever they are",
+          "[assembly_proposer][pool_links]") {
+    auto unit = [](const string& name, const string& path, int64_t start, size_t reads = 1000) {
+        return PoolUnit{.name = name, .reads = reads, .path = path, .start = start, .end = start + 500'000};
+    };
+    vector<PoolLink> found;
+    SECTION("On one path far apart, on two paths, and off every path: pooled") {
+        const vector<PoolUnit> units{unit("a", "chr9", 0), unit("b", "chr9", 38'000'000),
+                                     unit("c", "chr1", 0), unit("d", "chr14", 0),
+                                     unit("e", "", 0), unit("f", "", 0)};
+        const auto pools = pool_units(units,
+                                      {{{0, 1}, 50}, {{1, 0}, 50}, {{2, 3}, 50}, {{3, 2}, 50},
+                                       {{4, 5}, 50}, {{5, 4}, 50}},
+                                      0.05, nullopt, found);
+        REQUIRE(pools == vector<vector<size_t>>{{0, 1}, {2, 3}, {4, 5}});
+        REQUIRE(pool_link_line(units, found[1])
+                == "[vg call] assembly: pool links c (1000 reads) and d (1000 reads): 50 reads of d with a "
+                   "secondary on c (0.050 of the smaller unit's reads), 50 the other way (0.050); distance "
+                   "none, on chr1 and chr14: pooled");
+    }
+    SECTION("Links one way alone do not pool, however many") {
+        const vector<PoolUnit> units{unit("a", "chr3", 0), unit("b", "chr13", 0)};
+        REQUIRE(pool_units(units, {{{0, 1}, 1000}}, 0.05, nullopt, found).empty());
+        REQUIRE(found[0].why_not == "links below the share one way");
+        REQUIRE(pool_units(units, {{{0, 1}, 1000}, {{1, 0}, 49}}, 0.05, nullopt, found).empty());
+    }
+    SECTION("Units chain where each pair is at the share, and one link below it breaks the chain") {
+        const vector<PoolUnit> units{unit("a", "chr1", 0), unit("b", "chr14", 0),
+                                     unit("c", "chr22", 0, 400), unit("d", "chr21", 0)};
+        map<pair<size_t, size_t>, size_t> links{{{0, 1}, 50}, {{1, 0}, 50}, {{1, 2}, 20},
+                                                {{2, 1}, 20}, {{2, 3}, 20}, {{3, 2}, 20}};
+        REQUIRE(pool_units(units, links, 0.05, nullopt, found) == vector<vector<size_t>>{{0, 1, 2, 3}});
+        links[{1, 2}] = 19;
+        REQUIRE(pool_units(units, links, 0.05, nullopt, found)
+                == vector<vector<size_t>>{{0, 1}, {2, 3}});
+    }
+    SECTION("A unit with no reads is pooled with none") {
+        const vector<PoolUnit> units{unit("a", "chr1", 0, 0), unit("b", "chr14", 0)};
+        REQUIRE(pool_units(units, {{{1, 0}, 0}, {{0, 1}, 3}}, 0.05, nullopt, found).empty());
+    }
+}
+
+TEST_CASE("Groups that share a unit are one pool", "[assembly_proposer][pool_links]") {
+    REQUIRE(united({}, 3).empty());
+    REQUIRE(united({{1}, {}}, 3).empty());
+    REQUIRE(united({{3, 1}, {4, 2}, {5, 3}}, 6) == vector<vector<size_t>>{{1, 3, 5}, {2, 4}});
+}
+
+TEST_CASE("Reads that no unit of the call has are links to a partner outside it",
+          "[assembly_proposer][pool_links]") {
+    // "in" is a read of the second unit, and "own" of the first itself.
+    REQUIRE(links_outside({{"in", "own", "out1", "out2"}, {"own"}}, {{"own"}, {"in"}})
+            == vector<size_t>{2, 0});
+    REQUIRE(outside_link_line(PoolUnit{.name = "a", .reads = 40}, 2)
+            == "[vg call] assembly: pool links a (40 reads): partner outside this call: 2 reads that no "
+               "unit of this call has have a secondary on it (0.050 of its reads)");
+}
 }
 }
