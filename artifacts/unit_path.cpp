@@ -566,24 +566,23 @@ void UnitTracer::find_steps() {
     }
     // The longer ones cost the differences along all of them: two haplotypes' unitigs can be alike at
     // both ends and not between.
-    if (!longer.empty()) {
-        vector<const Step*> all;
-        vector<NamedBases> tails, heads;
-        map<size_t, size_t> most;
-        for (const auto& [_, step] : longer) {
-            const string& bases = unitigs[step.from].second;
-            tails.emplace_back(std::to_string(all.size()), bases.substr(bases.size() - step.overlap));
-            most[step.to] = std::max(most[step.to], step.overlap);
-            all.push_back(&step);
-        }
-        for (const auto& [y, bases] : most) {
-            heads.emplace_back(std::to_string(y), unitigs[y].second.substr(0, bases));
+    // Each start is aligned to the ends that it is to follow and no others: in satellite all are alike.
+    map<size_t, vector<const Step*>> into;
+    for (const auto& [_, step] : longer) {
+        into[step.to].push_back(&step);
+    }
+    for (const auto& [y, all] : into) {
+        vector<NamedBases> tails;
+        size_t most = 0;
+        for (size_t i = 0; i < all.size(); ++i) {
+            const string& bases = unitigs[all[i]->from].second;
+            tails.emplace_back(std::to_string(i), bases.substr(bases.size() - all[i]->overlap));
+            most = std::max(most, all[i]->overlap);
         }
         vector<vector<PathHit>> hits(all.size());
-        for (PathHit& hit : align(tails, heads)) {
+        for (PathHit& hit : align(tails, {{unitigs[y].first, unitigs[y].second.substr(0, most)}})) {
             const size_t i = std::stoul(hit.query);
-            if (std::stoul(hit.target) == all[i]->to
-                && hit.target_to <= all[i]->overlap + options.end_slack) {
+            if (hit.target_to <= all[i]->overlap + options.end_slack) {
                 hits[i].push_back(std::move(hit));
             }
         }
