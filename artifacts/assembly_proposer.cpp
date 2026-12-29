@@ -4126,8 +4126,8 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
             report << "[vg call] assembly unit " << one.unit->name << ": " << error.what() << endl;
         }
     }
-    // A unit with no paths is left out and the rest searched again, so that they are not charged for
-    // what it leaves.
+    // A unit that has no paths is left out and the rest searched again, so that they are not charged for
+    // what it leaves. One whose paths were not found may have some, so its reads still count.
     while (together.size() > 1) {
         unordered_set<string> own;
         vector<array<ScaffoldGuide, 2>> guides;
@@ -4156,25 +4156,32 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
         if (!found.declined.empty() || found.units.size() != together.size()) {
             break;
         }
-        vector<Traced> with_paths;
+        vector<Traced> rest;
         for (size_t u = 0; u < together.size(); ++u) {
-            if (found.units[u].declined.empty()) {
-                with_paths.push_back(std::move(together[u]));
+            if (found.units[u].declined != "nopath") {
+                rest.push_back(std::move(together[u]));
             }
         }
-        if (with_paths.size() == together.size()) {
-            for (size_t u = 0; u < with_paths.size(); ++u) {
+        if (rest.size() == together.size()) {
+            for (size_t u = 0; u < rest.size(); ++u) {
+                UnitPaths& paths = found.units[u];
+                if (!paths.declined.empty()) {
+                    report << "[vg call] assembly unit " << rest[u].unit->name << ": its paths are found without"
+                           << " those of the units assembled with it, as together they are "
+                           << paths.declined << endl;
+                    continue;
+                }
                 for (int strand = 0; strand < 2; ++strand) {
-                    if (optional<ScaffoldedAllele>& allele = found.units[u].alleles[strand]) {
-                        allele->start += with_paths[u].cut[strand];
-                        allele->end += with_paths[u].cut[strand];
+                    if (optional<ScaffoldedAllele>& allele = paths.alleles[strand]) {
+                        allele->start += rest[u].cut[strand];
+                        allele->end += rest[u].cut[strand];
                     }
                 }
-                with_paths[u].unit->pool_paths = std::move(found.units[u]);
+                rest[u].unit->pool_paths = std::move(paths);
             }
             break;
         }
-        together = std::move(with_paths);
+        together = std::move(rest);
     }
 }
 
