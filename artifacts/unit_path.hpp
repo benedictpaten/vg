@@ -156,6 +156,13 @@ struct UnitPaths {
     /// neither assembled nor filled in, because it is more than `UnitPathOptions::max_bridge` or the
     /// allele's end is on nothing that is called.
     array<size_t, 2> left_out{};
+    /// How many unitigs neither path takes, and their bases.
+    size_t left_unitigs = 0;
+    size_t left_bases = 0;
+    /// Of these, the name and the length of each that no overlaps of the assembler's join to a unitig
+    /// that holds a flank. It may be of the unit, past a stretch without reads, or of elsewhere in the
+    /// genome.
+    vector<pair<string, size_t>> apart;
     /// Whether both strands take the same path, as at a homozygous site.
     bool one_path = false;
     /// Why there are no alleles, or empty where there are: `nopath` where a strand has no path,

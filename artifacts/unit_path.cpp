@@ -207,6 +207,9 @@ private:
     /// Find where the strands' flanks are on the unitigs, or on contigs that hold an end of one.
     void find_flanks();
 
+    /// Return for each unitig whether the assembler's overlaps join it to one that holds a flank.
+    vector<char> joined_to_flanks() const;
+
     /// Return what it costs for neither path to take each unitig: the reads it is made of, in
     /// proportion to how much of it is not in the flanks, and the
     /// differences it alone has, its sampled 31-mers in no other and not in the flanks over 31.
@@ -606,6 +609,42 @@ void UnitTracer::find_flanks() {
             }
         }
     }
+}
+
+vector<char> UnitTracer::joined_to_flanks() const {
+    vector<size_t> group(unitigs.size() / 2);
+    std::iota(group.begin(), group.end(), 0);
+    auto find = [&](size_t u) {
+        while (group[u] != u) {
+            u = group[u] = group[group[u]];
+        }
+        return u;
+    };
+    unordered_map<string_view, size_t> place;
+    for (size_t u = 0; u < group.size(); ++u) {
+        place[string_view(unitigs[2 * u].first).substr(0, unitigs[2 * u].first.size() - 1)] = u;
+    }
+    for (const UnitigLink& link : links) {
+        const auto from = place.find(link.from), to = place.find(link.to);
+        if (from != place.end() && to != place.end()) {
+            group[find(from->second)] = find(to->second);
+        }
+    }
+    set<size_t> with_flank;
+    for (const auto& strand : fits) {
+        for (const auto& side : strand) {
+            for (const FlankFit& fit : side) {
+                if (!fit.contig) {
+                    with_flank.insert(find(fit.unitig / 2));
+                }
+            }
+        }
+    }
+    vector<char> joined;
+    for (size_t u = 0; u < group.size(); ++u) {
+        joined.push_back(with_flank.contains(find(u)));
+    }
+    return joined;
 }
 
 vector<double> UnitTracer::own_evidence() const {
@@ -1276,7 +1315,16 @@ UnitPaths UnitTracer::run() {
         return best;
     }
     double all = 0.0;
+    const vector<char> joined = joined_to_flanks();
     for (size_t u = 0; u < own.size(); ++u) {
+        if (flow.unitigs[u] == 0 && gap != 2 * u) {
+            const auto& [name, bases] = unitigs[2 * u];
+            ++best.left_unitigs;
+            best.left_bases += bases.size();
+            if (!joined[u]) {
+                best.apart.emplace_back(name.substr(0, name.size() - 1), bases.size());
+            }
+        }
         all += own[u];
         best.unused += flow.unitigs[u] == 0 ? own[u] : 0.0;
     }

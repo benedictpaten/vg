@@ -3643,6 +3643,10 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
     if (!paths.proved) {
         detail << ";least=" << paths.least;
     }
+    detail << ";left-unitigs=" << paths.left_unitigs << ',' << paths.left_bases;
+    for (size_t k = 0; k < paths.apart.size(); ++k) {
+        detail << (k == 0 ? ";apart=" : ",") << paths.apart[k].first << ':' << paths.apart[k].second;
+    }
     if (taken && (paths.left_out[0] > 0 || paths.left_out[1] > 0)) {
         detail << ";left-out=" << paths.left_out[0] << ',' << paths.left_out[1];
     }

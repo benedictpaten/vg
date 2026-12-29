@@ -384,6 +384,9 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         const UnitPaths paths = trace({{"a", strands[1]}, {"b", strands[0]}, {"o", circle}, {"p", circle.substr(20'000) + circle.substr(0, 10'000)}},
                                       {}, {{"o", false, "p", false, 10'000}, {"p", false, "o", false, 10'000}});
         REQUIRE(right_alleles(paths));
+        // They are listed, as no overlap joins them to the rest.
+        REQUIRE(paths.apart == vector<pair<string, size_t>>{{"o", 30'000}, {"p", 20'000}});
+        REQUIRE((paths.left_unitigs == 2 && paths.left_bases == 50'000));
         REQUIRE(paths.unused > 0.0);
     }
     SECTION("A flank that differs from its unitig right at the unit ends where the unit starts") {
