@@ -188,6 +188,29 @@ struct Path {
     }
 };
 
+/// Return how unlike the end of one unitig and the start of another are, of `overlap` bases each, given
+/// the alignments of the one to the other: the differences of those that follow each other along both,
+/// the longest taken first, and what the bases in none could have, one in each 31-mer.
+double unlikeness(vector<PathHit> hits, size_t overlap) {
+    std::ranges::sort(hits, std::greater<>(), [](const PathHit& hit) { return hit.query_to - hit.query_from; });
+    vector<const PathHit*> taken;
+    size_t differences = 0, on_query = 0, on_target = 0;
+    for (const PathHit& hit : hits) {
+        const bool follows = std::ranges::all_of(taken, [&](const PathHit* other) {
+            return (hit.query_to <= other->query_from && hit.target_to <= other->target_from)
+                   || (hit.query_from >= other->query_to && hit.target_from >= other->target_to);
+        });
+        if (follows) {
+            taken.push_back(&hit);
+            differences += hit.differences;
+            on_query += hit.query_to - hit.query_from;
+            on_target += hit.target_to - hit.target_from;
+        }
+    }
+    const size_t bare = overlap - std::min({overlap, on_query, on_target});
+    return (double)differences + (double)bare / (double)PATH_KMER;
+}
+
 /// The unitigs and contigs of an assembly, each forwards and then reversed, and the steps between the
 /// unitigs. It is the same for every unit that has paths through them.
 struct Assembled {
@@ -470,7 +493,16 @@ void UnitTracer::find_steps() {
         }
     }
     map<pair<size_t, size_t>, Step> bridges;
+    // Overlaps longer than what is aligned of the ends, by the two unitigs and the bases.
+    map<tuple<size_t, size_t, size_t>, Step> longer;
     auto bridge = [&](const Step& step) {
+        if (step.overlap > options.tip) {
+            // One way round is enough.
+            if (pair(step.from, step.to) <= pair(flip(step.to), flip(step.from))) {
+                longer.try_emplace({step.from, step.to, step.overlap}, step);
+            }
+            return;
+        }
         const auto [known, fresh] = bridges.try_emplace({step.from, step.to}, step);
         if (!fresh && step.cost < known->second.cost) {
             known->second = step;
@@ -527,12 +559,41 @@ void UnitTracer::find_steps() {
                 }
                 bridge(Step{.from = x, .to = y,
                             .cost = 1.0 + passed_over(x, y, (double)overlap)
-                                    + (overlap <= options.tip
-                                           ? (double)std::max(differences, other_differences)
-                                           // Between the two ends it is taken to be as unlike as there.
-                                           : (double)(differences + other_differences)
-                                                 * std::max(1.0, (double)overlap / (2.0 * (double)options.tip))),
+                                    + (double)std::max(differences, other_differences),
                             .overlap = overlap});
+            }
+        }
+    }
+    // The longer ones cost the differences along all of them: two haplotypes' unitigs can be alike at
+    // both ends and not between.
+    if (!longer.empty()) {
+        vector<const Step*> all;
+        vector<NamedBases> tails, heads;
+        map<size_t, size_t> most;
+        for (const auto& [_, step] : longer) {
+            const string& bases = unitigs[step.from].second;
+            tails.emplace_back(std::to_string(all.size()), bases.substr(bases.size() - step.overlap));
+            most[step.to] = std::max(most[step.to], step.overlap);
+            all.push_back(&step);
+        }
+        for (const auto& [y, bases] : most) {
+            heads.emplace_back(std::to_string(y), unitigs[y].second.substr(0, bases));
+        }
+        vector<vector<PathHit>> hits(all.size());
+        for (PathHit& hit : align(tails, heads)) {
+            const size_t i = std::stoul(hit.query);
+            if (std::stoul(hit.target) == all[i]->to
+                && hit.target_to <= all[i]->overlap + options.end_slack) {
+                hits[i].push_back(std::move(hit));
+            }
+        }
+        for (size_t i = 0; i < all.size(); ++i) {
+            Step step = *all[i];
+            step.cost = 1.0 + passed_over(step.from, step.to, (double)step.overlap)
+                        + unlikeness(std::move(hits[i]), step.overlap);
+            const auto [known, fresh] = bridges.try_emplace({step.from, step.to}, step);
+            if (!fresh && step.cost < known->second.cost) {
+                known->second = step;
             }
         }
     }
