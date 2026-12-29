@@ -82,9 +82,15 @@ struct PathAnswer {
     /// For each step and then each fit that `best` takes, how much more the cheapest pair costs that
     /// takes it less often, where that is `margin` or less, and infinity for all else.
     std::vector<double> without;
-    /// The same for the pairs that take all that `best` does, and a circle more.
-    double with_more = std::numeric_limits<double>::infinity();
-    /// Whether `without` and `with_more` are certain. Where one is not, it is the least that it can be.
+    /// The same for each unitig that `best` takes, and for taking each unitig more often than it does.
+    /// Such a pair has other sequence.
+    std::vector<double> fewer;
+    std::vector<double> more;
+    /// For each step and fit that `best` takes, the cheapest pair that takes it less often, and yet all
+    /// unitigs as often as `best`, where it costs up to `margin` more. Such a pair has the same
+    /// sequence joined another way.
+    std::vector<std::optional<PathPair>> rejoined;
+    /// Whether all of these are certain. Where one is not, it is the least that it can be.
     bool margins_proved = false;
     /// How many matchings were made.
     size_t matchings = 0;

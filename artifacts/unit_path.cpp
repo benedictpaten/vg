@@ -227,10 +227,17 @@ private:
     /// Return the steps, the flank fits and the costs as what `cheapest_paths` searches.
     PathProblem as_problem() const;
 
-    /// Find the cheapest two paths, one from each strand's flank before the unit and one to each
-    /// strand's after it, and how often they take what. Set in `found` how sure they are. Return
-    /// whether there are two.
-    bool find_paths(array<Path, 2>& paths, Flow& flow, UnitPaths& found) const;
+    /// Return how often the paths of a pair take what.
+    Flow as_flow(const PathPair& pair) const;
+
+    /// Set in `found` how sure `paths`, which `answer` says are cheapest, are.
+    void say_how_sure(const PathAnswer& answer, const Flow& flow, const array<Path, 2>& paths,
+                      UnitPaths& found) const;
+
+    /// Return whether `other` is `paths` but for the strands changing tails at one or more places, and
+    /// at how many. It is none where it is another pair, or where the only place is the end of the
+    /// chromosome.
+    optional<size_t> tails_changed(const array<Path, 2>& paths, const PathPair& other) const;
 
     /// Return whether there may be two paths that take some unitig less often than `flow`.
     bool other_than(const Flow& flow) const;
@@ -681,20 +688,12 @@ PathProblem UnitTracer::as_problem() const {
     return problem;
 }
 
-bool UnitTracer::find_paths(array<Path, 2>& paths, Flow& flow, UnitPaths& found) const {
-    const PathAnswer answer = cheapest_paths(as_problem(), OPEN_MARGIN, SEARCH_BUDGET);
-    found.least = answer.least;
-    found.proved = answer.proved;
-    if (!answer.best || !answer.proved) {
-        found.declined = answer.proved ? "nopath" : "undecided";
-        return false;
-    }
-    found.cost = answer.best->cost;
-    flow.steps = answer.best->steps;
+UnitTracer::Flow UnitTracer::as_flow(const PathPair& pair) const {
+    Flow flow{.steps = pair.steps};
     vector<const FlankFit*> each_fit;
-    for (int strand = 0; strand < 2; ++strand) {
-        for (int side = 0; side < 2; ++side) {
-            for (const FlankFit& fit : fits[strand][side]) {
+    for (const auto& strand : fits) {
+        for (const auto& side : strand) {
+            for (const FlankFit& fit : side) {
                 each_fit.push_back(&fit);
             }
         }
@@ -703,25 +702,99 @@ bool UnitTracer::find_paths(array<Path, 2>& paths, Flow& flow, UnitPaths& found)
     vector<int> ends(own.size(), 0);
     for (int strand = 0; strand < 2; ++strand) {
         for (int side = 0; side < 2; ++side) {
-            flow.ends[strand][side] = each_fit[answer.best->fits[strand][side]];
+            flow.ends[strand][side] = each_fit[pair.fits[strand][side]];
             ++ends[flow.ends[strand][side]->unitig / 2];
         }
     }
-    found.joins = 4;
     for (size_t s = 0; s < steps.size(); ++s) {
         ends[steps[s].from / 2] += flow.steps[s];
         ends[steps[s].to / 2] += flow.steps[s];
-        found.joins += flow.steps[s] > 0;
     }
     for (const int count : ends) {
         flow.unitigs.push_back(count / 2);
     }
-    found.open_joins = (size_t)std::ranges::count_if(answer.without, [](double more) {
-        return more <= OPEN_MARGIN;
-    });
-    found.margin = std::min(std::ranges::min(answer.without), answer.with_more);
-    paths = join_steps(flow);
-    return true;
+    return flow;
+}
+
+optional<size_t> UnitTracer::tails_changed(const array<Path, 2>& paths, const PathPair& other) const {
+    // Each path as the unitigs it takes between two flanks, and a pair as how often one follows
+    // another in it, whichever way round.
+    using Pair = pair<size_t, size_t>;
+    const size_t flanks = unitigs.size();
+    auto either_way = [](size_t x, size_t y) { return std::min(Pair(x, y), Pair(flip(y), flip(x))); };
+    array<vector<size_t>, 2> passed;
+    map<Pair, int> gone;
+    for (int strand = 0; strand < 2; ++strand) {
+        const vector<FlankFit>& first = fits[0][1];
+        const bool stops_at_first = std::ranges::any_of(first, [&](const FlankFit& fit) {
+            return &fit == paths[strand].stop;
+        });
+        passed[strand] = paths[strand].unitigs();
+        passed[strand].insert(passed[strand].begin(), flanks + 2 * strand);
+        passed[strand].push_back(flanks + (stops_at_first ? 4 : 6));
+        for (size_t i = 0; i + 1 < passed[strand].size(); ++i) {
+            ++gone[either_way(passed[strand][i], passed[strand][i + 1])];
+        }
+    }
+    for (size_t s = 0; s < steps.size(); ++s) {
+        if (other.steps[s] > 0) {
+            gone[either_way(steps[s].from, steps[s].to)] -= other.steps[s];
+        }
+    }
+    const Flow flow = as_flow(other);
+    for (size_t strand = 0; strand < 2; ++strand) {
+        --gone[either_way(flanks + 2 * strand, flow.ends[strand][0]->unitig)];
+        --gone[either_way(flow.ends[strand][1]->unitig, flanks + 4 + 2 * strand)];
+    }
+    // Where each path is left, in order. The two change tails at the first of each, and so on.
+    map<Pair, int> left = gone;
+    array<vector<size_t>, 2> places;
+    for (int strand = 0; strand < 2; ++strand) {
+        for (size_t i = 0; i + 1 < passed[strand].size(); ++i) {
+            if (int& count = left[either_way(passed[strand][i], passed[strand][i + 1])]; count > 0) {
+                --count;
+                places[strand].push_back(i);
+            }
+        }
+    }
+    if (places[0].size() != places[1].size() || places[0].empty()) {
+        return nullopt;
+    }
+    size_t changes = 0;
+    for (size_t k = 0; k < places[0].size(); ++k) {
+        const size_t i = places[0][k], j = places[1][k];
+        ++left[either_way(passed[0][i], passed[1][j + 1])];
+        ++left[either_way(passed[1][j], passed[0][i + 1])];
+        changes += !(i == 0 && j == 0 && at_end(0))
+                   && !(i + 2 == passed[0].size() && j + 2 == passed[1].size() && at_end(1));
+    }
+    if (std::ranges::any_of(left, [](const auto& change) { return change.second != 0; })) {
+        return nullopt;
+    }
+    return changes;
+}
+
+void UnitTracer::say_how_sure(const PathAnswer& answer, const Flow& flow, const array<Path, 2>& paths,
+                              UnitPaths& found) const {
+    found.cost = answer.best->cost;
+    found.joins = 4 + (size_t)std::ranges::count_if(flow.steps, [](int uses) { return uses > 0; });
+    for (const vector<double>* dearer : {&answer.without, &answer.fewer, &answer.more}) {
+        found.margin = std::min(found.margin, std::ranges::min(*dearer));
+    }
+    for (size_t u = 0; u < own.size(); ++u) {
+        if (std::min(answer.fewer[u], answer.more[u]) <= OPEN_MARGIN) {
+            ++found.open_unitigs;
+            found.open_bases += unitigs[2 * u].second.size();
+        }
+    }
+    found.open_phase = open_meetings(paths);
+    for (const optional<PathPair>& other : answer.rejoined) {
+        if (other) {
+            const optional<size_t> changes = tails_changed(paths, *other);
+            found.open_phase += changes && *changes > 0;
+            found.open_order += !changes;
+        }
+    }
 }
 
 bool UnitTracer::other_than(const Flow& flow) const {
@@ -1176,14 +1249,18 @@ UnitPaths UnitTracer::run() {
     if (options.gaps) {
         add_gap();
     }
-    array<Path, 2> paths;
-    Flow flow;
-    if (!find_paths(paths, flow, best)) {
+    const PathAnswer answer = cheapest_paths(as_problem(), OPEN_MARGIN, SEARCH_BUDGET);
+    best.least = answer.least;
+    best.proved = answer.proved;
+    if (!answer.best || !answer.proved) {
+        best.declined = answer.proved ? "nopath" : "undecided";
         return best;
     }
+    const Flow flow = as_flow(*answer.best);
+    array<Path, 2> paths = join_steps(flow);
     change_tails(paths);
     keep_strands(paths);
-    best.open_meetings = open_meetings(paths);
+    say_how_sure(answer, flow, paths, best);
     for (int strand = 0; strand < 2; ++strand) {
         best.alleles[strand] = spell(paths[strand], strand, best.gaps[strand]);
         best.costs[strand] = {{paths[strand].start->cost, paths[strand].stop->cost}, 0.0, paths[strand].steps.size()};
@@ -1219,7 +1296,7 @@ UnitPaths UnitTracer::run() {
     for (int strand = 0; strand < 2; ++strand) {
         const Path& path = paths[strand];
         best.alleles[strand]->one_piece =
-            own_flanks && !at_end(0) && !at_end(1) && !path.start->contig && !path.stop->contig
+            own_flanks && best.open_phase == 0 && best.open_order == 0 && !at_end(0) && !at_end(1) && !path.start->contig && !path.stop->contig
             && std::ranges::all_of(path.steps, &Step::linked)
             && std::ranges::none_of(path.unitigs(), [&](size_t x) { return flow.unitigs[x / 2] > 1; });
     }

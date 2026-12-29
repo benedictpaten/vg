@@ -118,13 +118,38 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
     SECTION("Each strand has a unitig of its own, whichever way round it is") {
         const UnitPaths paths = trace({{"a", strands[1]}, {"b", reverse_complement(strands[0])}});
         REQUIRE(paths.declined.empty());
-        REQUIRE((paths.proved && paths.open_joins == 0 && paths.open_meetings == 0));
+        REQUIRE((paths.proved && paths.open_phase == 0 && paths.open_order == 0 && paths.open_unitigs == 0));
         REQUIRE(std::isinf(paths.margin));
         REQUIRE(right_alleles(paths));
         REQUIRE(paths.alleles[0]->contigs == vector<string>{"b-"});
         REQUIRE(paths.alleles[0]->contig_bases == alleles[0].size());
         // All but the 31-mers across the ends of the unit.
         REQUIRE(paths.unused < 0.001);
+    }
+    SECTION("Where each of two unitigs can go on to either of two others the phase is open") {
+        // Both strands have the same 12 kb there, and the assembler links all four ways across it.
+        const string same = alleles[0].substr(20'000, 12'000);
+        array<string, 2> meeting = strands;
+        for (string& strand : meeting) {
+            strand.replace(60'000, same.size(), same);
+        }
+        const vector<NamedBases> unitigs{{"a0", meeting[0].substr(0, 71'000)}, {"a1", meeting[1].substr(0, 71'000)},
+                                         {"c0", meeting[0].substr(61'000)}, {"c1", meeting[1].substr(61'000)}};
+        vector<UnitigLink> links;
+        for (const char* from : {"a0", "a1"}) {
+            for (const char* to : {"c0", "c1"}) {
+                links.push_back({from, false, to, false, 10'000});
+            }
+        }
+        const UnitPaths open = trace(unitigs, {}, links);
+        REQUIRE(open.declined.empty());
+        REQUIRE((open.open_phase > 0 && open.open_order == 0 && open.open_unitigs == 0));
+        REQUIRE((!open.alleles[0]->one_piece && !open.alleles[1]->one_piece));
+        // Where it links each to its own alone, it is not.
+        links = {links[0], links[3]};
+        const UnitPaths known = trace(unitigs, {}, links);
+        REQUIRE((known.open_phase == 0 && known.open_order == 0 && known.open_unitigs == 0));
+        REQUIRE((known.alleles[0]->one_piece && known.alleles[1]->one_piece));
     }
     SECTION("Unitigs that the assembler links are one path") {
         const UnitPaths paths = trace({{"a", strands[1]}, {"b", strands[0].substr(0, 75'000)},
@@ -400,7 +425,7 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         REQUIRE(paths.unused > 0.0);
         // It is said that the other would do. Strand 0's path is one unitig, with a fit at each end.
         REQUIRE(paths.margin < 1.0);
-        REQUIRE((paths.joins == 4 && paths.open_joins == 2));
+        REQUIRE((paths.joins == 4 && paths.open_phase == 0 && paths.open_unitigs == 2));
         REQUIRE((paths.proved && paths.least == paths.cost));
     }
     SECTION("A unitig unlike the flank it has to hold is taken, at a dear step") {

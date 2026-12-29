@@ -133,12 +133,21 @@ struct UnitPaths {
     /// How much dearer the next cheapest pair is, where that is no more than one read or difference,
     /// and otherwise infinity.
     double margin = std::numeric_limits<double>::infinity();
-    /// How many steps and flank fits the pair takes, and for how many of them a pair without it is as
-    /// good but for one read or difference.
+    /// How many steps and flank fits the pair takes.
     size_t joins = 0;
-    size_t open_joins = 0;
-    /// How often both paths take the same unitigs and nothing says which goes on which way.
-    size_t open_meetings = 0;
+    /// What is as good but for one read or difference, of three kinds. Each is a count of what of the
+    /// pair is open so.
+    ///
+    /// The strands can change tails: where both take the same unitigs, or where each of two unitigs
+    /// can go on to either of two others. The alleles have the same sequence then, and which strand
+    /// goes on which way is not known.
+    size_t open_phase = 0;
+    /// The same unitigs can be joined in another order than that.
+    size_t open_order = 0;
+    /// A unitig can be taken once more, or once less, and how long these unitigs are. Only this and
+    /// `open_order` are a reason to doubt what sequence the alleles have.
+    size_t open_unitigs = 0;
+    size_t open_bases = 0;
     /// The cost of the pair's dearest step or flank fit.
     double worst = 0.0;
     /// The share of what the unitigs hold, reads and differences, that is in neither allele.

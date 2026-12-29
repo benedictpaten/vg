@@ -143,7 +143,7 @@ TEST_CASE("The cheapest two paths are the cheapest of all, and the margins what 
           "[path_search]") {
     std::minstd_rand random(11);
     constexpr double margin = 3.5, near = 1e-4;
-    size_t wrong = 0, none = 0, stopped = 0, close = 0;
+    size_t wrong = 0, none = 0, stopped = 0, close = 0, rejoins = 0;
     for (int round = 0; round < 3'000; ++round) {
         PathProblem problem;
         const size_t unitigs = 1 + random() % 4;
@@ -193,28 +193,58 @@ TEST_CASE("The cheapest two paths are the cheapest of all, and the margins what 
             continue;
         }
         const vector<int> best = taken_by(*answer.best);
-        vector<double> without(best.size(), numeric_limits<double>::infinity());
-        double with_more = numeric_limits<double>::infinity();
+        constexpr double never = numeric_limits<double>::infinity();
+        auto times_of = [&](const vector<int>& taken) {
+            vector<int> ends(unitigs, 0);
+            for (size_t s = 0; s < problem.steps.size(); ++s) {
+                ends[problem.steps[s].from / 2] += taken[s];
+                ends[problem.steps[s].to / 2] += taken[s];
+            }
+            for (size_t f = 0; f < problem.fits.size(); ++f) {
+                ends[problem.fits[f].unitig / 2] += taken[problem.steps.size() + f];
+            }
+            for (int& count : ends) {
+                count /= 2;
+            }
+            return ends;
+        };
+        const vector<int> times = times_of(best);
+        vector<double> without(best.size(), never), rejoined = without, fewer(unitigs, never), more = fewer;
         for (const auto& [taken, cost] : pairs) {
             if (cost > least + margin) {
                 continue;
             }
-            bool all = taken != best;
+            const vector<int> its_times = times_of(taken);
             for (size_t j = 0; j < best.size(); ++j) {
                 if (taken[j] < best[j]) {
                     without[j] = std::min(without[j], cost - least);
-                    all = false;
+                    if (its_times == times) {
+                        rejoined[j] = std::min(rejoined[j], cost - least);
+                    }
                 }
             }
-            with_more = all ? std::min(with_more, cost - least) : with_more;
+            for (size_t u = 0; u < unitigs; ++u) {
+                double& dearer = its_times[u] < times[u] ? fewer[u] : more[u];
+                if (its_times[u] != times[u]) {
+                    dearer = std::min(dearer, cost - least);
+                }
+            }
         }
         auto same = [&](double a, double b) { return a == b || std::abs(a - b) < near; };
-        wrong += !same(answer.with_more, with_more) || !std::ranges::equal(answer.without, without, same);
+        wrong += !std::ranges::equal(answer.without, without, same)
+                 || !std::ranges::equal(answer.fewer, fewer, same) || !std::ranges::equal(answer.more, more, same);
+        for (size_t j = 0; j < best.size(); ++j) {
+            const optional<PathPair>& other = answer.rejoined[j];
+            wrong += !same(other ? other->cost - least : never, rejoined[j]);
+            wrong += other && (!pairs.contains(taken_by(*other)) || times_of(taken_by(*other)) != times
+                               || taken_by(*other)[j] >= best[j]);
+            rejoins += other.has_value();
+        }
         close += std::isfinite(std::ranges::min(without));
     }
     REQUIRE(wrong == 0);
     // There were such cases.
-    REQUIRE((none > 100 && stopped > 100 && close > 100));
+    REQUIRE((none > 100 && stopped > 100 && close > 100 && rejoins > 100));
 }
 
 }

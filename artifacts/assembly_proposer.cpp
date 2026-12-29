@@ -3638,7 +3638,8 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
     } else {
         detail << '.';
     }
-    detail << ";open=" << paths.open_joins << '/' << paths.joins << ',' << paths.open_meetings;
+    detail << ";joins=" << paths.joins << ";open-phase=" << paths.open_phase << ";open-order="
+           << paths.open_order << ";open-unitigs=" << paths.open_unitigs << ',' << paths.open_bases;
     if (!paths.proved) {
         detail << ";least=" << paths.least;
     }

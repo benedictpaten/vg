@@ -24,7 +24,7 @@ constexpr double PER_UNIT = 1 << 24;
 constexpr int64_t STEP = 16;
 constexpr size_t NOWHERE = std::numeric_limits<size_t>::max();
 
-/// How often a step or a fit is taken at least and at most.
+/// How often a step, a fit or a unitig is taken at least and at most.
 struct Range {
     char least = 0;
     char most = MOST_USES;
@@ -34,7 +34,7 @@ struct Range {
 struct Part {
     /// Of the steps and then of the fits.
     vector<Range> uses;
-    vector<char> closed;
+    vector<Range> unitigs;
 };
 
 /// The cheapest matching of a part.
@@ -57,7 +57,11 @@ public:
     optional<Matched> match(const Part& part, int64_t limit);
 
     Part whole() const {
-        return Part{vector<Range>(joins.size()), vector<char>(problem.left_out.size(), 0)};
+        Part part{vector<Range>(joins.size()), vector<Range>(problem.left_out.size())};
+        for (size_t u = 0; u < part.unitigs.size(); ++u) {
+            part.unitigs[u].most = (char)problem.most[u];
+        }
+        return part;
     }
 
 private:
@@ -93,8 +97,8 @@ private:
 
     static int64_t whole_cost(double cost) { return std::llround(cost * PER_UNIT); }
 
-    /// Return the cheapest pair in the parts, among those that cost `limit` or less.
-    Found cheapest_in(vector<Part> parts, int64_t limit);
+    /// Return the cheapest pair in the part, among those that cost `limit` or less.
+    Found cheapest_in(Part part, int64_t limit);
 
     /// Return the ends and flanks that a matching takes and that are not on two paths, one part of
     /// it, or nothing where it is two paths. They are marked by 1.
@@ -110,6 +114,9 @@ private:
     optional<Matched> without_circles(Matched matched) const;
 
     PathPair as_pair(const Matched& matched) const;
+
+    /// Return how often a matching takes each unitig.
+    vector<int> times_taken(const Matched& matched) const;
 
     const PathProblem& problem;
     const double budget;
@@ -142,7 +149,7 @@ optional<Matched> Search::match(const Part& part, int64_t limit) {
     // The first free of the nodes of each end and flank. What is taken anyway uses them up.
     vector<int> used(flanks + 4, 0);
     auto places = [&](size_t end) {
-        return end >= flanks ? 1 : part.closed[end / 2] ? 0 : problem.most[end / 2];
+        return end >= flanks ? 1 : (int)part.unitigs[end / 2].most;
     };
     int64_t fixed = 0;
     for (size_t j = 0; j < joins.size(); ++j) {
@@ -188,13 +195,17 @@ optional<Matched> Search::match(const Part& part, int64_t limit) {
     for (size_t u = 0; u < problem.left_out.size(); ++u) {
         const array<size_t, 2> ends{2 * u, 2 * u + 1};
         const int64_t cost = whole_cost(problem.left_out[u]);
+        const int least = part.unitigs[u].least;
         if (!met[ends[0]] && !met[ends[1]] && used[ends[0]] == used[ends[1]]) {
+            if (used[ends[0]] < least) {
+                return std::nullopt;
+            }
             fixed += used[ends[0]] == 0 ? cost : 0;
             continue;
         }
         open_end(ends[0]);
         open_end(ends[1]);
-        for (int place = std::max(used[ends[0]], used[ends[1]]); place < places(ends[0]); ++place) {
+        for (int place = std::max({used[ends[0]], used[ends[1]], least}); place < places(ends[0]); ++place) {
             add_edge(node(ends[0], place), node(ends[1], place), place == 0 ? cost : 0, NOWHERE);
         }
     }
@@ -329,6 +340,14 @@ void Search::add(Hunt& hunt, Part part) {
             pair.reset();
         }
     }
+    if (pair && !is_pair) {
+        const vector<int> times = times_taken(*pair);
+        for (size_t u = 0; pair && u < times.size(); ++u) {
+            if (times[u] < part.unitigs[u].least) {
+                pair.reset();
+            }
+        }
+    }
     if (pair && pair->cost <= hunt.limit && (!hunt.best || pair->cost < hunt.best->cost)) {
         hunt.limit = pair->cost;
         hunt.best = std::move(pair);
@@ -344,7 +363,7 @@ void Search::split(Hunt& hunt, const Hunt::Open& from) {
     if (std::none_of(in.begin() + (long)flanks, in.end(), [](char c) { return c != 0; })) {
         Part without = part;
         for (size_t u = 0; u < flanks / 2; ++u) {
-            without.closed[u] = without.closed[u] || in[2 * u];
+            without.unitigs[u].most = in[2 * u] ? (char)0 : without.unitigs[u].most;
         }
         add(hunt, std::move(without));
     }
@@ -366,12 +385,10 @@ void Search::split(Hunt& hunt, const Hunt::Open& from) {
     }
 }
 
-Search::Found Search::cheapest_in(vector<Part> parts, int64_t limit) {
+Search::Found Search::cheapest_in(Part part, int64_t limit) {
     Hunt hunt;
     hunt.limit = limit;
-    for (Part& part : parts) {
-        add(hunt, std::move(part));
-    }
+    add(hunt, std::move(part));
     Found found;
     size_t turn = 0;
     while (true) {
@@ -397,6 +414,19 @@ Search::Found Search::cheapest_in(vector<Part> parts, int64_t limit) {
     return found;
 }
 
+vector<int> Search::times_taken(const Matched& matched) const {
+    vector<int> ends(flanks / 2 + 2, 0);
+    for (size_t j = 0; j < joins.size(); ++j) {
+        ends[joins[j].a / 2] += matched.uses[j];
+        ends[joins[j].b / 2] += matched.uses[j];
+    }
+    ends.resize(flanks / 2);
+    for (int& count : ends) {
+        count /= 2;
+    }
+    return ends;
+}
+
 PathPair Search::as_pair(const Matched& matched) const {
     PathPair pair;
     pair.steps.assign(matched.uses.begin(), matched.uses.begin() + (long)problem.steps.size());
@@ -410,9 +440,13 @@ PathPair Search::as_pair(const Matched& matched) const {
 }
 
 PathAnswer Search::run(double margin) {
-    PathAnswer answer;
-    answer.without.assign(joins.size(), std::numeric_limits<double>::infinity());
+    constexpr double none = std::numeric_limits<double>::infinity();
     constexpr int64_t any = std::numeric_limits<int64_t>::max();
+    PathAnswer answer;
+    answer.without.assign(joins.size(), none);
+    answer.fewer.assign(flanks / 2, none);
+    answer.more.assign(flanks / 2, none);
+    answer.rejoined.resize(joins.size());
     const optional<Matched> relaxed = match(whole(), any);
     if (!relaxed) {
         answer.proved = answer.margins_proved = true;
@@ -421,37 +455,65 @@ PathAnswer Search::run(double margin) {
     }
     root = relaxed->cost;
     root_dearer = relaxed->dearer;
-    const Found found = cheapest_in({whole()}, any);
+    const Found found = cheapest_in(whole(), any);
     answer.proved = found.proved;
     answer.margins_proved = found.proved;
     answer.least = found.pair || !found.proved ? (double)found.least / PER_UNIT : 0.0;
-    if (found.pair) {
-        answer.best = as_pair(*found.pair);
-        const int64_t limit = found.pair->cost + whole_cost(margin);
-        auto dearer_in = [&](vector<Part> parts) {
-            const Found other = cheapest_in(std::move(parts), limit);
-            answer.margins_proved = answer.margins_proved && other.proved;
-            return other.pair || !other.proved
-                       ? (double)std::max<int64_t>(0, other.least - found.pair->cost) / PER_UNIT
-                       : std::numeric_limits<double>::infinity();
-        };
-        Part all = whole();
-        for (size_t j = 0; j < joins.size(); ++j) {
-            if (found.pair->uses[j] > 0) {
-                Part less = whole();
-                less.uses[j].most = (char)(found.pair->uses[j] - 1);
-                answer.without[j] = dearer_in({std::move(less)});
-                all.uses[j].least = (char)found.pair->uses[j];
+    if (!found.pair) {
+        answer.matchings = matchings;
+        return answer;
+    }
+    answer.best = as_pair(*found.pair);
+    const int64_t limit = found.pair->cost + whole_cost(margin);
+    auto other_in = [&](Part part, double& dearer) {
+        Found other = cheapest_in(std::move(part), limit);
+        answer.margins_proved = answer.margins_proved && other.proved;
+        if (other.pair || !other.proved) {
+            dearer = (double)std::max<int64_t>(0, other.least - found.pair->cost) / PER_UNIT;
+        }
+        return other.pair;
+    };
+    const vector<int> times = times_taken(*found.pair);
+    Part same = whole();
+    for (size_t u = 0; u < times.size(); ++u) {
+        same.unitigs[u] = Range{(char)times[u], (char)times[u]};
+    }
+    for (size_t j = 0; j < joins.size(); ++j) {
+        if (found.pair->uses[j] == 0) {
+            continue;
+        }
+        const Range less{0, (char)(found.pair->uses[j] - 1)};
+        Part part = whole();
+        part.uses[j] = less;
+        other_in(std::move(part), answer.without[j]);
+        // Of these only the cheaper ones can be near enough.
+        if (answer.without[j] < none) {
+            part = same;
+            part.uses[j] = less;
+            double dearer = none;
+            if (const optional<Matched> pair = other_in(std::move(part), dearer)) {
+                answer.rejoined[j] = as_pair(*pair);
             }
         }
-        vector<Part> more;
-        for (size_t j = 0; j < problem.steps.size(); ++j) {
-            if (found.pair->uses[j] < MOST_USES && root_dearer[j] <= limit - root) {
-                more.push_back(all);
-                ++more.back().uses[j].least;
-            }
+    }
+    // The unitigs that a pair cheap enough could take more often.
+    vector<char> near(flanks + 4, 0);
+    for (size_t j = 0; j < joins.size(); ++j) {
+        if (root_dearer[j] <= limit - root) {
+            near[joins[j].a] = near[joins[j].b] = 1;
         }
-        answer.with_more = dearer_in(std::move(more));
+    }
+    for (size_t u = 0; u < times.size(); ++u) {
+        if (times[u] > 0) {
+            Part part = whole();
+            part.unitigs[u].most = (char)(times[u] - 1);
+            other_in(std::move(part), answer.fewer[u]);
+        }
+        if (times[u] < problem.most[u] && near[2 * u] && near[2 * u + 1]) {
+            Part part = whole();
+            part.unitigs[u].least = (char)(times[u] + 1);
+            other_in(std::move(part), answer.more[u]);
+        }
     }
     answer.matchings = matchings;
     return answer;
