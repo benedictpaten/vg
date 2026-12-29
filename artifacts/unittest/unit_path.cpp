@@ -455,6 +455,172 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
     }
 }
 
+TEST_CASE("Units assembled together have the cheapest paths of all of them together",
+          "[assembly_proposer][unit_path]") {
+    Sequences sequences;
+    // Each unit has two strands that differ by one base in 500, between flanks of its own.
+    struct Unit {
+        array<string, 2> strands;
+        array<string, 2> alleles;
+        array<ScaffoldGuide, 2> guides;
+    };
+    auto unit_of = [&](const string& allele) {
+        Unit unit;
+        const string before = sequences.make(30'000), after = sequences.make(30'000);
+        const array<string, 2> befores{before, sequences.changed(before, 500)};
+        const array<string, 2> afters{after, sequences.changed(after, 500)};
+        unit.alleles = {allele, sequences.changed(allele, 500)};
+        for (int strand = 0; strand < 2; ++strand) {
+            unit.strands[strand] = befores[strand] + unit.alleles[strand] + afters[strand];
+            unit.guides[strand] = ScaffoldGuide{befores[strand], sequences.make(1'000), afters[strand]};
+        }
+        return unit;
+    };
+    auto right = [](const UnitPaths& paths, const Unit& unit) {
+        return paths.declined.empty() && paths.alleles[0] && paths.alleles[1]
+               && paths.alleles[0]->bases == unit.alleles[0] && paths.alleles[1]->bases == unit.alleles[1];
+    };
+    auto graph_of = [](const vector<NamedBases>& unitigs, const vector<UnitigLink>& links) {
+        return UnitigGraph{unitigs, links, vector<size_t>(unitigs.size(), 20), 5e-4};
+    };
+    // The first strands of two units have the same 14 kb at two places, and each its own between.
+    const string same = sequences.make(14'000);
+    auto with_same = [&]() {
+        return sequences.make(15'000) + same + sequences.make(25'000) + same + sequences.make(15'000);
+    };
+    const vector<Unit> units{unit_of(with_same()), unit_of(with_same()), unit_of(sequences.make(50'000))};
+    // The pieces of each such strand, which overlap by the last 12 kb of the first copy and the first 12
+    // of the second.
+    auto pieces = [&](const Unit& unit, const string& name) {
+        const string& strand = unit.strands[0];
+        return vector<NamedBases>{{name + "0", strand.substr(0, 59'000)}, {name + "1", strand.substr(47'000, 49'000)},
+                                  {name + "2", strand.substr(84'000)}};
+    };
+    vector<NamedBases> unitigs{{"a", units[0].strands[1]}, {"b", reverse_complement(units[1].strands[1])},
+                               {"c0", units[2].strands[0]}, {"c1", units[2].strands[1]}};
+    for (const auto& [unit, name] : {pair(0, "x"), pair(1, "y")}) {
+        const vector<NamedBases> of_unit = pieces(units[unit], name);
+        unitigs.insert(unitigs.end(), of_unit.begin(), of_unit.end());
+    }
+    const vector<UnitigLink> own{{"x0", false, "x1", false, 12'000}, {"x1", false, "x2", false, 12'000},
+                                 {"y0", false, "y1", false, 12'000}, {"y1", false, "y2", false, 12'000}};
+    // From one middle to the other, at 2 kb less than its own steps, which is a read.
+    vector<UnitigLink> links = own;
+    links.insert(links.end(), {{"x1", false, "y1", false, 10'000}, {"y1", false, "x1", false, 10'000},
+                               {"x0", false, "y1", false, 10'000}, {"y1", false, "x2", false, 10'000},
+                               {"y0", false, "x1", false, 10'000}, {"x1", false, "y2", false, 10'000}});
+    const vector<array<ScaffoldGuide, 2>> two{units[0].guides, units[1].guides};
+    SECTION("A unit does not go through another's unitig because it would be left out") {
+        const vector<NamedBases> some = {unitigs[0], unitigs[1], unitigs[4], unitigs[5], unitigs[6],
+                                         unitigs[7], unitigs[8], unitigs[9]};
+        const UnitigGraph graph = graph_of(some, links);
+        // Alone it does.
+        const UnitPaths alone = trace_unit(graph, {}, units[0].guides, align_by_diagonals);
+        REQUIRE((alone.alleles[0] && alone.alleles[0]->contigs.size() == 4));
+        const PoolPaths pool = trace_units(graph, {}, two, align_by_diagonals);
+        REQUIRE((pool.proved && pool.declined.empty() && pool.units.size() == 2));
+        REQUIRE((right(pool.units[0], units[0]) && right(pool.units[1], units[1])));
+        REQUIRE((pool.shared_unitigs == 0 && pool.open_unitigs == 0 && std::isinf(pool.margin)));
+        for (const UnitPaths& paths : pool.units) {
+            REQUIRE((paths.proved && paths.open_phase + paths.open_order + paths.open_unitigs + paths.open_shared == 0));
+            REQUIRE((paths.unused < 0.001 && paths.left_unitigs == 0));
+            REQUIRE((paths.alleles[0]->one_piece && paths.alleles[1]->one_piece));
+        }
+        double costs = 0.0;
+        for (const UnitPaths& paths : pool.units) {
+            REQUIRE(paths.cost == Approx(paths.least));
+            costs += paths.cost;
+        }
+        REQUIRE(pool.cost == Approx(costs));
+    }
+    SECTION("Where the overlaps do not say which unit has which middle it is open for both") {
+        for (UnitigLink& link : links) {
+            link.overlap = 12'000;
+        }
+        const PoolPaths pool = trace_units(graph_of(unitigs, links), {}, {two[0], two[1], units[2].guides},
+                                           align_by_diagonals);
+        REQUIRE((pool.proved && pool.margin < 0.001));
+        REQUIRE((pool.units[0].open_order > 0 && pool.units[1].open_order > 0));
+        // This is nothing to the third unit.
+        REQUIRE(right(pool.units[2], units[2]));
+        REQUIRE((pool.units[2].open_order == 0 && std::isinf(pool.units[2].margin)));
+        REQUIRE((pool.units[2].alleles[0]->one_piece && pool.units[2].alleles[1]->one_piece));
+    }
+    SECTION("Where two units' paths pass the same two unitigs what is between is open") {
+        // What they have the same is a unitig of its own at each place.
+        vector<NamedBases> some = {unitigs[0], unitigs[1], {"p", same}, {"q", same.substr(0, 13'900)}};
+        vector<UnitigLink> through;
+        for (const auto& [unit, name] : {pair(0, string("x")), pair(1, string("y"))}) {
+            const string& strand = units[unit].strands[0];
+            some.insert(some.end(), {{name + "0", strand.substr(0, 50'000)}, {name + "1", strand.substr(54'000, 35'000)},
+                                     {name + "2", strand.substr(92'900)}});
+            through.insert(through.end(), {{name + "0", false, "p", false, 5'000}, {"p", false, name + "1", false, 5'000},
+                                           {name + "1", false, "q", false, 5'000}, {"q", false, name + "2", false, 5'000}});
+        }
+        const PoolPaths pool = trace_units(graph_of(some, through), {}, two, align_by_diagonals);
+        REQUIRE((pool.proved && pool.declined.empty() && pool.shared_unitigs == 2));
+        for (int unit = 0; unit < 2; ++unit) {
+            const UnitPaths& paths = pool.units[unit];
+            REQUIRE((paths.open_shared == 1 && paths.open_shared_bases == 35'000));
+            REQUIRE(paths.alleles[1]->bases == units[unit].alleles[1]);
+            REQUIRE(paths.alleles[0]->bases.size() == units[unit].alleles[0].size());
+            REQUIRE(!paths.alleles[0]->one_piece);
+        }
+    }
+    SECTION("Three units have six paths, and one without any does not take the others'") {
+        const UnitigGraph graph = graph_of(unitigs, links);
+        vector<array<ScaffoldGuide, 2>> guides{two[0], units[2].guides, two[1]};
+        const PoolPaths three = trace_units(graph, {}, guides, align_by_diagonals);
+        REQUIRE((three.proved && three.declined.empty()));
+        REQUIRE((right(three.units[0], units[0]) && right(three.units[1], units[2])
+                 && right(three.units[2], units[1])));
+        guides.insert(guides.begin() + 1, unit_of(sequences.make(5'000)).guides);
+        const PoolPaths lacking = trace_units(graph, {}, guides, align_by_diagonals);
+        REQUIRE((lacking.proved && lacking.declined.empty() && lacking.units.size() == 4));
+        REQUIRE((lacking.units[1].declined == "nopath" && lacking.units[1].proved && !lacking.units[1].alleles[0]));
+        REQUIRE((right(lacking.units[0], units[0]) && right(lacking.units[2], units[2])
+                 && right(lacking.units[3], units[1])));
+    }
+    SECTION("A unitig that no path takes costs only the share of it that is the units'") {
+        vector<NamedBases> more = unitigs;
+        more.emplace_back("elsewhere", sequences.make(40'000));
+        UnitigGraph graph = graph_of(more, links);
+        const vector<array<ScaffoldGuide, 2>> guides{two[0], two[1], units[2].guides};
+        const double all = trace_units(graph, {}, guides, align_by_diagonals).cost;
+        graph.share = vector<double>(more.size(), 1.0);
+        graph.share.back() = 0.25;
+        const double some = trace_units(graph, {}, guides, align_by_diagonals).cost;
+        graph.share.back() = 0.0;
+        const double none = trace_units(graph, {}, guides, align_by_diagonals).cost;
+        REQUIRE(all - none > 20.0);
+        REQUIRE(some - none == Approx((all - none) / 4.0));
+    }
+    SECTION("One unit has the paths that it has alone") {
+        const UnitigGraph graph = graph_of(unitigs, links);
+        for (const Unit& unit : units) {
+            const UnitPaths alone = trace_unit(graph, {}, unit.guides, align_by_diagonals);
+            const PoolPaths pool = trace_units(graph, {}, {unit.guides}, align_by_diagonals);
+            REQUIRE(pool.units.size() == 1);
+            const UnitPaths& paths = pool.units[0];
+            REQUIRE((paths.declined == alone.declined && paths.cost == alone.cost && paths.margin == alone.margin
+                     && paths.unused == alone.unused && paths.left_unitigs == alone.left_unitigs));
+            for (int strand = 0; strand < 2; ++strand) {
+                REQUIRE(paths.alleles[strand]->bases == alone.alleles[strand]->bases);
+            }
+        }
+    }
+    SECTION("Units that would need a unitig more than twice have paths alone and not together") {
+        const UnitigGraph graph = graph_of({{"one", units[2].strands[0]}}, {});
+        REQUIRE(trace_unit(graph, {}, units[2].guides, align_by_diagonals).one_path);
+        const PoolPaths pool = trace_units(graph, {}, {units[2].guides, units[2].guides}, align_by_diagonals);
+        REQUIRE((pool.proved && pool.declined == "crowded"));
+        for (const UnitPaths& paths : pool.units) {
+            REQUIRE((paths.declined == "crowded" && !paths.alleles[0] && !paths.alleles[1]));
+        }
+        REQUIRE(trace_units(graph_of({}, {}), {}, two, align_by_diagonals).declined == "nopath");
+    }
+}
+
 TEST_CASE("Long runs of one base take the length called on the strand the allele is of there",
           "[assembly_proposer][unit_path]") {
     // The called strands differ in a base before the run and in one after it.

@@ -1617,7 +1617,7 @@ BEGIN {
         --preset hifi --read-consensus --assemble-alleles --progress -s samp -t 4 "$@"
   }
   pool_call > pool.vcf 2> pool.err
-  is "$(grep -c 'assembled together with' pool.err) $(grep -c 'contig graph at >[0-9>]*\.\.>.* result=taken' pool.err)" "1 2" \
+  is "$(grep -c 'assembled together with' pool.err) $(grep -c 'paths of 2 units together, .*: found; .* proved 1; ' pool.err) $(grep -c 'contig graph at >[0-9>]*\.\.>.* result=taken' pool.err)" "1 1 2" \
      "call: --assemble-alleles assembles units of two chromosomes that their reads link together, and makes each one site across its run"
   pool_call --assemble-pool-near > pool.near.vcf 2> pool.near.err
   is "$(grep -c 'not pooled, not on one reference path' pool.near.err) $(cksum < pool.vcf)" "1 $(cksum < pool.near.vcf)" \

@@ -30,6 +30,16 @@
  *
  * Which strand goes on which way from where both paths take a unitig is not part of this. All such
  * pairs take the same steps and cost the same.
+ *
+ * Several units can share the graph, where their reads were assembled together. Each has two paths
+ * then, between its own flanks, and all of them are found at once: a unitig is left out only where no
+ * unit's path takes it, and `MOST_USES` is for all of them together. One thing more is not kept by a
+ * matching. Two paths that go from one unit's flanks to another's can be put right where they meet,
+ * by changing tails, but not where they pass the unitig opposite ways round. So the search looks for
+ * a way to go on from each unitig that is taken twice that takes each path to a flank of its own
+ * unit. Where there is none, any answer has to take some step there more often than the matching does,
+ * as what it has beside an answer's own steps can only be circles, which could be left in. The search
+ * tries each of these.
  */
 
 #include <array>
@@ -49,6 +59,7 @@ struct PathProblem {
         double cost = 0.0;
     };
     struct Fit {
+        /// Twice the number of the unit, and one more for its second strand.
         int strand = 0;
         /// 0 before the unit, and 1 after it.
         int side = 0;
@@ -61,14 +72,21 @@ struct PathProblem {
     std::vector<int> most;
     std::vector<Step> steps;
     std::vector<Fit> fits;
+    /// How many units there are, each with two paths.
+    int units = 1;
 };
 
 constexpr int MOST_USES = 2;
 
-/// Two paths, as how often they take each step, and the fit of each strand's flank on each side.
+/// Two paths of each unit, as how often they take each step, and the fit of each strand's flank on each
+/// side.
 struct PathPair {
     std::vector<int> steps;
-    std::array<std::array<size_t, 2>, 2> fits{};
+    std::vector<std::array<size_t, 2>> fits;
+    /// How often the paths of each unit take each step, one way that they can, where there are several
+    /// units. What two units' paths do between two places that both pass can be the other way about,
+    /// for the same steps. That of `PathAnswer::best` is any, and the others' are as like it as can be.
+    std::vector<std::vector<int>> of_unit;
     double cost = std::numeric_limits<double>::infinity();
 };
 
@@ -86,6 +104,9 @@ struct PathAnswer {
     /// Such a pair has other sequence.
     std::vector<double> fewer;
     std::vector<double> more;
+    /// The pairs that these two are about, where they were found.
+    std::vector<std::optional<PathPair>> with_fewer;
+    std::vector<std::optional<PathPair>> with_more;
     /// For each step and fit that `best` takes, the cheapest pair that takes it less often, and yet all
     /// unitigs as often as `best`, where it costs up to `margin` more. Such a pair has the same
     /// sequence joined another way.
@@ -105,8 +126,8 @@ struct PathAnswer {
  */
 PathAnswer cheapest_paths(const PathProblem& problem, double margin, double budget);
 
-/// Return whether two paths can be made of the graph at all but for circles and for which flanks
-/// they join.
+/// Return whether each unit's two paths can be made of the graph at all but for circles and for which
+/// flanks they join.
 bool may_have_paths(const PathProblem& problem);
 
 } // namespace multipass

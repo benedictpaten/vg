@@ -169,6 +169,10 @@ struct AssemblyProposer::Unit {
     /// the names of those that reach the unit itself, with `min_window_bases` bases or more on its
     /// nodes between its flanks.
     unordered_set<string> own_reads;
+    /// Where they are, its paths, found with those of the units it is assembled with
+    /// (`trace_pool`), between the flanks of `pool_windows`.
+    optional<UnitPaths> pool_paths;
+    const array<optional<Window>, 2>* pool_windows = nullptr;
     /// Whether it is a repeat run (`repeat_runs`).
     bool repeat = false;
     /// Its report line on its reads, under `AssemblyOptions::report`, written once all units'
@@ -3115,6 +3119,7 @@ void AssemblyProposer::finish_pool(const Parts& parts, const vector<StagedSite*>
     }
     // Each unit's alleles are made of the one assembly, between the unit's own flanks.
     vector<Assembly> assemblies = std::move(first.assemblies);
+    trace_pool(parts, sites, pool, assemblies, report);
     PoolAlleles together{.name = first.name, .left = pool.size()};
     const bool has_reads = !first.directory.empty();
     for (size_t p = 0; p < pool.size(); ++p) {
@@ -3845,6 +3850,104 @@ RunLengthCounts AssemblyProposer::keep_run_lengths(
     return lengths;
 }
 
+array<ScaffoldGuide, 2> AssemblyProposer::guides_of(const array<optional<Window>, 2>& windows) {
+    array<ScaffoldGuide, 2> guides;
+    for (int strand = 0; strand < 2; ++strand) {
+        const Window& window = *windows[strand];
+        guides[strand] = ScaffoldGuide{window.guide_before, called_bases(window.steps),
+                                       window.guide_after, window.path_starts, window.path_ends};
+    }
+    return guides;
+}
+
+void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>& sites,
+                                  const vector<Unit*>& pool, const vector<Assembly>& assemblies,
+                                  ostream& report) const {
+    if (options.builder != AlleleBuilder::graph || assemblies.size() != 1
+        || assemblies.front().strand || !assemblies.front().result.error.empty()) {
+        return;
+    }
+    const ReadAssembler::Contigs& assembled = assemblies.front().result;
+    // The units that are one site or run, called on both strands. One whose flanks reach into
+    // another unit is left to be traced by itself, as nothing like a flank is charged for.
+    vector<Unit*> together;
+    vector<unordered_set<nid_t>> itself;
+    for (const Unit* unit : pool) {
+        itself.push_back(nodes_between_flanks(parts, sites, *unit));
+    }
+    for (size_t p = 0; p < pool.size(); ++p) {
+        Unit& unit = *pool[p];
+        const array<optional<Window>, 2>* windows =
+            unit.span ? &unit.span->windows : unit.members.size() == 1 ? &unit.windows.front() : nullptr;
+        bool alone = windows == nullptr || !(*windows)[0] || !(*windows)[1];
+        for (size_t q = 0; q < pool.size() && !alone; ++q) {
+            alone = q != p && std::ranges::any_of(*windows, [&](const optional<Window>& window) {
+                return std::ranges::any_of(window->nodes,
+                                           [&](nid_t id) { return itself[q].contains(id); });
+            });
+        }
+        if (alone) {
+            report << "[vg call] assembly unit " << unit.name
+                   << ": its paths are found without those of the units assembled with it" << endl;
+            continue;
+        }
+        unit.pool_windows = windows;
+        together.push_back(&unit);
+    }
+    vector<NamedBases> named;
+    for (int haplotype = 0; haplotype < 2; ++haplotype) {
+        for (const auto& [name, bases] : assembled.haplotypes[haplotype]) {
+            named.emplace_back("hap" + std::to_string(haplotype + 1) + ":" + name, bases);
+        }
+    }
+    UnitigGraph graph = assembled.unitigs;
+    // A unit with no paths is left out and the rest searched again, so that they are not charged for
+    // what it leaves.
+    while (together.size() > 1) {
+        unordered_set<string> own;
+        vector<array<ScaffoldGuide, 2>> guides;
+        for (const Unit* unit : together) {
+            own.insert(unit->own_reads.begin(), unit->own_reads.end());
+            guides.push_back(guides_of(*unit->pool_windows));
+        }
+        graph.share = own_shares(assembled.unitig_reads, own);
+        const auto start = std::chrono::steady_clock::now();
+        PoolPaths found;
+        try {
+            found = trace_units(graph, named, guides,
+                                minimap2_aligner(pool.front()->directory, omp_get_max_threads()));
+        } catch (const std::runtime_error& error) {
+            found.declined = error.what();
+        }
+        const std::chrono::duration<double> took = std::chrono::steady_clock::now() - start;
+        std::ostringstream line;
+        line << std::fixed << std::setprecision(1) << "[vg call] assembly: paths of "
+             << together.size() << " units together, " << together.front()->name << " first: "
+             << (found.declined.empty() ? "found" : found.declined) << "; unitigs "
+             << graph.unitigs.size() << "; cost " << found.cost << "; proved " << found.proved
+             << "; open unitigs " << found.open_unitigs << ',' << found.open_bases
+             << "; shared unitigs " << found.shared_unitigs << ',' << found.shared_bases << "; "
+             << took.count() << " s" << endl;
+        report << line.str();
+        if (!found.declined.empty() || found.units.size() != together.size()) {
+            break;
+        }
+        vector<Unit*> with_paths;
+        for (size_t u = 0; u < together.size(); ++u) {
+            if (found.units[u].declined.empty()) {
+                with_paths.push_back(together[u]);
+            }
+        }
+        if (with_paths.size() == together.size()) {
+            for (size_t u = 0; u < together.size(); ++u) {
+                together[u]->pool_paths = std::move(found.units[u]);
+            }
+            break;
+        }
+        together = std::move(with_paths);
+    }
+}
+
 AssemblyProposer::Scaffolding AssemblyProposer::trace(
         const Parts& parts, const Selected& selected, const Unit& unit,
         const vector<ScaffoldContig>& contigs, const string& label, const vector<size_t>& members,
@@ -3852,18 +3955,24 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
         AssemblyCounts& counts, ostream& report) const {
     UnitPaths paths;
     RunLengthCounts lengths;
-    if (unit.assemblies.size() != 1 || unit.assemblies.front().strand) {
+    const bool with_pool = unit.pool_paths && unit.pool_windows == &windows;
+    if (with_pool) {
+        paths = *unit.pool_paths;
+        if (paths.open_shared > 0) {
+            // Another unit could as well have a stretch of these alleles, so they do not say what
+            // is on one strand on both sides of it.
+            for (optional<ScaffoldedAllele>& allele : paths.alleles) {
+                if (allele) {
+                    allele->one_piece = false;
+                }
+            }
+        }
+    } else if (unit.assemblies.size() != 1 || unit.assemblies.front().strand) {
         paths.declined = "strands_apart";
     } else if (!windows[0] || !windows[1]) {
         paths.declined = "one_strand";
     } else {
-        array<ScaffoldGuide, 2> guides;
-        for (int strand = 0; strand < 2; ++strand) {
-            const Window& window = *windows[strand];
-            guides[strand] = ScaffoldGuide{window.guide_before, called_bases(window.steps),
-                                           window.guide_after, window.path_starts,
-                                           window.path_ends};
-        }
+        const array<ScaffoldGuide, 2> guides = guides_of(windows);
         vector<NamedBases> named;
         for (const ScaffoldContig& contig : contigs) {
             named.emplace_back(contig.name, contig.bases);
@@ -3899,6 +4008,9 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
     }
     detail << ";joins=" << paths.joins << ";open-phase=" << paths.open_phase << ";open-order="
            << paths.open_order << ";open-unitigs=" << paths.open_unitigs << ',' << paths.open_bases;
+    if (with_pool) {
+        detail << ";open-shared=" << paths.open_shared << ',' << paths.open_shared_bases;
+    }
     if (!paths.proved) {
         detail << ";least=" << paths.least;
     }

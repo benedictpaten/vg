@@ -5,6 +5,7 @@
 #include <cmath>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <set>
 #include <sstream>
@@ -187,7 +188,24 @@ struct Path {
     }
 };
 
-/// The work of `trace_unit`. An oriented unitig, or contig, is twice its place, and one more where
+/// The unitigs and contigs of an assembly, each forwards and then reversed, and the steps between the
+/// unitigs. It is the same for every unit that has paths through them.
+struct Assembled {
+    vector<NamedBases> unitigs;
+    const vector<NamedBases> contigs;
+    vector<Step> steps;
+    /// The longest overlap of each oriented unitig's end.
+    vector<size_t> longest;
+    /// The shortest of its links, or 0 where it has none.
+    vector<size_t> shortest;
+    /// Where a unitig ends (0), or starts (1), on each contig: the place, the bases of the unitig
+    /// beyond it, the differences, and the unitig.
+    vector<array<vector<tuple<size_t, size_t, size_t, size_t>>, 2>> on_contigs;
+    /// The gap's number among `unitigs`, one way round, where there is one.
+    optional<size_t> gap;
+};
+
+/// The work of `trace_unit`, and for one of its units that of `trace_units`. An oriented unitig, or contig, is twice its place, and one more where
 /// it is reversed.
 class UnitTracer {
 public:
@@ -195,7 +213,13 @@ public:
                const array<ScaffoldGuide, 2>& guides, const PathAligner& align,
                const UnitPathOptions& options);
 
+    /// Another unit's, with the steps that `other` has found.
+    UnitTracer(const UnitTracer& other, const array<ScaffoldGuide, 2>& guides);
+
     UnitPaths run();
+
+    /// The work of `trace_units`, for units that share what is assembled.
+    static PoolPaths run_all(vector<UnitTracer>& units);
 
 private:
     /// Return `sequences`, each forwards and then reversed, its name with `+` or `-` after it.
@@ -213,7 +237,9 @@ private:
     /// Return what it costs for neither path to take each unitig: the reads it is made of, in
     /// proportion to how much of it is not in the flanks, and the
     /// differences it alone has, its sampled 31-mers in no other and not in the flanks over 31.
-    vector<double> own_evidence() const;
+    ///
+    /// The flanks are those of all `units`.
+    static vector<double> own_evidence(const vector<const UnitTracer*>& units);
 
     /// How often two paths take each step and each unitig, and each strand's fit of its flank before
     /// the unit and of that after it.
@@ -244,6 +270,20 @@ private:
 
     /// Return whether there may be two paths that take some unitig less often than `flow`.
     bool other_than(const Flow& flow) const;
+
+    /// Return the alleles of the paths that `answer`'s best takes, where all the units' paths together
+    /// take each unitig as often as `taken` says.
+    UnitPaths alleles_of(const PathAnswer& answer, const vector<int>& taken) const;
+
+    /// Return what `answer`, which is of `units`, says of the unit at `place` among them.
+    static PathAnswer part_of(const PathAnswer& answer, const PathProblem& problem,
+                              const vector<const UnitTracer*>& units, size_t place);
+
+    /// Count what of this unit's paths and another's could change places.
+    void open_with(const array<Path, 2>& paths, const array<Path, 2>& others, UnitPaths& found) const;
+
+    /// Return the two paths of `flow`, each with its own strand's flanks where they can have them.
+    array<Path, 2> paths_of(const Flow& flow) const;
 
     /// Return the two paths that `flow` is.
     array<Path, 2> join_steps(const Flow& flow) const;
@@ -285,9 +325,6 @@ private:
     /// the reads that go on past that end, and 1.
     void add_gap();
 
-    /// The gap's number among `unitigs`, one way round, where there is one.
-    optional<size_t> gap;
-
     /// At the end of a chromosome (`at_end`), where a path stops short of the
     /// strand's end, put what is called from there on to it, as fill. It is placed by the allele's
     /// end on the called strand, and is `UnitPathOptions::max_bridge` bases or fewer.
@@ -295,8 +332,14 @@ private:
     /// it.
     array<size_t, 2> fill_ends(array<optional<ScaffoldedAllele>, 2>& alleles) const;
 
-    vector<NamedBases> unitigs;
-    const vector<NamedBases> contigs;
+    const std::shared_ptr<Assembled> assembled;
+    vector<NamedBases>& unitigs;
+    const vector<NamedBases>& contigs;
+    vector<Step>& steps;
+    vector<size_t>& longest;
+    vector<size_t>& shortest;
+    vector<array<vector<tuple<size_t, size_t, size_t, size_t>>, 2>>& on_contigs;
+    optional<size_t>& gap;
     const array<ScaffoldGuide, 2>& guides;
     const PathAligner& align;
     const UnitPathOptions& options;
@@ -305,18 +348,10 @@ private:
     const vector<double>& share;
     /// The starts of one haplotype's reads a base.
     const double read_starts;
-    vector<Step> steps;
     /// The stretches of each unitig, read forwards, that are like a strand's flank.
     vector<vector<pair<size_t, size_t>>> in_flanks;
     /// `own_evidence` of each unitig.
     vector<double> own;
-    /// The longest overlap of each oriented unitig's end.
-    vector<size_t> longest;
-    /// The shortest of its links, or 0 where it has none.
-    vector<size_t> shortest;
-    /// Where a unitig ends (0), or starts (1), on each contig: the place, the bases of the unitig
-    /// beyond it, the differences, and the unitig.
-    vector<array<vector<tuple<size_t, size_t, size_t, size_t>>, 2>> on_contigs;
     /// Each strand's fits of its flank before the unit and of that after it.
     array<array<vector<FlankFit>, 2>, 2> fits;
     /// The fit of `strand`'s flank on `side` that is on the same unitig as `end`, if any.
@@ -335,9 +370,23 @@ private:
 UnitTracer::UnitTracer(const UnitigGraph& graph, const vector<NamedBases>& contigs,
                        const array<ScaffoldGuide, 2>& guides, const PathAligner& align,
                        const UnitPathOptions& options)
-    : unitigs(both_ways(graph.unitigs)), contigs(both_ways(contigs)), guides(guides), align(align),
-      options(options), links(graph.links), reads(graph.reads), share(graph.share), read_starts(graph.read_starts),
-      longest(unitigs.size(), 0), shortest(unitigs.size(), 0), in_flanks(graph.unitigs.size()) {
+    : assembled(std::make_shared<Assembled>(Assembled{
+          .unitigs = both_ways(graph.unitigs), .contigs = both_ways(contigs),
+          .longest = vector<size_t>(2 * graph.unitigs.size(), 0),
+          .shortest = vector<size_t>(2 * graph.unitigs.size(), 0)})),
+      unitigs(assembled->unitigs), contigs(assembled->contigs), steps(assembled->steps),
+      longest(assembled->longest), shortest(assembled->shortest), on_contigs(assembled->on_contigs),
+      gap(assembled->gap), guides(guides), align(align), options(options), links(graph.links),
+      reads(graph.reads), share(graph.share), read_starts(graph.read_starts),
+      in_flanks(graph.unitigs.size()) {
+}
+
+UnitTracer::UnitTracer(const UnitTracer& other, const array<ScaffoldGuide, 2>& guides)
+    : assembled(other.assembled), unitigs(assembled->unitigs), contigs(assembled->contigs),
+      steps(assembled->steps), longest(assembled->longest), shortest(assembled->shortest),
+      on_contigs(assembled->on_contigs), gap(assembled->gap), guides(guides), align(other.align),
+      options(other.options), links(other.links), reads(other.reads), share(other.share),
+      read_starts(other.read_starts), in_flanks(other.in_flanks.size()) {
 }
 
 vector<NamedBases> UnitTracer::both_ways(const vector<NamedBases>& sequences) {
@@ -648,12 +697,15 @@ vector<char> UnitTracer::joined_to_flanks() const {
     return joined;
 }
 
-vector<double> UnitTracer::own_evidence() const {
+vector<double> UnitTracer::own_evidence(const vector<const UnitTracer*>& units) {
+    const vector<NamedBases>& unitigs = units.front()->unitigs;
     vector<uint64_t> outside;
-    for (const ScaffoldGuide& guide : guides) {
-        for (const string* flank : {&guide.before, &guide.after}) {
-            for (const auto& [at, hash] : sampled_kmers(*flank)) {
-                outside.push_back(hash);
+    for (const UnitTracer* unit : units) {
+        for (const ScaffoldGuide& guide : unit->guides) {
+            for (const string* flank : {&guide.before, &guide.after}) {
+                for (const auto& [at, hash] : sampled_kmers(*flank)) {
+                    outside.push_back(hash);
+                }
             }
         }
     }
@@ -670,14 +722,17 @@ vector<double> UnitTracer::own_evidence() const {
     vector<double> evidence;
     for (size_t u = 0; u < unitigs.size() / 2; ++u) {
         // The reads of what is in the flanks say nothing of the unit.
-        vector<pair<size_t, size_t>> stretches = in_flanks[u];
+        vector<pair<size_t, size_t>> stretches;
+        for (const UnitTracer* unit : units) {
+            stretches.insert(stretches.end(), unit->in_flanks[u].begin(), unit->in_flanks[u].end());
+        }
         std::ranges::sort(stretches);
         size_t covered = 0, reached = 0;
         for (const auto& [from, to] : stretches) {
             covered += std::max(to, reached) - std::max(from, reached);
             reached = std::max(reached, to);
         }
-        evidence.push_back((double)reads[u]
+        evidence.push_back((double)units.front()->reads[u]
                            * (1.0 - (double)covered / (double)unitigs[2 * u].second.size()));
     }
     for (size_t k = 0; k < inside.size(); ++k) {
@@ -687,6 +742,10 @@ vector<double> UnitTracer::own_evidence() const {
             && !std::ranges::binary_search(outside, hash)) {
             evidence[inside[k].second] += (double)KMER_SAMPLE / (double)PATH_KMER;
         }
+    }
+    const vector<double>& share = units.front()->share;
+    for (size_t u = 0; u < share.size(); ++u) {
+        evidence[u] *= share[u];
     }
     return evidence;
 }
@@ -1285,10 +1344,7 @@ UnitPaths UnitTracer::run() {
     UnitPaths best;
     find_steps();
     find_flanks();
-    own = own_evidence();
-    for (size_t u = 0; u < share.size(); ++u) {
-        own[u] *= share[u];
-    }
+    own = own_evidence({this});
     if (options.gaps) {
         add_gap();
     }
@@ -1299,10 +1355,22 @@ UnitPaths UnitTracer::run() {
         best.declined = answer.proved ? "nopath" : "undecided";
         return best;
     }
-    const Flow flow = as_flow(*answer.best);
+    return alleles_of(answer, as_flow(*answer.best).unitigs);
+}
+
+array<Path, 2> UnitTracer::paths_of(const Flow& flow) const {
     array<Path, 2> paths = join_steps(flow);
     change_tails(paths);
     keep_strands(paths);
+    return paths;
+}
+
+UnitPaths UnitTracer::alleles_of(const PathAnswer& answer, const vector<int>& taken) const {
+    UnitPaths best;
+    best.least = answer.least;
+    best.proved = answer.proved;
+    const Flow flow = as_flow(*answer.best);
+    const array<Path, 2> paths = paths_of(flow);
     say_how_sure(answer, flow, paths, best);
     for (int strand = 0; strand < 2; ++strand) {
         best.alleles[strand] = spell(paths[strand], strand, best.gaps[strand]);
@@ -1321,7 +1389,7 @@ UnitPaths UnitTracer::run() {
     double all = 0.0;
     const vector<char> joined = joined_to_flanks();
     for (size_t u = 0; u < own.size(); ++u) {
-        if (flow.unitigs[u] == 0 && gap != 2 * u) {
+        if (taken[u] == 0 && gap != 2 * u) {
             const auto& [name, bases] = unitigs[2 * u];
             ++best.left_unitigs;
             best.left_bases += bases.size();
@@ -1330,7 +1398,7 @@ UnitPaths UnitTracer::run() {
             }
         }
         all += own[u];
-        best.unused += flow.unitigs[u] == 0 ? own[u] : 0.0;
+        best.unused += taken[u] == 0 ? own[u] : 0.0;
     }
     best.unused /= std::max(all, 1.0);
     best.one_path = paths[0].unitigs() == paths[1].unitigs();
@@ -1350,7 +1418,7 @@ UnitPaths UnitTracer::run() {
         best.alleles[strand]->one_piece =
             own_flanks && best.open_phase == 0 && best.open_order == 0 && !at_end(0) && !at_end(1) && !path.start->contig && !path.stop->contig
             && std::ranges::all_of(path.steps, &Step::linked)
-            && std::ranges::none_of(path.unitigs(), [&](size_t x) { return flow.unitigs[x / 2] > 1; });
+            && std::ranges::none_of(path.unitigs(), [&](size_t x) { return taken[x / 2] > 1; });
     }
     if (best.one_path && !other_than(flow)) {
         best.alleles = {};
@@ -1373,6 +1441,216 @@ UnitPaths UnitTracer::run() {
     return best;
 }
 
+void UnitTracer::open_with(const array<Path, 2>& paths, const array<Path, 2>& others,
+                           UnitPaths& found) const {
+    for (const Path& path : paths) {
+        const vector<size_t> passed = path.unitigs();
+        for (const Path& other : others) {
+            vector<size_t> theirs = other.unitigs();
+            for (int way = 0; way < 2; ++way) {
+                // The places that both pass, and between each two the ways that they go.
+                optional<pair<size_t, size_t>> last;
+                for (size_t i = 0; i < passed.size(); ++i) {
+                    const size_t j = std::ranges::find(theirs, passed[i]) - theirs.begin();
+                    if (j == theirs.size()) {
+                        continue;
+                    }
+                    if (last && j > last->second && (i > last->first + 1 || j > last->second + 1)) {
+                        ++found.open_shared;
+                        for (size_t k = last->first + 1; k < i; ++k) {
+                            found.open_shared_bases += unitigs[passed[k]].second.size();
+                        }
+                    }
+                    last = {i, j};
+                }
+                std::ranges::reverse(theirs);
+                for (size_t& x : theirs) {
+                    x = flip(x);
+                }
+            }
+        }
+    }
+}
+
+PathAnswer UnitTracer::part_of(const PathAnswer& answer, const PathProblem& problem,
+                               const vector<const UnitTracer*>& units, size_t place) {
+    if (units.size() == 1) {
+        return answer;
+    }
+    constexpr double none = std::numeric_limits<double>::infinity();
+    const UnitTracer& unit = *units[place];
+    const size_t steps = problem.steps.size();
+    // The unit's fits among all.
+    size_t first = 0;
+    auto fits_of = [](const UnitTracer& one) {
+        size_t count = 0;
+        for (const auto& strand : one.fits) {
+            count += strand[0].size() + strand[1].size();
+        }
+        return count;
+    };
+    for (size_t before = 0; before < place; ++before) {
+        first += fits_of(*units[before]);
+    }
+    auto share_of = [&](const PathPair& all) {
+        PathPair own{.steps = all.of_unit[place],
+                     .fits = {all.fits.begin() + 2 * (long)place, all.fits.begin() + 2 * (long)place + 2},
+                     .cost = 0.0};
+        for (size_t s = 0; s < steps; ++s) {
+            own.cost += own.steps[s] * problem.steps[s].cost;
+        }
+        for (array<size_t, 2>& strand : own.fits) {
+            for (size_t& fit : strand) {
+                own.cost += problem.fits[fit].cost;
+                fit -= first;
+            }
+        }
+        return own;
+    };
+    PathAnswer part;
+    part.best = share_of(*answer.best);
+    part.proved = answer.proved;
+    part.margins_proved = answer.margins_proved;
+    part.least = part.best->cost - (answer.best->cost - answer.least);
+    // Whether the unit's paths are others in another answer.
+    auto differs = [&](const PathPair& other) {
+        const PathPair own = share_of(other);
+        return own.steps != part.best->steps || own.fits != part.best->fits;
+    };
+    const vector<int> times = unit.as_flow(*part.best).unitigs;
+    part.without.assign(steps + fits_of(unit), none);
+    part.rejoined.resize(part.without.size());
+    for (size_t j = 0; j < part.without.size(); ++j) {
+        const size_t of_all = j < steps ? j : j + first;
+        if (j < steps && part.best->steps[j] == 0) {
+            continue;
+        }
+        part.without[j] = answer.without[of_all];
+        if (const optional<PathPair>& other = answer.rejoined[of_all]; other && differs(*other)) {
+            part.rejoined[j] = share_of(*other);
+        }
+    }
+    part.fewer.assign(times.size(), none);
+    part.more.assign(times.size(), none);
+    for (size_t u = 0; u < times.size(); ++u) {
+        // Where the search for it did not end it may be any unit's that it is about.
+        const optional<PathPair>&fewer = answer.with_fewer[u], &more = answer.with_more[u];
+        if (fewer ? differs(*fewer) : times[u] > 0) {
+            part.fewer[u] = answer.fewer[u];
+        }
+        if (!more || differs(*more)) {
+            part.more[u] = answer.more[u];
+        }
+    }
+    return part;
+}
+
+PoolPaths UnitTracer::run_all(vector<UnitTracer>& units) {
+    PoolPaths pool;
+    pool.units.resize(units.size());
+    units.front().find_steps();
+    vector<const UnitTracer*> tracing;
+    for (UnitTracer& unit : units) {
+        unit.find_flanks();
+        tracing.push_back(&unit);
+    }
+    // What is in the flanks of a unit without paths is still outside of the others.
+    vector<double> own = own_evidence(tracing);
+    if (units.front().options.gaps) {
+        units.front().add_gap();
+        own.push_back(0.0);
+    }
+    for (UnitTracer& unit : units) {
+        unit.own = own;
+    }
+    PathProblem problem;
+    PathAnswer answer;
+    while (true) {
+        problem = tracing.front()->as_problem();
+        problem.units = (int)tracing.size();
+        for (size_t k = 1; k < tracing.size(); ++k) {
+            for (PathProblem::Fit fit : tracing[k]->as_problem().fits) {
+                fit.strand += 2 * (int)k;
+                problem.fits.push_back(fit);
+            }
+        }
+        answer = cheapest_paths(problem, OPEN_MARGIN, SEARCH_BUDGET * (double)tracing.size());
+        if (answer.best && answer.proved) {
+            break;
+        }
+        // Those that have none alone are why, or else there is no answer for all of them.
+        vector<const UnitTracer*> with_paths;
+        for (const UnitTracer* unit : tracing) {
+            if (tracing.size() > 1) {
+                const PathAnswer alone = cheapest_paths(unit->as_problem(), 0.0, SEARCH_BUDGET);
+                if (alone.best || !alone.proved) {
+                    with_paths.push_back(unit);
+                    continue;
+                }
+            }
+            UnitPaths& paths = pool.units[(size_t)(unit - units.data())];
+            paths.proved = tracing.size() > 1 || answer.proved;
+            paths.declined = paths.proved ? "nopath" : "undecided";
+        }
+        if (with_paths.empty()) {
+            pool.proved = answer.proved;
+            pool.declined = answer.proved ? "nopath" : "undecided";
+            return pool;
+        }
+        if (with_paths.size() == tracing.size()) {
+            pool.least = answer.least;
+            pool.proved = answer.proved;
+            pool.declined = answer.proved ? "crowded" : "undecided";
+            for (const UnitTracer* unit : tracing) {
+                UnitPaths& paths = pool.units[(size_t)(unit - units.data())];
+                paths.proved = answer.proved;
+                paths.declined = pool.declined;
+            }
+            return pool;
+        }
+        tracing = std::move(with_paths);
+    }
+    pool.cost = answer.best->cost;
+    pool.least = answer.least;
+    pool.proved = true;
+    for (const vector<double>* dearer : {&answer.without, &answer.fewer, &answer.more}) {
+        pool.margin = std::min(pool.margin, std::ranges::min(*dearer));
+    }
+    vector<int> taken(own.size(), 0), by(own.size(), 0);
+    vector<PathAnswer> parts;
+    vector<array<Path, 2>> paths;
+    for (size_t k = 0; k < tracing.size(); ++k) {
+        parts.push_back(part_of(answer, problem, tracing, k));
+        const Flow flow = tracing[k]->as_flow(*parts.back().best);
+        paths.push_back(tracing[k]->paths_of(flow));
+        for (size_t u = 0; u < own.size(); ++u) {
+            taken[u] += flow.unitigs[u];
+            by[u] += flow.unitigs[u] > 0;
+        }
+    }
+    for (size_t u = 0; u < own.size(); ++u) {
+        const size_t bases = units.front().unitigs[2 * u].second.size();
+        if (by[u] > 1 && units.front().gap != 2 * u) {
+            ++pool.shared_unitigs;
+            pool.shared_bases += bases;
+        }
+        if (std::min(answer.fewer[u], answer.more[u]) <= OPEN_MARGIN) {
+            ++pool.open_unitigs;
+            pool.open_bases += bases;
+        }
+    }
+    for (size_t k = 0; k < tracing.size(); ++k) {
+        UnitPaths& found = pool.units[(size_t)(tracing[k] - units.data())];
+        found = tracing[k]->alleles_of(parts[k], taken);
+        for (size_t other = 0; other < tracing.size(); ++other) {
+            if (other != k) {
+                tracing[k]->open_with(paths[k], paths[other], found);
+            }
+        }
+    }
+    return pool;
+}
+
 }
 
 UnitPaths trace_unit(const UnitigGraph& graph, const vector<NamedBases>& contigs,
@@ -1382,6 +1660,22 @@ UnitPaths trace_unit(const UnitigGraph& graph, const vector<NamedBases>& contigs
         return UnitPaths{.declined = "nopath"};
     }
     return UnitTracer(graph, contigs, guides, align, options).run();
+}
+
+PoolPaths trace_units(const UnitigGraph& graph, const vector<NamedBases>& contigs,
+                      const vector<array<ScaffoldGuide, 2>>& guides, const PathAligner& align,
+                      const UnitPathOptions& options) {
+    if (graph.unitigs.empty() || guides.empty()) {
+        return PoolPaths{.units = vector<UnitPaths>(guides.size(), UnitPaths{.declined = "nopath"}),
+                         .declined = "nopath"};
+    }
+    vector<UnitTracer> units;
+    units.reserve(guides.size());
+    units.emplace_back(graph, contigs, guides.front(), align, options);
+    for (size_t k = 1; k < guides.size(); ++k) {
+        units.emplace_back(units.front(), guides[k]);
+    }
+    return UnitTracer::run_all(units);
 }
 
 

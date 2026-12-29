@@ -713,11 +713,13 @@ bool walk_on(const PathPositionHandleGraph& graph, const AlleleSplicer& splicer,
  * share of their reads as secondary records (`link_units`) are assembled together, wherever in the
  * genome they are, from the reads of them all. Links one way alone do not say that the units are
  * copies of one another: many repeats send reads to a few sinks. Each unit keeps its sites, its run
- * and its flanks, and its alleles are the paths between those through the one graph. The unitigs its
- * paths leave out are the other units' for the most part, so it is charged for each only the share of
- * the unitig's reads that reach the unit itself (`own_shares`). Reads on its flanks alone do not
- * count, as what they make can be of beyond the flanks. Otherwise its paths would run through the other
- * units, which cost more to leave out than any join does to take. A call of some
+ * and its flanks, and its alleles are the paths between those through the one graph, found for all the units
+ * at once (`trace_units`): a unitig is left out only where no unit's paths take it. It is charged for
+ * by the share of its reads that reach one of the units themselves (`own_shares`). Reads on their
+ * flanks alone do not count, as what they make can be of beyond the flanks. Where there are no such
+ * paths, or a unit is not one site or run, its paths are found alone, and it is charged for its own
+ * reads; charged for all, they would run through the other units. Where units could exchange
+ * stretches of their paths at no cost, their alleles link no flanks. A call of some
  * chromosomes alone reads only their units, so it does not pool units with partners on others; it
  * says where a unit has reads that point to one.
  *
@@ -1114,6 +1116,16 @@ private:
                       const vector<size_t>& members, const unordered_set<size_t>& crossed,
                       const array<optional<Window>, 2>& windows, AssemblyCounts& counts,
                       ostream& report) const;
+
+    /// Return what the contig graph's paths need of `windows`, which has both strands'.
+    static array<ScaffoldGuide, 2> guides_of(const array<optional<Window>, 2>& windows);
+
+    /// Find the paths of the units of `pool`, assembled together as `assemblies`, all at once
+    /// (`trace_units`), as `pool_paths` of each that has some, and report on it. A unit is left to
+    /// be traced alone where it is not one site or run called on both strands, or where the search
+    /// gives nothing.
+    void trace_pool(const Parts& parts, const vector<StagedSite*>& sites, const vector<Unit*>& pool,
+                    const vector<Assembly>& assemblies, ostream& report) const;
 
     /// Place each strand's allele of `built` on its called walk in `both`, from `start` to
     /// `end`, keep those `strands_to_propose` keeps, align the reads scored at `scored` to them
