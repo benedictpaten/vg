@@ -357,6 +357,8 @@ TEST_CASE("A pair of alleles is replaced only where the reads find it at fault a
     REQUIRE(!better_pair(pair(0, 0, 5'000'000), pair(10, 0, 1'000'000)));
     // Half of one fault and no more of the other is better, where the reads fit it about as well.
     REQUIRE(better_pair(pair(80, 0, 995), pair(447, 0, 1'000)));
+    // Not where much of the other is filled in as called.
+    REQUIRE(!better_pair(pair(80, 684'952, 1'001), pair(447, 0, 1'000)));
     REQUIRE(better_pair(pair(0, 12'556, 1'000), pair(2, 108'013, 1'000)));
     REQUIRE(!better_pair(pair(80, 0, 800), pair(447, 0, 1'000)));
     REQUIRE(!better_pair(pair(300, 0, 1'005), pair(447, 0, 1'000)));

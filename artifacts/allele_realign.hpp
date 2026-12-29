@@ -99,7 +99,8 @@ struct PairFit {
     /// on a base that it does not have.
     size_t unexplained = 0;
     /// The bases of the alleles that no read runs through, with `THROUGH_MARGIN` bases on either
-    /// side.
+    /// side. Whoever has the alleles adds those that were filled in as called: reads run through them
+    /// and say no more than they did of the call.
     size_t unspanned = 0;
     /// The sum over the reads of the score of each one's better alignment, 0 for one with none.
     int64_t score = 0;

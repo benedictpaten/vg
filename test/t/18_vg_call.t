@@ -1559,7 +1559,7 @@ BEGIN {
   is "$(grep -c 'result=taken' asm.err)" "1" "call: --assemble-alleles finds two paths through the contig graph of a site no read spans, with --preset hifi"
   is "$(awk '/^>/ {if (n) print n; n = 0; next} {n += length($0)} END {print n}' asm.fa | sort -n | tr '\n' ' ')" "120998 125998 " \
      "and writes the 5 kb that the graph does not have, in one haplotype"
-  is "$(grep -c 'agree on what neither path.s allele has at 0 places in 50000 bases, 0 bases no read runs through' asm.err)" "1" \
+  is "$(grep -c 'agree on what neither path.s allele has at 0 places in 50000 bases, 0 bases no read runs through or filled in' asm.err)" "1" \
      "and the reads say nothing against the alleles"
   vg call asm.gbz --read-likelihood --phased --gam asm.gam --preset hifi --read-consensus \
       --assemble-alleles -s samp -t 4 --fasta-out asm.again.fa > asm.again.vcf 2>/dev/null

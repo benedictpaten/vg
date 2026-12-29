@@ -4079,7 +4079,11 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                 aligned = by_paths[strand] != nullptr;
             }
             if (aligned) {
-                const PairFit fit = fit_of(by_paths);
+                // Reads align to what is filled in as called, and that does not make it assembled.
+                PairFit fit = fit_of(by_paths);
+                for (const optional<ScaffoldedAllele>& allele : scaffolded) {
+                    fit.unspanned += allele ? allele->fill_bases : 0;
+                }
                 for (AlleleProposal& proposal : proposals) {
                     proposal.links_flanks = proposal.links_flanks && !fit.flawed() && fit.linked;
                 }
@@ -4087,7 +4091,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                 line << "[vg call] assembly unit " << unit_name << " site " << label << ": the reads"
                      << " agree on what neither path's allele has at " << fit.unexplained
                      << " places in " << UNEXPLAINED_WINDOW << " bases, " << fit.unspanned
-                     << " bases no read runs through";
+                     << " bases no read runs through or filled in";
                 if (fit.flawed()) {
                     const array<optional<ScaffoldedAllele>, 2> others = check->scaffolded();
                     vector<pair<int, string>> alleles;
@@ -4099,7 +4103,12 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                     const vector<shared_ptr<RealignedReads>> reads = realigned_to(both, region, alleles,
                                                                                   run_tasks);
                     if (reads.size() == 2) {
-                        const PairFit other = fit_of({reads[0], reads[1]});
+                        PairFit other = fit_of({reads[0], reads[1]});
+                        for (int strand = 0; strand < 2; ++strand) {
+                            other.unspanned += others[strand] && others[strand]->contig_bases > 0
+                                                   ? others[strand]->fill_bases
+                                                   : alleles[strand].second.size();
+                        }
                         check->worse = better_pair(other, fit);
                         line << "; score " << fit.score << " against the scaffolder's " << other.score
                              << ", which has " << other.unexplained << " places and "
