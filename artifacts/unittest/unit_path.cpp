@@ -227,6 +227,25 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
                                      {{"b", false, "e", false, 55'000}});
         REQUIRE(over.alleles[0]->contigs == vector<string>{"b+", "c+"});
         REQUIRE(right_alleles(over));
+        REQUIRE(over.worst == Approx(1.0));
+        // It costs the differences along all of it, though none are near its ends.
+        const string between = sequences.changed(strands[0].substr(70'000, 15'000), 1'000);
+        const size_t differences = [&] {
+            size_t count = 0;
+            for (size_t i = 0; i < between.size(); ++i) {
+                count += between[i] != strands[0][70'000 + i];
+            }
+            return count;
+        }();
+        REQUIRE(differences > 5);
+        const UnitPaths unlike = trace({unitigs[0], {"b", strands[0].substr(0, 115'000)},
+                                        {"c", strands[0].substr(45'000, 25'000) + between
+                                                  + strands[0].substr(85'000)},
+                                        {"e", strands[0].substr(45'000, 70'000) + sequences.make(20'000)}},
+                                       {}, {{"b", false, "e", false, 70'000}});
+        REQUIRE(unlike.declined.empty());
+        REQUIRE(unlike.alleles[0]->contigs == vector<string>{"b+", "c+"});
+        REQUIRE(unlike.worst == Approx(1.0 + (double)differences));
     }
     SECTION("Copies of a repeat are not joined where the assembler links neither end") {
         // The 6 kb at the end of b are at the start of c too, 80 kb further on.

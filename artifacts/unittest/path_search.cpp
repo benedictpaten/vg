@@ -3,10 +3,12 @@
 /// listing all there are in small random graphs.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <random>
 #include <set>
 #include <vector>
@@ -184,7 +186,7 @@ TEST_CASE("The cheapest two paths of each unit are the cheapest of all, and the 
     const int units = GENERATE(1, 2, 3);
     std::minstd_rand random(11);
     constexpr double margin = 3.5, near = 1e-4;
-    size_t wrong = 0, none = 0, stopped = 0, close = 0, rejoins = 0, not_shared = 0;
+    size_t wrong = 0, none = 0, stopped = 0, close = 0, rejoins = 0, not_shared = 0, apart = 0;
     for (int round = 0; round < (units == 1 ? 3'000 : units == 2 ? 4'000 : 15'000); ++round) {
         PathProblem problem{.units = units};
         const size_t unitigs = (size_t)units + random() % (units == 1 ? 4 : 3);
@@ -229,11 +231,18 @@ TEST_CASE("The cheapest two paths of each unit are the cheapest of all, and the 
                 wrong += answer.proved && !pairs.empty();
             }
         }
+        const PathAnswer any = any_paths(problem, 1e18);
+        wrong += !any.proved;
+        wrong += any.pathless.empty() == pairs.empty();
         const PathAnswer answer = cheapest_paths(problem, margin, 1e18);
+        wrong += answer.pathless.empty() != answer.best.has_value();
         if (!answer.best) {
             ++none;
             continue;
         }
+        // Every unit is in one group, and those of several share no unitig.
+        wrong += std::accumulate(answer.groups.begin(), answer.groups.end(), 0) != units || answer.spent <= 0.0;
+        apart += answer.groups.size() > 1;
         const vector<int> best = taken_by(*answer.best);
         constexpr double never = numeric_limits<double>::infinity();
         auto times_of = [&](const vector<int>& taken) {
@@ -295,9 +304,54 @@ TEST_CASE("The cheapest two paths of each unit are the cheapest of all, and the 
     REQUIRE(wrong == 0);
     REQUIRE(not_shared == 0);
     // There were such cases.
-    CAPTURE(units, none, stopped, close, rejoins);
+    CAPTURE(units, none, stopped, close, rejoins, apart);
     const size_t some = units == 3 ? 20 : 100;
     REQUIRE((none > some && stopped > some && close > some && rejoins > some));
+    REQUIRE((units == 1 ? apart == 0 : apart > 0));
+}
+
+TEST_CASE("Units that share no unitig are searched apart, and have the paths that they have alone",
+          "[path_search]") {
+    std::minstd_rand random(3);
+    size_t wrong = 0, both = 0;
+    for (int round = 0; round < 2'000; ++round) {
+        // Two problems of one unit each, and one that holds them side by side, and a unitig that no
+        // path can take.
+        array<PathProblem, 2> alone;
+        PathProblem together{.left_out = {2.5}, .most = {MOST_USES}, .steps = {{0, 1, 0.0}}, .units = 2};
+        for (int unit = 0; unit < 2; ++unit) {
+            PathProblem& problem = alone[unit];
+            const size_t unitigs = 1 + random() % 4, first = 2 * together.left_out.size();
+            for (size_t u = 0; u < unitigs; ++u) {
+                problem.left_out.push_back((double)(random() % 12));
+                problem.most.push_back(MOST_USES);
+            }
+            for (size_t s = random() % (3 * unitigs + 1); s > 0; --s) {
+                problem.steps.push_back({random() % (2 * unitigs), random() % (2 * unitigs), (double)(random() % 9)});
+            }
+            for (int f = 0; f < 4; ++f) {
+                problem.fits.push_back({f / 2, f % 2, random() % (2 * unitigs), (double)(random() % 9)});
+            }
+            together.left_out.insert(together.left_out.end(), problem.left_out.begin(), problem.left_out.end());
+            together.most.insert(together.most.end(), problem.most.begin(), problem.most.end());
+            for (const PathProblem::Step& step : problem.steps) {
+                together.steps.push_back({first + step.from, first + step.to, step.cost});
+            }
+            for (const PathProblem::Fit& fit : problem.fits) {
+                together.fits.push_back({2 * unit + fit.strand, fit.side, first + fit.unitig, fit.cost});
+            }
+        }
+        const PathAnswer answer = cheapest_paths(together, 1.0, 1e18);
+        const array<PathAnswer, 2> own{cheapest_paths(alone[0], 1.0, 1e18), cheapest_paths(alone[1], 1.0, 1e18)};
+        wrong += !answer.proved || answer.best.has_value() != (own[0].best && own[1].best);
+        if (answer.best) {
+            ++both;
+            wrong += answer.groups != vector<int>{1, 1};
+            wrong += std::abs(answer.best->cost - 2.5 - own[0].best->cost - own[1].best->cost) > 1e-4;
+        }
+    }
+    REQUIRE(wrong == 0);
+    REQUIRE((both > 100 && both < 1'900));
 }
 
 }

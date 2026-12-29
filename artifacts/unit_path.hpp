@@ -130,8 +130,9 @@ struct UnitPaths {
     /// that none is cheaper.
     double cost = 0.0;
     double least = 0.0;
-    /// Whether it is certain that no pair is cheaper, or that there is none. There are no alleles where
-    /// it is not.
+    /// Whether it is certain that no pair is cheaper, or that there is none. Where it is not, the alleles
+    /// are those of the cheapest pair that was found, and `cost` less `least` is what a cheaper one could
+    /// save at most. They are never `ScaffoldedAllele::one_piece` then.
     bool proved = false;
     /// How much dearer the next cheapest pair is, where that is no more than one read or difference,
     /// and otherwise infinity.
@@ -176,7 +177,8 @@ struct UnitPaths {
     /// Whether both strands take the same path, as at a homozygous site.
     bool one_path = false;
     /// Why there are no alleles, or empty where there are: `nopath` where a strand has no path,
-    /// `undecided` where the search for them did not end,
+    /// `undecided` where the search ended without any and
+    /// without it being certain that there are none,
     /// or `one-path` where the strands have only one between them, so that nothing says whether the
     /// site is homozygous or the graph lacks the other strand's, or `short-arm` where
     /// `UnitPathOptions::short_arms` is not set.
@@ -200,6 +202,7 @@ struct UnitPaths {
  *   one that it gives would, its differences, and 1. It is as long as the shortest that the
  *   assembler gives for each end, but for `UnitPathOptions::end_slack`, as copies of a repeat have
  *   ends that overlap by less. There is none where the assembler gives neither end any.
+ *   Its differences are those along all of it, where it is longer than `UnitPathOptions::tip` too.
  * - A bridge, where a contig holds the end of a unitig and, further on, the start of the next, costs
  *   the same for its overlap, or for its gap as an overlap of less than nothing, the differences of
  *   the two ends to the contig, and 1. The contig's bases go in the gap. There is none between
@@ -239,9 +242,15 @@ struct PoolPaths {
     /// How many unitigs the paths of more than one unit take, and their bases.
     size_t shared_unitigs = 0;
     size_t shared_bases = 0;
-    /// Why no unit has paths here, or empty: `undecided` where the search did not end, `nopath` where
-    /// no unit has any, or `crowded` where each has paths alone but not all of them together, taking no
-    /// unitig more than twice. Tracing each alone is what is left to do then.
+    /// What the search used of its budget, how many matchings it made, and how many units each group has
+    /// that it searched apart from the others. They are set where it ended without an answer too.
+    double spent = 0.0;
+    size_t matchings = 0;
+    vector<int> groups;
+    /// Why no unit has paths here, or empty: `nopath` where no unit has any, `crowded` where units have
+    /// paths alone but not together, taking no unitig more than twice, or `undecided` where that is not
+    /// certain of some. Units are declined so one by one too, where others that share no unitig with
+    /// them have paths. Tracing each alone is what is left to do then.
     string declined;
 };
 
@@ -256,7 +265,8 @@ struct PoolPaths {
  * `guides` has each unit's two strands. What is like any unit's flank counts as outside of them all, so
  * a flank has to stop where another unit of these starts.
  *
- * A unit that has no paths alone is `nopath`, and the others are traced without it. Its unitigs are
+ * A unit that has no paths alone is `nopath`, or `undecided` where that is not certain, and the others
+ * are traced without it. Its unitigs are
  * among those left out then, and the others' paths may go through them for that: `declined` of such a
  * unit says that the rest are to be doubted as much as if each had been traced alone.
  */
