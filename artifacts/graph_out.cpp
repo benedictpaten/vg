@@ -829,11 +829,12 @@ GafCounts write_gaf(const string& in, const string& out, const OutputGraph& grap
         }
         const vector<gbwt::node_type>& walk = graph.walks()[found->first];
         const int64_t shift = (int64_t)found->second - (int64_t)site.reads->site_from;
-        for (const auto& [name, record] : site.reads->by_read) {
+        for (const auto& [name, packed] : site.reads->by_read) {
             const optional<pair<int, size_t>> strand = strand_of(name);
             if (!strand || strand->first != site.strand || moved.contains(name)) {
                 continue;
             }
+            const Alignment record = packed.unpack();
             Alignment forward = record;
             const bool backward = record.path().mapping_size() > 0
                                   && record.path().mapping(0).position().is_reverse();

@@ -17,6 +17,7 @@
 #include <vg/vg.pb.h>
 
 #include "materialized_site.hpp"
+#include "packed_alignment.hpp"
 #include "phase_breaks.hpp"
 
 namespace vg::multipass {
@@ -62,7 +63,7 @@ struct RealignParams {
 /// The reads of a region aligned to each of several alleles.
 struct Realigned {
     /// For each allele, in the order given, the alignment of each read to it, by read name.
-    vector<map<string, Alignment>> by_allele;
+    vector<map<string, PackedAlignment>> by_allele;
     /// Empty where every program ran, and otherwise what went wrong.
     string error;
 };
@@ -91,7 +92,7 @@ void write_read(ostream& out, const string& name, const string& sequence, const 
  *
  * @return The alignments, or an error, with no alignments, where a program fails.
  */
-Realigned realign_reads(const vector<string>& alleles, const vector<Alignment>& reads,
+Realigned realign_reads(const vector<string>& alleles, const vector<ReadRecord>& reads,
                         const RealignParams& params);
 
 /// What the reads of a site say of a pair of alleles, one for each strand (`pair_fit`).
@@ -138,7 +139,7 @@ bool better_pair(const PairFit& other, const PairFit& pair);
  * that is not counted still runs through bases.
  */
 PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
-                 const function<bool(const string&)>& counted);
+                 const function<bool(const string&)>& counted = [](const string&) { return true; });
 
 /// See `PairFit` and `pair_fit`.
 constexpr size_t UNEXPLAINED_WINDOW = 50'000;

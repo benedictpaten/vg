@@ -1246,8 +1246,8 @@ TEST_CASE("The reads realigned at a site are all those with a record on its node
     add("split", {1});
     add("elsewhere", {9});
     multiset<string> names;
-    for (const Alignment& record : records_near(source, {2, 3}, {1, 2})) {
-        names.insert(record.name());
+    for (const ReadRecord& record : records_near(source, {2, 3}, {1, 2})) {
+        names.insert(record.name);
     }
     REQUIRE(names == multiset<string>{"off_walk", "on_walk", "split", "split"});
 }

@@ -3085,7 +3085,7 @@ optional<int32_t> GraphAlignedAlleleLikelihoodCalculator::score_realigned(
         if (found == reads->by_read.end()) {
             continue;
         }
-        const Alignment& record = found->second;
+        const Alignment record = found->second.unpack();
         if (record.path().mapping_size() == 0) {
             continue;
         }

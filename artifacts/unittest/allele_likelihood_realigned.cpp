@@ -113,7 +113,7 @@ AlleleReadLikelihoods score(SnpSite& site, const vector<Alignment>& reads,
 shared_ptr<const RealignedReads> realigned_reads(const vector<Alignment>& aligned) {
     auto reads = make_shared<RealignedReads>();
     for (const Alignment& aln : aligned) {
-        reads->by_read[aln.name()] = aln;
+        reads->by_read.insert_or_assign(aln.name(), PackedAlignment(aln));
     }
     reads->site_from = 0;
     reads->site_to = READ.size();

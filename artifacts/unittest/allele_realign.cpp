@@ -38,7 +38,7 @@ TEST_CASE("A failing program is reported", "[allele_realign]") {
     read.set_name("read");
     read.set_sequence("ACGTACGTACGT");
     RealignParams params{.vg = "/nonexistent/vg"};
-    const Realigned realigned = realign_reads({"ACGTACGTACGTACGT"}, {read}, params);
+    const Realigned realigned = realign_reads({"ACGTACGTACGTACGT"}, {ReadRecord(read)}, params);
     REQUIRE(!realigned.error.empty());
     REQUIRE(realigned.by_allele.empty());
 }
@@ -69,9 +69,12 @@ TEST_CASE("A read with more than one record is not aligned", "[.][allele_realign
     const vector<Alignment> reads{record("both", allele.substr(1000, 3000), 60),
                                   record("both", allele.substr(5000, 3000), 60),
                                   record("low", allele.substr(14000, 3000), 5)};
-    const Realigned realigned = realign_reads({allele}, reads, RealignParams{.vg = vg});
+    const Realigned realigned = realign_reads({allele}, {reads.begin(), reads.end()}, RealignParams{.vg = vg});
     REQUIRE(realigned.error.empty());
-    const map<string, Alignment>& aligned = realigned.by_allele.at(0);
+    map<string, Alignment> aligned;
+    for (const auto& [name, packed] : realigned.by_allele.at(0)) {
+        aligned.emplace(name, packed.unpack());
+    }
     REQUIRE(aligned.size() == 1);
     REQUIRE(aligned.at("low").name() == "low");
     REQUIRE(aligned.at("low").mapping_quality() == 5);
@@ -105,7 +108,7 @@ TEST_CASE("Reads aligned in runs of a few, in any order, are aligned as in one r
     }
     // With the settings of either kind of read.
     const string preset = GENERATE("r10", "hifi");
-    const Realigned whole = realign_reads(alleles, reads, RealignParams{.vg = vg, .preset = preset});
+    const Realigned whole = realign_reads(alleles, {reads.begin(), reads.end()}, RealignParams{.vg = vg, .preset = preset});
     REQUIRE(whole.error.empty());
     // Runs of at least two reads, as many as eight runs at once ask for, run last first, each on
     // one thread.
@@ -117,7 +120,7 @@ TEST_CASE("Reads aligned in runs of a few, in any order, are aligned as in one r
             task->run(1);
         }
     };
-    const Realigned batched = realign_reads(alleles, reads, params);
+    const Realigned batched = realign_reads(alleles, {reads.begin(), reads.end()}, params);
     REQUIRE(batched.error.empty());
     // Two alleles aligned to, each in three runs: no more, so that each has two reads.
     REQUIRE(runs == 6);
@@ -125,8 +128,9 @@ TEST_CASE("Reads aligned in runs of a few, in any order, are aligned as in one r
     for (size_t a = 0; a < alleles.size(); ++a) {
         REQUIRE(batched.by_allele[a].size() == whole.by_allele[a].size());
         // The time giraffe took over a read is all that differs.
-        for (const auto& [name, alignment] : whole.by_allele[a]) {
-            const Alignment& other = batched.by_allele[a].at(name);
+        for (const auto& [name, packed] : whole.by_allele[a]) {
+            const Alignment alignment = packed.unpack();
+            const Alignment other = batched.by_allele[a].at(name).unpack();
             REQUIRE(other.path().SerializeAsString() == alignment.path().SerializeAsString());
             REQUIRE(other.sequence() == alignment.sequence());
             REQUIRE(other.score() == alignment.score());
@@ -190,18 +194,44 @@ TEST_CASE("Reads are aligned to recorded alleles", "[.][allele_realign_cases]") 
         }
     }
     RealignParams params{.vg = vg};
-    const Realigned realigned = realign_reads(alleles, reads, params);
+    const Realigned realigned = realign_reads(alleles, {reads.begin(), reads.end()}, params);
     REQUIRE(realigned.error.empty());
     std::cerr << name << "\treads\t" << reads.size() << std::endl;
     for (size_t a = 0; a < alleles.size(); ++a) {
         std::cerr << name << "\tallele\t" << a << "\taligned\t" << realigned.by_allele[a].size()
                   << std::endl;
-        for (const auto& [read, alignment] : realigned.by_allele[a]) {
+        for (const auto& [read, packed] : realigned.by_allele[a]) {
+            const Alignment alignment = packed.unpack();
             const auto [matches, span] = matches_and_span(alignment);
             std::cout << a << "\t" << read << "\t" << alignment.mapping_quality() << "\t"
                       << matches << "\t" << span << "\t" << alignment.score() << std::endl;
         }
     }
+}
+
+TEST_CASE("A packed alignment is unpacked as it was, and shares its read's bases", "[allele_realign]") {
+    Alignment alignment;
+    alignment.set_name("read");
+    alignment.set_sequence("ACGTACGT");
+    alignment.set_quality(string("\x05\x06\x07\x08\x09\x0a\x0b\x0c", 8));
+    alignment.set_score(7);
+    alignment.set_mapping_quality(33);
+    Mapping* mapping = alignment.mutable_path()->add_mapping();
+    mapping->mutable_position()->set_node_id(3);
+    Edit* edit = mapping->add_edit();
+    edit->set_from_length(8);
+    edit->set_to_length(8);
+    const auto bases = make_shared<const ReadBases>(ReadBases{alignment.sequence(), alignment.quality()});
+    const PackedAlignment packed(alignment, bases);
+    REQUIRE(bases.use_count() == 2);
+    REQUIRE(packed.score() == 7);
+    REQUIRE(packed.aligned());
+    REQUIRE(packed.unpack().SerializeAsString() == alignment.SerializeAsString());
+    // Given bases that are not the alignment's, it keeps its own.
+    const PackedAlignment apart(alignment, make_shared<const ReadBases>(ReadBases{"ACGT", ""}));
+    REQUIRE(apart.unpack().SerializeAsString() == alignment.SerializeAsString());
+    alignment.clear_path();
+    REQUIRE(!PackedAlignment(alignment).aligned());
 }
 
 TEST_CASE("Reads speak against a pair of alleles that lacks one strand's", "[allele_realign]") {
