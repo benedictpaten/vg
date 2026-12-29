@@ -141,6 +141,13 @@ private:
     /// step begins, as (index in the walk, oriented input node), in order.
     vector<vector<pair<size_t, gbwt::node_type>>> step_begins;
 
+    /// The steps between the two sides of each cut of a walk: the allele's bases go on there, and only
+    /// its phase does not, so the graph keeps the edge.
+    vector<pair<gbwt::node_type, gbwt::node_type>> cut_edges;
+
+    /// The input nodes that the called paths enter, by node ID less the least one.
+    vector<bool> entered;
+
     /// Return the length of an input node.
     size_t length_of_bound(gbwt::node_type bound) const;
 

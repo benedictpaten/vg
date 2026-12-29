@@ -1500,11 +1500,12 @@ void MultiPassCaller::collect_phase_breaks() {
     if (!emit_phasing) {
         return;
     }
-    // The top-level sites of each contig in order, for the phase set that each cut site's last piece
-    // is of.
+    // The heterozygous top-level sites of each contig in order, for the phase set that each cut site's
+    // last piece is of. A homozygous site after the cut is in the phase set of what is before it, as
+    // a new one starts at a site that has a phase.
     map<string, vector<pair<size_t, size_t>>> places;
     for (const LinkageCollector::PhaseCall& call : phase_table.calls()) {
-        if (call.level == 0) {
+        if (call.level == 0 && call.ploidy == 2 && call.trav_first != call.trav_second && !call.order_arbitrary) {
             places[call.contig].emplace_back(call.position, call.phase_set);
         }
     }

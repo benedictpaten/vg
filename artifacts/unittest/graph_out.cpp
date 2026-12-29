@@ -281,6 +281,20 @@ TEST_CASE("The GFA has every input path and each called path as a walk of the ca
                          "W\tREF\t0\tchr1\t0\t14\t>1>2>3\n"
                          "W\tHG002.vgcall\t2\tchr1\t5678\t5692\t>1>4>3\n");
 
+    SECTION("Cut inside a site, the walks are two and the rest is the same") {
+        vector<CalledPath> cut{paths[0]};
+        OutputGraph pieces(graph, cut, false);
+        const vector<OutputGraph::WalkCut> cuts{{"chr1", 1, gbwt::Node::encode(1, false), gbwt::Node::encode(3, false),
+                                                 2, {2}, {1235}, {5679}}};
+        REQUIRE(pieces.cut_walks(cut, cuts) == 0);
+        stringstream written;
+        pieces.write_gfa(written, index, cut, "HG002.vgcall");
+        const string whole = gfa.str();
+        REQUIRE(written.str() == whole.substr(0, whole.find("W\tHG002"))
+                                 + "W\tHG002.vgcall\t2\tchr1\t5678\t5688\t>1>4\n"
+                                   "W\tHG002.vgcall\t2\tchr1\t5679\t5683\t>3\n");
+    }
+
     SECTION("In the split form, each edge is written once") {
         // The fifth base of node 1 becomes T: node 1 is cut into 4 ACGT, 5 A and 6 CGT, and 7 T
         // is new. The path's edges 6-2 and 2-3 are the input graph's, on the pieces.

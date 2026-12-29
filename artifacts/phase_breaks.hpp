@@ -61,7 +61,7 @@ struct CutSite {
     array<vector<pair<size_t, size_t>>, 2> stretches;
     array<vector<size_t>, 2> cuts;
     /// The `PS` of the piece before the first cut and of that after each cut. The first is the site's
-    /// and the last is that of the site after it, which it is phased with. Those between are of no
+    /// and the last is that of the heterozygous site after it, which it is phased with. Those between are of no
     /// other site.
     vector<size_t> phase_sets;
     /// A name for the piece after each cut that no phase block of the contig has.
@@ -71,7 +71,7 @@ struct CutSite {
 /**
  * Return a site's strands cut at `pair.breaks`, where they have the bases `strands`, or nothing where
  * there is no break or they are not the pair. `phase_set` is the site's `PS`, `next` that of the
- * contig's next site or nothing where there is none, and `position` the site's: the pieces between
+ * contig's next heterozygous site or nothing where there is none, and `position` the site's: the pieces between
  * take the numbers after it, which are of bases inside the site.
  */
 optional<CutSite> cut_site(const PairBreaks& pair, const array<optional<string>, 2>& strands, size_t phase_set,
