@@ -6,6 +6,7 @@
  * run as another program on a graph of the allele alone.
  */
 
+#include <array>
 #include <cstddef>
 #include <functional>
 #include <ostream>
@@ -14,6 +15,8 @@
 #include <vector>
 
 #include <vg/vg.pb.h>
+
+#include "materialized_site.hpp"
 
 namespace vg::multipass {
 
@@ -89,6 +92,46 @@ void write_read(ostream& out, const string& name, const string& sequence, const 
  */
 Realigned realign_reads(const vector<string>& alleles, const vector<Alignment>& reads,
                         const RealignParams& params);
+
+/// What the reads of a site say of a pair of alleles, one for each strand (`pair_fit`).
+struct PairFit {
+    /// The most places in any `UNEXPLAINED_WINDOW` bases of either allele at which its reads agree
+    /// on a base that it does not have.
+    size_t unexplained = 0;
+    /// The bases of the alleles that no read runs through, with `THROUGH_MARGIN` bases on either
+    /// side.
+    size_t unspanned = 0;
+    /// The sum over the reads of the score of each one's better alignment, 0 for one with none.
+    int64_t score = 0;
+};
+
+/**
+ * Return what the reads say of a pair of alleles.
+ *
+ * Where the strands of a site have the alleles that they should, each read is like one of them. A
+ * read is an allele's where it fits it as well as it fits the other or better. Where both have the
+ * allele of one strand, the reads of the other strand are both's, and agree on each base that it
+ * alone has. A place is unexplained where `UNEXPLAINED_READS` or more of the allele's reads, and
+ * `UNEXPLAINED_SHARE` or more of those across it, have one base in place of the allele's. Where
+ * bases are joined that are not next to each other in the sample, no read runs through the join.
+ *
+ * @param by_allele Each strand's reads aligned to its allele with flanks.
+ * @param counted Return whether a read of this name is the site's own. One of another copy of the
+ * site's sequence is not like either allele.
+ */
+PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
+                 const function<bool(const string&)>& counted);
+
+/// See `PairFit` and `pair_fit`.
+constexpr size_t UNEXPLAINED_WINDOW = 50'000;
+constexpr size_t UNEXPLAINED_READS = 4;
+constexpr double UNEXPLAINED_SHARE = 0.3;
+constexpr size_t THROUGH_MARGIN = 2'000;
+
+/// The least mapping quality of a read that counts at a place, and the least share of a read's bases
+/// aligned for it to count at a place or run through a base.
+constexpr int32_t UNEXPLAINED_MAPQ = 20;
+constexpr double UNEXPLAINED_ALIGNED = 0.8;
 
 }
 

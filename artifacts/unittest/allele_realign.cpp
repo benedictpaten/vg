@@ -9,6 +9,7 @@
 #include <sstream>
 
 #include "../../src/unittest/catch.hpp"
+#include "../../src/utility.hpp"
 #include "../allele_realign.hpp"
 
 namespace vg {
@@ -201,6 +202,101 @@ TEST_CASE("Reads are aligned to recorded alleles", "[.][allele_realign_cases]") 
                       << matches << "\t" << span << "\t" << alignment.score() << std::endl;
         }
     }
+}
+
+TEST_CASE("Reads speak against a pair of alleles that lacks one strand's", "[allele_realign]") {
+    // Two strands with 20 differences in 40 kb, and 10 reads of 10 kb from each, the even ones
+    // aligned backwards.
+    std::mt19937 generator(11);
+    string first;
+    for (size_t i = 0; i < 40'000; ++i) {
+        first += "ACGT"[generator() % 4];
+    }
+    string second = first;
+    for (size_t at = 1'000; at < second.size(); at += 2'000) {
+        second[at] = second[at] == 'A' ? 'C' : 'A';
+    }
+    const array<string, 2> strands{first, second};
+    auto aligned = [&](const string& allele, const string& read, size_t from, bool backwards) {
+        Alignment alignment;
+        alignment.set_sequence(backwards ? reverse_complement(read) : read);
+        alignment.set_mapping_quality(60);
+        int score = 0;
+        vector<Mapping> mappings;
+        for (size_t at = from; at < from + read.size();) {
+            const size_t node = at / RealignedReads::node_length;
+            const size_t begins = node * RealignedReads::node_length;
+            const size_t ends = std::min(begins + RealignedReads::node_length, allele.size());
+            const size_t to = std::min(ends, from + read.size());
+            Mapping mapping;
+            mapping.mutable_position()->set_node_id((nid_t)node + 1);
+            mapping.mutable_position()->set_is_reverse(backwards);
+            mapping.mutable_position()->set_offset((int64_t)(backwards ? ends - to : at - begins));
+            vector<Edit> edits;
+            for (; at < to; ++at) {
+                Edit edit;
+                edit.set_from_length(1);
+                edit.set_to_length(1);
+                const char base = read[at - from];
+                if (base != allele[at]) {
+                    edit.set_sequence(string(1, backwards ? reverse_complement(base) : base));
+                }
+                score += base == allele[at] ? 1 : -4;
+                edits.push_back(edit);
+            }
+            if (backwards) {
+                std::ranges::reverse(edits);
+            }
+            for (const Edit& edit : edits) {
+                *mapping.add_edit() = edit;
+            }
+            mappings.push_back(mapping);
+        }
+        if (backwards) {
+            std::ranges::reverse(mappings);
+        }
+        for (const Mapping& mapping : mappings) {
+            *alignment.mutable_path()->add_mapping() = mapping;
+        }
+        alignment.set_score(score);
+        return alignment;
+    };
+    auto fit = [&](const array<string, 2>& alleles, size_t from, size_t to, const string& leave_out) {
+        array<RealignedReads, 2> reads;
+        for (int a = 0; a < 2; ++a) {
+            reads[a].length = alleles[a].size();
+            reads[a].site_from = from;
+            reads[a].site_to = to;
+            for (size_t k = 0; k < 20; ++k) {
+                const string name = std::to_string(k % 2) + "." + std::to_string(k);
+                const size_t at = (k / 2) * 2'000;
+                reads[a].by_read.emplace(name, aligned(alleles[a], strands[k % 2].substr(at, 10'000), at,
+                                                       k % 4 < 2));
+            }
+        }
+        return pair_fit({&reads[0], &reads[1]}, [&](const string& name) {
+            return leave_out.empty() || !name.starts_with(leave_out);
+        });
+    };
+    auto places = [&](const array<string, 2>& alleles, size_t from, size_t to, const string& leave_out) {
+        return fit(alleles, from, to, leave_out).unexplained;
+    };
+    REQUIRE(places(strands, 0, 40'000, "") == 0);
+    REQUIRE(places({second, first}, 0, 40'000, "") == 0);
+    // Four reads of a strand or more are across the differences from 7 kb to 21 kb.
+    REQUIRE(places({first, first}, 0, 40'000, "") == 8);
+    REQUIRE(places({second, second}, 0, 40'000, "") == 8);
+    REQUIRE(places({first, first}, 12'000, 16'000, "") == 2);
+    // Reads of another copy are not counted, and what they are like is not looked for.
+    REQUIRE(places({first, first}, 0, 40'000, "1.") == 0);
+    // Each of the 20 reads fits its own strand's allele at every base, and five differences or fewer
+    // where that is not there.
+    REQUIRE(fit(strands, 0, 40'000, "").score == 20 * 10'000);
+    REQUIRE(fit({first, first}, 0, 40'000, "").score == 20 * 10'000 - 10 * 5 * 5);
+    // The last read ends at 28 kb.
+    REQUIRE(fit(strands, 2'000, 26'000, "").unspanned == 0);
+    REQUIRE(fit(strands, 2'000, 27'000, "").unspanned == 2 * 1'000);
+    REQUIRE(fit(strands, 2'000, 40'000, "").unspanned == 2 * 12'000);
 }
 
 }

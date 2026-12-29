@@ -70,9 +70,15 @@ static constexpr int finish_threads = 16;
 /// reads, and no fewer than `assembler_threads`.
 static constexpr size_t realign_batch = 300;
 static constexpr int realign_threads = 8;
-/// Where more than this share of an assembly is in neither path through its contig graph, the
-/// scaffolder's alleles are made too, and the ones with more assembled bases are used.
+/// The share of an assembly that may be in neither path through its contig graph without the
+/// scaffolder's alleles being made too, for the reads to choose from.
 static constexpr double most_unused = 0.5;
+
+/// The most places at which the reads may agree on what neither of the paths' alleles has
+/// (`PairFit::unexplained`) without the same. Right pairs have 3 or fewer nearly everywhere, from
+/// what the assembler gets wrong. A stretch with one haplotype twice has one at each difference
+/// between the haplotypes.
+static constexpr size_t most_unexplained = 10;
 
 struct AssemblyProposer::StrandWalks {
     /// The top-level site a walk enters at each node, as the node is read on entering, and
@@ -3025,6 +3031,7 @@ struct AssemblyProposer::Scaffolding {
     /// Where traced, what was counted of it and which of the marks is its own, to take back where
     /// its alleles are not used.
     bool one_path = false;
+    double unused = 0;
     RunLengthCounts run_lengths;
     optional<size_t> mark;
     /// Its sides whose candidate list stops at the bound of another site or run the proposer
@@ -3094,26 +3101,45 @@ AssemblyProposer::Scaffolding AssemblyProposer::scaffold(const Parts& parts,
     return done;
 }
 
+/// What `AssemblyProposer::propose_strands` counts of the strands' alleles.
+static constexpr array<size_t AssemblyCounts::*, 8> STRAND_COUNTS{
+    &AssemblyCounts::alleles, &AssemblyCounts::kept, &AssemblyCounts::dropped,
+    &AssemblyCounts::refused, &AssemblyCounts::realign_failed, &AssemblyCounts::abut_joins,
+    &AssemblyCounts::fill_joins, &AssemblyCounts::fill_bases};
+
+/// Return those of `counts`.
+static array<size_t, 8> strand_counts(const AssemblyCounts& counts) {
+    array<size_t, 8> values;
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = counts.*STRAND_COUNTS[i];
+    }
+    return values;
+}
+
+/// Set those of `counts` to `values`.
+static void set_strand_counts(AssemblyCounts& counts, const array<size_t, 8>& values) {
+    for (size_t i = 0; i < values.size(); ++i) {
+        counts.*STRAND_COUNTS[i] = values[i];
+    }
+}
+
 optional<SpanRefusal> AssemblyProposer::file_run(
         const Parts& parts, Unit& unit, const Span& span, const ScaffoldResult& built,
         vector<SiteProposals>& proposed, const function<void(SiteProposals&)>& build,
         AssemblyCounts& counts, ostream& report,
-        const RealignRunner& run_tasks, bool* refused) const {
+        const RealignRunner& run_tasks, bool* refused, PathCheck* check) const {
     const PathPositionHandleGraph& graph = *parts.graph;
     const StagedSite& first = *span.sites.front();
     SiteProposals run{.run = span.run, .edits_between = span.edits_between};
     // A run is counted by what it files: its strands, their joins and their alleles only where
     // its site is filed.
-    const array<size_t, 8> strands_before{counts.alleles, counts.kept, counts.dropped,
-                                          counts.refused, counts.realign_failed,
-                                          counts.abut_joins, counts.fill_joins,
-                                          counts.fill_bases};
+    const array<size_t, 8> strands_before = strand_counts(counts);
     const size_t alleles_before = unit.alleles.size();
     run.proposals = propose_strands(
         parts, unit.name, span.label, first.record_key, span.sites,
         parts.sites->get_site_start(first.net),
         parts.sites->get_site_end(span.sites.back()->net), span.windows, built.alleles, counts,
-        unit.alleles, report, run_tasks, nullptr, &run.refused);
+        unit.alleles, report, run_tasks, nullptr, &run.refused, check);
     if (refused != nullptr) {
         *refused = run.refused[0] || run.refused[1];
     }
@@ -3151,14 +3177,7 @@ optional<SpanRefusal> AssemblyProposer::file_run(
         proposed.push_back(std::move(run));
         return std::nullopt;
     }
-    counts.alleles = strands_before[0];
-    counts.kept = strands_before[1];
-    counts.dropped = strands_before[2];
-    counts.refused = strands_before[3];
-    counts.realign_failed = strands_before[4];
-    counts.abut_joins = strands_before[5];
-    counts.fill_joins = strands_before[6];
-    counts.fill_bases = strands_before[7];
+    set_strand_counts(counts, strands_before);
     unit.alleles.resize(alleles_before);
     return why;
 }
@@ -3575,27 +3594,6 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
             paths.declined = "not_aligned";
         }
     }
-    // Where the graph has gaps that paths do not cross, contigs placed by the flanks and what is
-    // called may hold more, on both strands. What is filled in is no evidence.
-    optional<Scaffolding> placed;
-    if (paths.declined.empty() && paths.unused > most_unused) {
-        placed = scaffold(parts, selected, contigs, label, members, windows);
-        size_t by_scaffolder = 0, by_paths = 0;
-        bool both = true;
-        for (int strand = 0; strand < 2; ++strand) {
-            const optional<ScaffoldedAllele>& allele = placed->result.alleles[strand];
-            both = both && allele && allele->contig_bases > 0;
-            by_scaffolder += allele ? allele->contig_bases : 0;
-            by_paths += paths.alleles[strand]->contig_bases;
-        }
-        const bool more = both && by_scaffolder > by_paths;
-        report << "[vg call] assembly: contig graph at " << label << (more ? " left to" : " taken over")
-               << " the scaffolder: " << by_scaffolder << " assembled bases against " << by_paths
-               << (both ? "" : ", not on both strands") << endl;
-        if (more) {
-            paths.declined = "less_assembled";
-        }
-    }
     const bool taken = paths.declined.empty();
     if (taken && options.homopolymer_min_run > 0) {
         // The assembler's reads miscount long runs, and nothing after this corrects them.
@@ -3641,12 +3639,13 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
     mark(parts, *selected.top_level[members.front()], *selected.top_level[members.back()],
          MarkKind::unit_path, detail.str(), counts);
     if (!taken) {
-        return placed ? std::move(*placed) : scaffold(parts, selected, contigs, label, members, windows);
+        return scaffold(parts, selected, contigs, label, members, windows);
     }
     Scaffolding traced{.label = label, .members = members, .windows = &windows};
     traced.result.alleles = std::move(paths.alleles);
     traced.traced = true;
     traced.one_path = paths.one_path;
+    traced.unused = paths.unused;
     traced.run_lengths = lengths;
     if (counts.unused.size() > marks) {
         traced.mark = marks;
@@ -3759,10 +3758,16 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
                          unit.windows[position(span.run.members.back())], windows, proposed, build,
                          counts, report, run_tasks);
             bool refused = false;
+            PathCheck check{.scaffolded = [&]() {
+                return scaffold(parts, selected, contigs, span.label, span.run.members, span.windows)
+                    .result.alleles;
+            }, .unused = across->unused};
             why = grown ? nullopt
                         : file_run(parts, unit, span, across->result, proposed, build, counts,
-                                   report, run_tasks, &refused);
-            if (!left_to_scaffolder(*across, why == SpanRefusal::not_made, "not_made")
+                                   report, run_tasks, &refused,
+                                   across->traced ? &check : nullptr);
+            if (!left_to_scaffolder(*across, check.worse, "worse")
+                && !left_to_scaffolder(*across, why == SpanRefusal::not_made, "not_made")
                 && !left_to_scaffolder(*across, why == SpanRefusal::none_kept && refused
                                                     && !unit.repeat, "refused")) {
                 break;
@@ -3813,13 +3818,22 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
         }
         string why_none;
         array<bool, 2> refused{false, false};
+        const array<size_t, 8> strands_before = strand_counts(counts);
+        const size_t alleles_before = unit.alleles.size();
+        PathCheck check{.scaffolded = [&]() {
+            return scaffold(parts, selected, site_contigs[k], done[k].label, done[k].members,
+                            unit.windows[k]).result.alleles;
+        }, .unused = done[k].unused};
         vector<AlleleProposal> proposals = propose_strands(
             parts, unit.name, site.id, site.record_key, {&site},
             parts.sites->get_site_start(site.net), parts.sites->get_site_end(site.net),
             unit.windows[k], done[k].result.alleles, counts, unit.alleles, report, run_tasks,
-            &why_none, &refused);
+            &why_none, &refused, done[k].traced ? &check : nullptr);
         if (proposals.empty()
-            && left_to_scaffolder(done[k], (refused[0] || refused[1]) && !unit.repeat, "refused")) {
+            && (left_to_scaffolder(done[k], check.worse, "worse")
+                || left_to_scaffolder(done[k], (refused[0] || refused[1]) && !unit.repeat, "refused"))) {
+            set_strand_counts(counts, strands_before);
+            unit.alleles.resize(alleles_before);
             done[k] = scaffold(parts, selected, site_contigs[k], done[k].label, done[k].members,
                                unit.windows[k]);
             --k;
@@ -3916,7 +3930,8 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
         const array<optional<Window>, 2>& both,
         const array<optional<ScaffoldedAllele>, 2>& scaffolded, AssemblyCounts& counts,
         vector<ScaffoldedAllele>& offered, ostream& report,
-        const RealignRunner& run_tasks, string* why_none, array<bool, 2>* refused) const {
+        const RealignRunner& run_tasks, string* why_none, array<bool, 2>* refused,
+        PathCheck* check) const {
     const PathPositionHandleGraph& graph = *parts.graph;
     vector<AlleleProposal> proposals;
     if (refused != nullptr) {
@@ -4013,13 +4028,70 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                                            .edits = std::move(placements[strand]->edits)});
     }
     if (!proposals.empty() && !options.no_realign) {
-        realign(parts, both, region_of(parts, scored, both), proposals, counts, run_tasks);
+        const vector<Alignment> region = region_of(parts, scored, both);
+        realign(parts, both, region, proposals, counts, run_tasks);
+        if (!proposals.empty() && check != nullptr) {
+            const unordered_set<string> own = own_reads(graph, scored, both, region);
+            auto fit_of = [&](const array<shared_ptr<const RealignedReads>, 2>& reads) {
+                return pair_fit({reads[0].get(), reads[1].get()},
+                                [&](const string& name) { return own.contains(name); });
+            };
+            // A strand with no proposal has its called allele.
+            array<shared_ptr<const RealignedReads>, 2> by_paths;
+            for (const AlleleProposal& proposal : proposals) {
+                by_paths[proposal.strand] = proposal.realigned;
+            }
+            bool aligned = true;
+            for (int strand = 0; strand < 2 && aligned; ++strand) {
+                if (!by_paths[strand] && both[strand]) {
+                    const vector<shared_ptr<RealignedReads>> called = realigned_to(
+                        both, region, {{strand, called_bases(both[strand]->steps)}}, run_tasks);
+                    if (!called.empty()) {
+                        by_paths[strand] = called.front();
+                    }
+                }
+                aligned = by_paths[strand] != nullptr;
+            }
+            if (aligned) {
+                const PairFit fit = fit_of(by_paths);
+                std::ostringstream line;
+                line << "[vg call] assembly unit " << unit_name << " site " << label << ": the reads"
+                     << " agree on what neither path's allele has at " << fit.unexplained
+                     << " places in " << UNEXPLAINED_WINDOW << " bases, " << fit.unspanned
+                     << " bases no read runs through";
+                if (fit.unexplained > most_unexplained || fit.unspanned > 0
+                    || check->unused > most_unused) {
+                    const array<optional<ScaffoldedAllele>, 2> others = check->scaffolded();
+                    vector<pair<int, string>> alleles;
+                    for (int strand = 0; strand < 2; ++strand) {
+                        alleles.emplace_back(strand, others[strand] && others[strand]->contig_bases > 0
+                                                         ? others[strand]->bases
+                                                         : called_bases(both[strand]->steps));
+                    }
+                    const vector<shared_ptr<RealignedReads>> reads = realigned_to(both, region, alleles,
+                                                                                  run_tasks);
+                    if (reads.size() == 2) {
+                        const PairFit other = fit_of({reads[0], reads[1]});
+                        check->worse = other.score > fit.score;
+                        line << "; score " << fit.score << " against the scaffolder's " << other.score
+                             << ", which has " << other.unexplained << " places and "
+                             << other.unspanned << " bases, so "
+                             << (check->worse ? "left to it" : "taken");
+                    }
+                }
+                report << line.str() << endl;
+            }
+            if (check->worse) {
+                proposals.clear();
+            }
+        }
     }
     if (proposals.empty() && why_none != nullptr) {
         // The words of the proposer's report: no strand placed, none kept, or the reads not
         // aligned to those kept.
         const bool placed = placements[0] || placements[1];
-        *why_none = !placed ? "refused" : !kept[0] && !kept[1] ? "dropped" : "realign_failed";
+        *why_none = !placed ? "refused" : !kept[0] && !kept[1] ? "dropped"
+                    : check != nullptr && check->worse ? "worse" : "realign_failed";
     }
     return proposals;
 }
@@ -4039,18 +4111,52 @@ void AssemblyProposer::mark(const Parts& parts, const StagedSite& first, const S
     }
 }
 
-void AssemblyProposer::realign(const Parts& parts, const array<optional<Window>, 2>& windows,
-                               const vector<Alignment>& region,
-                               vector<AlleleProposal>& proposals, AssemblyCounts& counts,
-                               const RealignRunner& run_tasks) const {
+unordered_set<string> AssemblyProposer::own_reads(const HandleGraph& graph,
+                                                  const vector<const StagedSite*>& scored,
+                                                  const array<optional<Window>, 2>& windows,
+                                                  const vector<Alignment>& region) {
+    unordered_set<nid_t> nodes;
+    auto add = [&](const auto& walk) {
+        for (const handle_t& node : walk) {
+            nodes.insert(graph.get_id(node));
+        }
+    };
+    for (const StagedSite* site : scored) {
+        for (const Traversal& walk : site->alleles.walks) {
+            add(walk);
+        }
+    }
+    for (const optional<Window>& window : windows) {
+        if (window) {
+            add(window->walk);
+        }
+    }
+    unordered_set<string> own;
+    for (const Alignment& read : region) {
+        size_t on = 0, all = 0;
+        for (const Mapping& mapping : read.path().mapping()) {
+            const size_t bases = mapping_from_length(mapping);
+            all += bases;
+            on += nodes.contains(mapping.position().node_id()) ? bases : 0;
+        }
+        if (2 * on > all) {
+            own.insert(read.name());
+        }
+    }
+    return own;
+}
+
+vector<shared_ptr<RealignedReads>> AssemblyProposer::realigned_to(
+        const array<optional<Window>, 2>& windows, const vector<Alignment>& region,
+        const vector<pair<int, string>>& alleles, const RealignRunner& run_tasks) const {
     vector<string> targets;
     vector<shared_ptr<RealignedReads>> realigned;
-    for (auto proposal = proposals.begin(); proposal != proposals.end(); ++proposal) {
-        const Window& window = *windows[proposal->strand];
+    for (const auto& [strand, allele] : alleles) {
+        const Window& window = *windows[strand];
         auto reads = make_shared<RealignedReads>();
         reads->site_from = window.before.size() - window.start_bound;
-        reads->site_to = window.before.size() + proposal->allele.size() + window.end_bound;
-        targets.push_back(window.before + proposal->allele + window.after);
+        reads->site_to = window.before.size() + allele.size() + window.end_bound;
+        targets.push_back(window.before + allele + window.after);
         reads->length = targets.back().size();
         realigned.push_back(std::move(reads));
     }
@@ -4064,6 +4170,25 @@ void AssemblyProposer::realign(const Parts& parts, const array<optional<Window>,
                          .preset = options.hifi ? "hifi" : "r10"};
     Realigned aligned = realign_reads(targets, region, params);
     if (!aligned.error.empty()) {
+        return {};
+    }
+    for (size_t k = 0; k < realigned.size(); ++k) {
+        realigned[k]->by_read = std::move(aligned.by_allele[k]);
+    }
+    return realigned;
+}
+
+void AssemblyProposer::realign(const Parts& parts, const array<optional<Window>, 2>& windows,
+                               const vector<Alignment>& region,
+                               vector<AlleleProposal>& proposals, AssemblyCounts& counts,
+                               const RealignRunner& run_tasks) const {
+    vector<pair<int, string>> alleles;
+    for (const AlleleProposal& proposal : proposals) {
+        alleles.emplace_back(proposal.strand, proposal.allele);
+    }
+    const vector<shared_ptr<RealignedReads>> realigned = realigned_to(windows, region, alleles,
+                                                                      run_tasks);
+    if (realigned.size() != proposals.size()) {
         // Without the reads aligned to them, the new alleles cannot be scored as the design
         // asks, so the site keeps none.
         ++counts.realign_failed;
@@ -4071,8 +4196,7 @@ void AssemblyProposer::realign(const Parts& parts, const array<optional<Window>,
         return;
     }
     for (size_t k = 0; k < realigned.size(); ++k) {
-        realigned[k]->by_read = std::move(aligned.by_allele[k]);
-        proposals[k].realigned = std::move(realigned[k]);
+        proposals[k].realigned = realigned[k];
     }
 }
 

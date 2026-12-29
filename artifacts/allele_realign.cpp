@@ -5,7 +5,9 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <numeric>
 #include <thread>
+#include <unordered_map>
 
 #include <vg/io/stream.hpp>
 
@@ -281,6 +283,103 @@ Realigned realign_reads(const vector<string>& alleles, const vector<Alignment>& 
         }
     }
     return out;
+}
+
+PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
+                 const function<bool(const string&)>& counted) {
+    PairFit fit;
+    for (int strand = 0; strand < 2; ++strand) {
+        const RealignedReads& own = *by_allele[strand];
+        const RealignedReads& other = *by_allele[1 - strand];
+        // The reads across each base, as steps up and down, and those with each other base at it, by
+        // the base's place and code.
+        vector<int32_t> across(own.length + 1, 0);
+        unordered_map<size_t, uint32_t> unlike;
+        // The reads that run through each base, in the same way.
+        vector<int32_t> through(own.length + 1, 0);
+        for (const auto& [name, read] : own.by_read) {
+            if (read.path().mapping_size() == 0 || !counted(name)) {
+                continue;
+            }
+            const auto there = other.by_read.find(name);
+            const int64_t elsewhere = there == other.by_read.end()
+                                              || there->second.path().mapping_size() == 0
+                                          ? 0 : there->second.score();
+            if (elsewhere > read.score()) {
+                continue;
+            }
+            // A read that fits both alike is counted once.
+            fit.score += elsewhere == read.score() && strand == 1 ? 0 : read.score();
+            size_t aligned = 0;
+            for (const Mapping& mapping : read.path().mapping()) {
+                for (const Edit& edit : mapping.edit()) {
+                    aligned += std::min(edit.from_length(), edit.to_length());
+                }
+            }
+            if ((double)aligned < UNEXPLAINED_ALIGNED * (double)read.sequence().size()) {
+                continue;
+            }
+            const bool placed = read.mapping_quality() >= UNEXPLAINED_MAPQ;
+            size_t first = own.length, last = 0;
+            for (const Mapping& mapping : read.path().mapping()) {
+                const Position& position = mapping.position();
+                const size_t begins = (size_t)(position.node_id() - 1) * RealignedReads::node_length;
+                const size_t ends = std::min(begins + RealignedReads::node_length, own.length);
+                size_t offset = position.offset();
+                for (const Edit& edit : mapping.edit()) {
+                    const size_t from = edit.from_length();
+                    if (from == 0) {
+                        continue;
+                    }
+                    // The allele's bases [at, at + from), forwards.
+                    const size_t at = position.is_reverse() ? ends - offset - from : begins + offset;
+                    first = std::min(first, at);
+                    last = std::max(last, at + from);
+                    if (placed && edit.to_length() == edit.from_length()) {
+                        for (size_t i = 0; i < edit.sequence().size(); ++i) {
+                            const char base = position.is_reverse()
+                                                  ? reverse_complement(edit.sequence()[i]) : edit.sequence()[i];
+                            const size_t code = string("ACGT").find(base);
+                            if (code != string::npos) {
+                                ++unlike[4 * (position.is_reverse() ? at + from - 1 - i : at + i) + code];
+                            }
+                        }
+                    }
+                    offset += from;
+                }
+            }
+            if (placed && first < last) {
+                ++across[first];
+                --across[last];
+            }
+            if (last > first + 2 * THROUGH_MARGIN) {
+                ++through[first + THROUGH_MARGIN];
+                --through[last - THROUGH_MARGIN];
+            }
+        }
+        std::partial_sum(across.begin(), across.end(), across.begin());
+        std::partial_sum(through.begin(), through.end(), through.begin());
+        for (size_t at = std::max(own.site_from, THROUGH_MARGIN);
+             at < own.site_to && at + THROUGH_MARGIN < own.length; ++at) {
+            fit.unspanned += through[at] == 0;
+        }
+        vector<size_t> places;
+        for (const auto& [place, reads] : unlike) {
+            const size_t at = place / 4;
+            if (at >= own.site_from && at < own.site_to && reads >= UNEXPLAINED_READS
+                && (double)reads >= UNEXPLAINED_SHARE * (double)across[at]) {
+                places.push_back(at);
+            }
+        }
+        std::ranges::sort(places);
+        for (size_t first = 0, past = 0; first < places.size(); ++first) {
+            while (past < places.size() && places[past] < places[first] + UNEXPLAINED_WINDOW) {
+                ++past;
+            }
+            fit.unexplained = std::max(fit.unexplained, past - first);
+        }
+    }
+    return fit;
 }
 
 }

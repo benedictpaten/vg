@@ -316,7 +316,7 @@ struct AssemblyCounts {
     /// Sites and runs whose alleles are paths through the contig graph (`trace_unit`), and those
     /// left to the scaffolder, by why: `strands_apart` (each strand's reads assembled apart),
     /// `one_strand` (a strand does not cross it), `not_aligned`, `UnitPaths::declined`, `refused`
-    /// (an allele could not be placed), `less_assembled` (the scaffolder's hold more of it) or `not_made` (nor the run's site made). And those of the
+    /// (an allele could not be placed), `worse` (the reads fit the scaffolder's better) or `not_made` (nor the run's site made). And those of the
     /// first whose strands both take one path.
     size_t traced = 0;
     size_t one_path = 0;
@@ -913,18 +913,32 @@ private:
                                                     vector<Scaffolding>& done,
                                                     AssemblyCounts& counts) const;
 
+    /// The check of the alleles of two paths through the contig graph against the reads. Reads that
+    /// agree on what neither allele has, a base no read runs through and a graph with much that the
+    /// paths do not take each say that the paths may be wrong. None says that they are: a
+    /// long satellite has the odd flaw. So where there is one, the scaffolder's alleles are made
+    /// too, and the paths' are the worse where the reads fit the scaffolder's better, in total.
+    struct PathCheck {
+        /// Return the scaffolder's alleles.
+        function<array<optional<ScaffoldedAllele>, 2>()> scaffolded;
+        /// The share of the graph that the paths do not take (`UnitPaths::unused`).
+        double unused = 0;
+        /// Whether the paths' alleles are worse.
+        bool worse = false;
+    };
+
     /// Propose the alleles `built` scaffolded for `span`, of `unit`, as one site across its run,
     /// made by `build`, and add its proposals to `proposed`, what it did to `counts` and its
     /// report lines to `report`. Return nothing where it is made, and otherwise why it is not,
     /// its strands left uncounted. Where `refused` is given, it is set to whether a strand's allele
-    /// could not be placed.
+    /// could not be placed. `check` is as `propose_strands` has it.
     optional<SpanRefusal> file_run(const Parts& parts, Unit& unit, const Span& span,
                                    const ScaffoldResult& built,
                                    vector<SiteProposals>& proposed,
                                    const function<void(SiteProposals&)>& build,
                                    AssemblyCounts& counts, ostream& report,
                                    const RealignRunner& run_tasks,
-                                   bool* refused = nullptr) const;
+                                   bool* refused = nullptr, PathCheck* check = nullptr) const;
 
     /// Where the scaffolder moved a bound of `done`, a site or run of `unit` whose first and last
     /// sites have the windows `head_windows` and `tail_windows` and whose sites have `windows`,
@@ -1025,7 +1039,8 @@ private:
     /// offered for proposal to `offered`.
     /// Where none is returned and `why_none` is given, it is set to why, as `AssemblyCounts::unused`
     /// names it. Where `refused` is given, it is set to the strands with a guide whose allele was
-    /// refused: it took no contig base, or could not be placed on the called walk.
+    /// refused: it took no contig base, or could not be placed on the called walk. Where
+    /// `check` is given, none is returned where it finds the alleles worse.
     vector<AlleleProposal> propose_strands(const Parts& parts, const string& unit_name,
                                            const string& label, size_t record_key,
                                            const vector<const StagedSite*>& scored,
@@ -1036,7 +1051,8 @@ private:
                                            vector<ScaffoldedAllele>& offered, ostream& report,
                                            const RealignRunner& run_tasks,
                                            string* why_none = nullptr,
-                                           array<bool, 2>* refused = nullptr) const;
+                                           array<bool, 2>* refused = nullptr,
+                                           PathCheck* check = nullptr) const;
 
     /// Add to `counts.unused` a mark of `kind` over the sites from `first` to `last`, with `reason`.
     void mark(const Parts& parts, const StagedSite& first, const StagedSite& last, MarkKind kind,
@@ -1049,6 +1065,19 @@ private:
     /// across them.
     vector<Alignment> region_of(const Parts& parts, const vector<const StagedSite*>& scored,
                                 const array<optional<Window>, 2>& windows) const;
+
+    /// The names of the reads of `region` that are the own of the sites `scored`, made one site:
+    /// most of the read's record is on the nodes of their walks and those of `windows`.
+    static unordered_set<string> own_reads(const HandleGraph& graph,
+                                           const vector<const StagedSite*>& scored,
+                                           const array<optional<Window>, 2>& windows,
+                                           const vector<Alignment>& region);
+
+    /// Return the reads of `region` aligned to each of `alleles`, a strand and its allele, with
+    /// flanks from `windows`, in runs of giraffe that `run_tasks` runs, or none where that fails.
+    vector<shared_ptr<RealignedReads>> realigned_to(
+        const array<optional<Window>, 2>& windows, const vector<Alignment>& region,
+        const vector<pair<int, string>>& alleles, const RealignRunner& run_tasks) const;
 
     /// Align `region`, the records of the reads of a site's region, to each of its proposals in
     /// `proposals` with flanks from `windows`, in runs of giraffe that `run_tasks` runs, and set
