@@ -71,8 +71,8 @@ TEST_CASE("The cheapest perfect matching is the cheapest of all", "[path_search]
 
 namespace {
 
-/// Return what each pair of paths takes, as how often it takes each step and then each fit, and what
-/// it costs.
+/// Return what each pair of paths of every unit takes, as how often they take each step and then each
+/// fit, and what it costs.
 map<vector<int>, double> every_pair(const PathProblem& problem) {
     map<vector<int>, double> pairs;
     set<vector<int>> seen;
@@ -101,6 +101,10 @@ map<vector<int>, double> every_pair(const PathProblem& problem) {
         }
     };
     auto start = [&](int strand, int stopped) {
+        if (strand == 2 * problem.units) {
+            finish();
+            return;
+        }
         for (size_t f = 0; f < problem.fits.size(); ++f) {
             const PathProblem::Fit& fit = problem.fits[f];
             if (fit.strand == strand && fit.side == 0) {
@@ -108,7 +112,7 @@ map<vector<int>, double> every_pair(const PathProblem& problem) {
             }
         }
     };
-    // `stopped` is the strand whose flank after the unit the first path stopped at.
+    // `stopped` is the strands whose flanks after the unit are stopped at already, as bits.
     go_on = [&](int strand, size_t at, int stopped) {
         vector<int> here = taken;
         here.insert(here.end(), {strand, (int)at, stopped});
@@ -117,9 +121,9 @@ map<vector<int>, double> every_pair(const PathProblem& problem) {
         }
         for (size_t f = 0; f < problem.fits.size(); ++f) {
             const PathProblem::Fit& fit = problem.fits[f];
-            if (fit.side == 1 && fit.unitig == at && fit.strand != stopped) {
+            if (fit.side == 1 && fit.unitig == at && fit.strand / 2 == strand / 2 && (stopped >> fit.strand & 1) == 0) {
                 ++taken[problem.steps.size() + f];
-                strand == 0 ? start(1, fit.strand) : finish();
+                start(strand + 1, stopped | 1 << fit.strand);
                 --taken[problem.steps.size() + f];
             }
         }
@@ -133,28 +137,65 @@ map<vector<int>, double> every_pair(const PathProblem& problem) {
             }
         }
     };
-    start(0, -1);
+    start(0, 0);
     return pairs;
 }
 
+/// Return whether each unit's share of `pair` can be two paths between the unit's own flanks and all
+/// the shares are the pair: each unitig's two ends are taken as often as each other by each, and what
+/// is taken is one with a flank.
+bool shared_out(const PathProblem& problem, const PathPair& pair) {
+    vector<int> all(problem.steps.size(), 0);
+    if (pair.of_unit.size() != (size_t)problem.units) {
+        return false;
+    }
+    for (int unit = 0; unit < problem.units; ++unit) {
+        PathProblem own{.left_out = vector<double>(problem.left_out.size(), 0.0),
+                        .most = vector<int>(problem.left_out.size(), 0)};
+        const vector<int>& uses = pair.of_unit[unit];
+        vector<int> taken;
+        for (size_t s = 0; s < uses.size(); ++s) {
+            all[s] += uses[s];
+            if (uses[s] > 0) {
+                own.steps.push_back(problem.steps[s]);
+                taken.push_back(uses[s]);
+                own.most[problem.steps[s].from / 2] = own.most[problem.steps[s].to / 2] = MOST_USES;
+            }
+        }
+        for (int strand = 2 * unit; strand < 2 * unit + 2; ++strand) {
+            for (const size_t f : pair.fits[strand]) {
+                const PathProblem::Fit& fit = problem.fits[f];
+                own.fits.push_back({fit.strand % 2, fit.side, fit.unitig, 0.0});
+                taken.push_back(1);
+                own.most[fit.unitig / 2] = MOST_USES;
+            }
+        }
+        if (!every_pair(own).contains(taken)) {
+            return false;
+        }
+    }
+    return all == pair.steps;
 }
 
-TEST_CASE("The cheapest two paths are the cheapest of all, and the margins what the others cost more",
+}
+
+TEST_CASE("The cheapest two paths of each unit are the cheapest of all, and the margins what the others cost more",
           "[path_search]") {
+    const int units = GENERATE(1, 2, 3);
     std::minstd_rand random(11);
     constexpr double margin = 3.5, near = 1e-4;
-    size_t wrong = 0, none = 0, stopped = 0, close = 0, rejoins = 0;
-    for (int round = 0; round < 3'000; ++round) {
-        PathProblem problem;
-        const size_t unitigs = 1 + random() % 4;
+    size_t wrong = 0, none = 0, stopped = 0, close = 0, rejoins = 0, not_shared = 0;
+    for (int round = 0; round < (units == 1 ? 3'000 : units == 2 ? 4'000 : 15'000); ++round) {
+        PathProblem problem{.units = units};
+        const size_t unitigs = (size_t)units + random() % (units == 1 ? 4 : 3);
         for (size_t u = 0; u < unitigs; ++u) {
             problem.left_out.push_back((double)(random() % 12));
             problem.most.push_back(random() % 8 != 0 ? MOST_USES : 1);
         }
-        for (size_t s = random() % (3 * unitigs + 1); s > 0; --s) {
+        for (size_t s = random() % ((units == 1 ? 3 : 8 - units) * unitigs + 1); s > 0; --s) {
             problem.steps.push_back({random() % (2 * unitigs), random() % (2 * unitigs), (double)(random() % 9)});
         }
-        for (int f = 0; f < 4; ++f) {
+        for (int f = 0; f < 4 * units; ++f) {
             for (size_t some = 1 + random() % 2; some > 0; --some) {
                 problem.fits.push_back({f / 2, f % 2, random() % (2 * unitigs), (double)(random() % 9)});
             }
@@ -177,6 +218,7 @@ TEST_CASE("The cheapest two paths are the cheapest of all, and the margins what 
         // With little to go on it says so, and what it says is so.
         for (const double budget : {0.0, 1e3, 1e18}) {
             const PathAnswer answer = cheapest_paths(problem, margin, budget);
+            not_shared += answer.best && units > 1 && !shared_out(problem, *answer.best);
             stopped += !answer.proved;
             wrong += answer.least > least + near || (budget > 1e6 && !(answer.proved && answer.margins_proved));
             if (answer.best) {
@@ -239,12 +281,23 @@ TEST_CASE("The cheapest two paths are the cheapest of all, and the margins what 
             wrong += other && (!pairs.contains(taken_by(*other)) || times_of(taken_by(*other)) != times
                                || taken_by(*other)[j] >= best[j]);
             rejoins += other.has_value();
+            not_shared += other && units > 1 && !shared_out(problem, *other);
+        }
+        for (size_t u = 0; u < unitigs; ++u) {
+            for (const auto& [other, dearer] : {pair(&answer.with_fewer[u], answer.fewer[u]),
+                                                pair(&answer.with_more[u], answer.more[u])}) {
+                wrong += !same(*other ? (*other)->cost - least : never, dearer);
+                not_shared += *other && units > 1 && !shared_out(problem, **other);
+            }
         }
         close += std::isfinite(std::ranges::min(without));
     }
     REQUIRE(wrong == 0);
+    REQUIRE(not_shared == 0);
     // There were such cases.
-    REQUIRE((none > 100 && stopped > 100 && close > 100 && rejoins > 100));
+    CAPTURE(units, none, stopped, close, rejoins);
+    const size_t some = units == 3 ? 20 : 100;
+    REQUIRE((none > some && stopped > some && close > some && rejoins > some));
 }
 
 }

@@ -56,6 +56,9 @@ struct UnitigGraph {
     vector<size_t> reads;
     /// How many reads of one haplotype start at a base, on average.
     double read_starts = 0.0;
+    /// The share of each unitig that the unit has to account for, where the reads are of more units
+    /// than it: leaving a unitig out costs this much of what it would. Empty where it is all of each.
+    vector<double> share;
 };
 
 /// An alignment of a query to the forward strand of a target.
@@ -148,6 +151,12 @@ struct UnitPaths {
     /// `open_order` are a reason to doubt what sequence the alleles have.
     size_t open_unitigs = 0;
     size_t open_bases = 0;
+    /// With `trace_units`, how many stretches of this unit's paths could as well be another unit's: a
+    /// path of each takes the same two unitigs, and goes from the one to the other its own way. The
+    /// two ways could change places, for the same cost and other alleles. And how long this unit's
+    /// are. What the reads say of these is not in the graph.
+    size_t open_shared = 0;
+    size_t open_shared_bases = 0;
     /// The cost of the pair's dearest step or flank fit.
     double worst = 0.0;
     /// The share of what the unitigs hold, reads and differences, that is in neither allele.
@@ -210,6 +219,49 @@ struct UnitPaths {
 UnitPaths trace_unit(const UnitigGraph& graph, const vector<NamedBases>& contigs,
                      const array<ScaffoldGuide, 2>& guides, const PathAligner& align,
                      const UnitPathOptions& options = {});
+
+/// The paths of several units through one graph.
+struct PoolPaths {
+    /// Those of each unit, in the order they were given. What a unit's `cost` counts is its own paths'
+    /// steps and flank fits, without what is left out. `margin` and what is open count the other
+    /// answers in which this unit's paths are others. `unused`, `left_unitigs`, `left_bases` and
+    /// `apart` are of the unitigs that no unit's paths take, and the same for all.
+    vector<UnitPaths> units;
+    /// What all the paths and what is left out cost, and what no other answer costs less than.
+    double cost = 0.0;
+    double least = 0.0;
+    bool proved = false;
+    /// How much dearer the next cheapest answer is, as in `UnitPaths`, and how much of this one is open.
+    double margin = std::numeric_limits<double>::infinity();
+    size_t open_unitigs = 0;
+    size_t open_bases = 0;
+    /// How many unitigs the paths of more than one unit take, and their bases.
+    size_t shared_unitigs = 0;
+    size_t shared_bases = 0;
+    /// Why no unit has paths here, or empty: `undecided` where the search did not end, `nopath` where
+    /// no unit has any, or `crowded` where each has paths alone but not all of them together, taking no
+    /// unitig more than twice. Tracing each alone is what is left to do then.
+    string declined;
+};
+
+/**
+ * Return the paths of several units, assembled together, through the one graph of their unitigs.
+ *
+ * It is `trace_unit` but for all of them at once. A unitig is left out, and costs what it holds, only
+ * where no path of any unit takes it. All the paths together take a unitig twice at most. A path goes
+ * from a flank of its unit to one of the same unit. So one unit's paths have no reason to go through
+ * what another's account for.
+ *
+ * `guides` has each unit's two strands. What is like any unit's flank counts as outside of them all, so
+ * a flank has to stop where another unit of these starts.
+ *
+ * A unit that has no paths alone is `nopath`, and the others are traced without it. Its unitigs are
+ * among those left out then, and the others' paths may go through them for that: `declined` of such a
+ * unit says that the rest are to be doubted as much as if each had been traced alone.
+ */
+PoolPaths trace_units(const UnitigGraph& graph, const vector<NamedBases>& contigs,
+                      const vector<array<ScaffoldGuide, 2>>& guides, const PathAligner& align,
+                      const UnitPathOptions& options = {});
 
 /// The runs of one base of some length or more in alleles, by where their lengths come from
 /// (`keep_called_run_lengths`).
