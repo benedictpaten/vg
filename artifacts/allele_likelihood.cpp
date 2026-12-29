@@ -3592,7 +3592,7 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
         const Alignment& aln = *read.aln;
         double mismap = mismap_probability(aln);
         if (realigned_mapq) {
-            // The mapping quality is that of its alignments, which is no more than the record's.
+            // The mapping quality is that of its alignments, which is the record's.
             Alignment lower;
             lower.set_mapping_quality(*realigned_mapq);
             mismap = mismap_probability(lower);

@@ -87,8 +87,9 @@ void write_read(ostream& out, const string& name, const string& sequence, const 
  * names. giraffe aligns a read the same way in any run and on any
  * number of threads, so the alignments do not depend on the runs.
  *
- * A read with more than one record is not aligned. Each alignment's mapping quality is the lower
- * of the record's and giraffe's. Alleles that are the same are aligned to once.
+ * A read with more than one record is not aligned. A read has at most one alignment to an allele,
+ * also where it fits two places there alike, and the alignment has the mapping quality of the
+ * read's record, not giraffe's, which would depend on what else the allele holds. Alleles that are the same are aligned to once.
  *
  * @return The alignments, or an error, with no alignments, where a program fails.
  */
