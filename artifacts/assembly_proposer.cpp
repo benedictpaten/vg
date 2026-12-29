@@ -4149,6 +4149,15 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
              << together.size() << " units together, " << together.front().unit->name << " first: "
              << (found.declined.empty() ? "found" : found.declined) << "; unitigs "
              << graph.unitigs.size() << "; cost " << found.cost << "; proved " << found.proved
+             << (found.proved || !found.declined.empty() ? ""
+                 : ", " + std::to_string((size_t)std::ceil(found.cost - found.least))
+                       + " above the least there could be")
+             << "; searched apart";
+        for (const int units : found.groups) {
+            line << ' ' << units;
+        }
+        line << "; spent " << std::scientific << found.spent << std::fixed << " in " << found.matchings
+             << " matchings"
              << "; open unitigs " << found.open_unitigs << ',' << found.open_bases
              << "; shared unitigs " << found.shared_unitigs << ',' << found.shared_bases << "; "
              << took.count() << " s" << endl;
