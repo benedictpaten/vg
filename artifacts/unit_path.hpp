@@ -56,6 +56,9 @@ struct UnitigGraph {
     vector<size_t> reads;
     /// How many reads of one haplotype start at a base, on average.
     double read_starts = 0.0;
+    /// The share of each unitig that the unit has to account for, where the reads are of more units
+    /// than it: leaving a unitig out costs this much of what it would. Empty where it is all of each.
+    vector<double> share;
 };
 
 /// An alignment of a query to the forward strand of a target.

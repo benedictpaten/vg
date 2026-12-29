@@ -165,6 +165,8 @@ struct AssemblyProposer::Unit {
     /// `AssemblyOptions::pool_near`, whether it was made of several units, whose sites are then never
     /// made one site.
     bool pooled = false;
+    /// Where its reads are assembled with other units', the names of those taken on its own nodes.
+    unordered_set<string> own_reads;
     /// Whether it is a repeat run (`repeat_runs`).
     bool repeat = false;
     /// Its report line on its reads, under `AssemblyOptions::report`, written once all units'
@@ -451,8 +453,9 @@ static vector<pair<string, string>> gfa_contigs(const string& file) {
 }
 
 /// Return the unitig graph in the GFA `file`: its unitigs, the overlaps between them that are given as
-/// a match alone, and what its reads (the A lines) and their depth (`rd:i:`) say.
-static UnitigGraph gfa_unitigs(const string& file) {
+/// a match alone, and what its reads (the A lines) and their depth (`rd:i:`) say. Where `read_names`
+/// is given, it is set to the names of each unitig's reads.
+static UnitigGraph gfa_unitigs(const string& file, vector<vector<string>>* read_names = nullptr) {
     UnitigGraph graph;
     unordered_map<string, size_t> place;
     vector<pair<double, size_t>> depths;
@@ -476,12 +479,18 @@ static UnitigGraph gfa_unitigs(const string& file) {
             place.emplace(name, graph.unitigs.size());
             graph.unitigs.emplace_back(name, std::move(sequence));
             graph.reads.push_back(0);
+            if (read_names != nullptr) {
+                read_names->emplace_back();
+            }
         } else if (kind == "A") {
             string strand, read;
             size_t at = 0, from = 0, to = 0;
             const auto unitig = place.find(name);
             if (fields >> at >> strand >> read >> from >> to && unitig != place.end()) {
                 ++graph.reads[unitig->second];
+                if (read_names != nullptr) {
+                    (*read_names)[unitig->second].push_back(read);
+                }
                 ++reads;
                 read_bases += to - from;
             }
@@ -591,7 +600,7 @@ ReadAssembler::Contigs HifiasmAssembler::assemble(const string& directory, const
     if (haplotypes) {
         contigs.haplotypes[0] = gfa_contigs(directory + "/asm.bp.hap1.p_ctg.gfa");
         contigs.haplotypes[1] = gfa_contigs(directory + "/asm.bp.hap2.p_ctg.gfa");
-        contigs.unitigs = gfa_unitigs(directory + "/asm.bp.p_utg.gfa");
+        contigs.unitigs = gfa_unitigs(directory + "/asm.bp.p_utg.gfa", &contigs.unitig_reads);
     } else {
         contigs.primary = gfa_contigs(directory + "/asm.bp.p_ctg.gfa");
     }
@@ -2858,6 +2867,7 @@ void AssemblyProposer::prepare(const Parts& parts, const vector<StagedSite*>& si
     // The bound nodes of each unit's sites, which a read spanning the unit visits, and the nodes
     // the reads are taken on, those of every unit.
     vector<unordered_set<nid_t>> bounds(pool.size());
+    vector<unordered_set<nid_t>> nodes_of(pool.size());
     unordered_set<nid_t> in_window;
     // Each site of the units, with its windows.
     vector<pair<const StagedSite*, const array<optional<Window>, 2>*>> members;
@@ -2873,10 +2883,11 @@ void AssemblyProposer::prepare(const Parts& parts, const vector<StagedSite*>& si
         unordered_set<nid_t> nodes = read_nodes(parts, sites, one.members, windows,
                                                 one.span.get(), bounds[p], window_nodes);
         unit.site_nodes += nodes.size() - window_nodes;
-        if (p == 0) {
+        if (pool.size() == 1) {
             in_window = std::move(nodes);
         } else {
             in_window.insert(nodes.begin(), nodes.end());
+            nodes_of[p] = std::move(nodes);
         }
     }
     const vector<pair<nid_t, nid_t>> ranges = id_ranges(in_window);
@@ -2902,6 +2913,15 @@ void AssemblyProposer::prepare(const Parts& parts, const vector<StagedSite*>& si
         if (on_window < min_window_bases) {
             unit.short_reads.note(0, on_window, min_window_bases);
             return;
+        }
+        for (size_t p = 0; p < pool.size() && pool.size() > 1; ++p) {
+            size_t on_unit = 0;
+            for (const nid_t id : nodes) {
+                on_unit += nodes_of[p].contains(id) ? graph.get_length(graph.get_handle(id)) : 0;
+            }
+            if (on_unit >= min_window_bases) {
+                pool[p]->own_reads.insert(aln.name());
+            }
         }
         const auto [kept, first] = into.try_emplace(aln.name());
         kept->second.several = !first;
@@ -3056,6 +3076,9 @@ void AssemblyProposer::finish_pool(const Parts& parts, const vector<StagedSite*>
             unit.assemblies = assemblies;
         } else {
             unit.assemblies = std::move(assemblies);
+        }
+        for (Assembly& assembly : unit.assemblies) {
+            assembly.result.unitigs.share = own_shares(assembly.result.unitig_reads, unit.own_reads);
         }
         if (p > 0 && has_reads) {
             unit.directory = temp_file::create_directory();
@@ -3593,6 +3616,18 @@ string pool_link_line(const vector<PoolUnit>& units, const PoolLink& link) {
     }
     line << ": " << (link.linked ? "pooled" : "not pooled, " + link.why_not);
     return line.str();
+}
+
+vector<double> own_shares(const vector<vector<string>>& unitig_reads,
+                          const unordered_set<string>& own) {
+    vector<double> shares;
+    for (const vector<string>& reads : unitig_reads) {
+        const auto count = std::ranges::count_if(reads, [&](const string& name) {
+            return own.contains(name);
+        });
+        shares.push_back(reads.empty() ? 0.0 : (double)count / (double)reads.size());
+    }
+    return shares;
 }
 
 map<string, ContigUse> contig_uses(const ScaffoldResult& result,

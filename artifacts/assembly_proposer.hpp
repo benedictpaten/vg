@@ -55,6 +55,8 @@ public:
         array<vector<pair<string, string>>, 2> haplotypes;
         /// And its unitigs, where the assembler gives them. A repeat unit needs them.
         UnitigGraph unitigs;
+        /// The names of the reads each unitig is laid out from.
+        vector<vector<string>> unitig_reads;
         /// Of an assembly of one strand's reads, its primary contigs.
         vector<pair<string, string>> primary;
         /// Empty where the assembler ran, and otherwise what went wrong.
@@ -618,6 +620,12 @@ string outside_link_line(const PoolUnit& unit, size_t reads);
 /// Return the audit line of `link` between `units`.
 string pool_link_line(const vector<PoolUnit>& units, const PoolLink& link);
 
+/// Return the share of each unitig's reads, named in `unitig_reads`, that are in `own`: what a unit
+/// with the reads `own` has to account for of an assembly of its reads and other units'. It is 0 for a
+/// unitig with no reads.
+vector<double> own_shares(const vector<vector<string>>& unitig_reads,
+                          const unordered_set<string>& own);
+
 /// The bases a site's alleles take from a contig, and the stretches of the contig as given that
 /// they take.
 struct ContigUse {
@@ -701,7 +709,10 @@ bool walk_on(const PathPositionHandleGraph& graph, const AlleleSplicer& splicer,
  * share of their reads as secondary records (`link_units`) are assembled together, wherever in the
  * genome they are, from the reads of them all. Links one way alone do not say that the units are
  * copies of one another: many repeats send reads to a few sinks. Each unit keeps its sites, its run
- * and its flanks, and its alleles are the paths between those through the one graph. A call of some
+ * and its flanks, and its alleles are the paths between those through the one graph. The unitigs its
+ * paths leave out are the other units' for the most part, so it is charged for each only the share of
+ * the unitig's reads that are its own (`own_shares`); otherwise its paths would run through the other
+ * units, which cost more to leave out than any join does to take. A call of some
  * chromosomes alone reads only their units, so it does not pool units with partners on others; it
  * says where a unit has reads that point to one.
  *

@@ -1382,6 +1382,12 @@ TEST_CASE("Groups that share a unit are one pool", "[assembly_proposer][pool_lin
     REQUIRE(united({{3, 1}, {4, 2}, {5, 3}}, 6) == vector<vector<size_t>>{{1, 3, 5}, {2, 4}});
 }
 
+TEST_CASE("A unit accounts for the share of each unitig that its own reads are",
+          "[assembly_proposer][pool_links]") {
+    REQUIRE(own_shares({{"a", "b"}, {"c", "d", "a", "e"}, {"c"}, {}}, {"a", "b"})
+            == vector<double>{1.0, 0.25, 0.0, 0.0});
+}
+
 TEST_CASE("Reads that no unit of the call has are links to a partner outside it",
           "[assembly_proposer][pool_links]") {
     // "in" is a read of the second unit, and "own" of the first itself.

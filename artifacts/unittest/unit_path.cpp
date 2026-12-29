@@ -126,6 +126,21 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         // All but the 31-mers across the ends of the unit.
         REQUIRE(paths.unused < 0.001);
     }
+    SECTION("A unitig left out costs only the share of it that is the unit's") {
+        const string other = sequences.make(50'000);
+        for (const double share : {1.0, 0.5, 0.0}) {
+            const UnitigGraph graph{.unitigs = {{"a", strands[0]}, {"b", strands[1]}, {"c", other}},
+                                    .links = {}, .reads = {20, 20, 20}, .read_starts = 5e-4,
+                                    .share = {1.0, 1.0, share}};
+            const UnitPaths paths = trace_unit(graph, {}, guides, align_by_diagonals);
+            REQUIRE(right_alleles(paths));
+            REQUIRE(paths.left_unitigs == 1);
+            REQUIRE((share == 0.0 ? paths.unused < 0.001 : paths.unused > 0.1));
+            const UnitPaths alone = trace({{"a", strands[0]}, {"b", strands[1]}});
+            // Its reads, and its 31-mers.
+            REQUIRE(paths.cost - alone.cost == Approx(share * (20 + other.size() / 31.0)).epsilon(0.1).margin(1e-6));
+        }
+    }
     SECTION("Where each of two unitigs can go on to either of two others the phase is open") {
         // Both strands have the same 12 kb there, and the assembler links all four ways across it.
         const string same = alleles[0].substr(20'000, 12'000);

@@ -302,6 +302,7 @@ private:
     const UnitPathOptions& options;
     const vector<UnitigLink>& links;
     const vector<size_t>& reads;
+    const vector<double>& share;
     /// The starts of one haplotype's reads a base.
     const double read_starts;
     vector<Step> steps;
@@ -335,7 +336,7 @@ UnitTracer::UnitTracer(const UnitigGraph& graph, const vector<NamedBases>& conti
                        const array<ScaffoldGuide, 2>& guides, const PathAligner& align,
                        const UnitPathOptions& options)
     : unitigs(both_ways(graph.unitigs)), contigs(both_ways(contigs)), guides(guides), align(align),
-      options(options), links(graph.links), reads(graph.reads), read_starts(graph.read_starts),
+      options(options), links(graph.links), reads(graph.reads), share(graph.share), read_starts(graph.read_starts),
       longest(unitigs.size(), 0), shortest(unitigs.size(), 0), in_flanks(graph.unitigs.size()) {
 }
 
@@ -1285,6 +1286,9 @@ UnitPaths UnitTracer::run() {
     find_steps();
     find_flanks();
     own = own_evidence();
+    for (size_t u = 0; u < share.size(); ++u) {
+        own[u] *= share[u];
+    }
     if (options.gaps) {
         add_gap();
     }
