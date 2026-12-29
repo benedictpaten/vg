@@ -3119,7 +3119,7 @@ void AssemblyProposer::finish_pool(const Parts& parts, const vector<StagedSite*>
     }
     // Each unit's alleles are made of the one assembly, between the unit's own flanks.
     vector<Assembly> assemblies = std::move(first.assemblies);
-    trace_pool(parts, sites, pool, assemblies, report);
+    trace_pool(parts, sites, selected, pool, assemblies, report);
     PoolAlleles together{.name = first.name, .left = pool.size()};
     const bool has_reads = !first.directory.empty();
     for (size_t p = 0; p < pool.size(); ++p) {
@@ -3860,17 +3860,44 @@ array<ScaffoldGuide, 2> AssemblyProposer::guides_of(const array<optional<Window>
     return guides;
 }
 
+optional<size_t> AssemblyProposer::flank_to_unit(const Parts& parts, const Selected& selected,
+                                                 const Window& window, const StagedSite& outer,
+                                                 int strand, bool after,
+                                                 const vector<unordered_set<nid_t>>& units,
+                                                 size_t own) const {
+    const PathPositionHandleGraph& graph = *parts.graph;
+    if (!graph.has_path(outer.reference.path_name)) {
+        return std::nullopt;
+    }
+    size_t clear = after ? window.end_bound : window.start_bound;
+    bool reached = false;
+    walk_on(graph, *selected.splicer, selected.walks.entered, selected.walks.edits_on,
+            graph.get_path_handle(outer.reference.path_name),
+            after ? window.walk.back() : graph.flip(window.walk.front()), strand, &outer,
+            [&](handle_t node, const string& bases) {
+                for (size_t u = 0; u < units.size() && !reached; ++u) {
+                    reached = u != own && units[u].contains(graph.get_id(node));
+                }
+                clear += reached ? 0 : bases.size();
+                return !reached && clear < flank_bases;
+            });
+    return reached ? std::optional<size_t>(clear) : std::nullopt;
+}
+
 void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>& sites,
-                                  const vector<Unit*>& pool, const vector<Assembly>& assemblies,
+                                  const Selected& selected, const vector<Unit*>& pool, const vector<Assembly>& assemblies,
                                   ostream& report) const {
     if (options.builder != AlleleBuilder::graph || assemblies.size() != 1
         || assemblies.front().strand || !assemblies.front().result.error.empty()) {
         return;
     }
     const ReadAssembler::Contigs& assembled = assemblies.front().result;
-    // The units that are one site or run, called on both strands. One whose flanks reach into
-    // another unit is left to be traced by itself, as nothing like a flank is charged for.
-    vector<Unit*> together;
+    // The units that are one site or run, called on both strands, with what is known of each.
+    struct Traced {
+        Unit* unit;
+        array<ScaffoldGuide, 2> guides;
+    };
+    vector<Traced> together;
     vector<unordered_set<nid_t>> itself;
     for (const Unit* unit : pool) {
         itself.push_back(nodes_between_flanks(parts, sites, *unit));
@@ -3879,20 +3906,44 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
         Unit& unit = *pool[p];
         const array<optional<Window>, 2>* windows =
             unit.span ? &unit.span->windows : unit.members.size() == 1 ? &unit.windows.front() : nullptr;
-        bool alone = windows == nullptr || !(*windows)[0] || !(*windows)[1];
-        for (size_t q = 0; q < pool.size() && !alone; ++q) {
-            alone = q != p && std::ranges::any_of(*windows, [&](const optional<Window>& window) {
-                return std::ranges::any_of(window->nodes,
-                                           [&](nid_t id) { return itself[q].contains(id); });
-            });
+        string why = windows == nullptr ? "it is not one site or run"
+                     : !(*windows)[0] || !(*windows)[1] ? "it is not called on both strands" : "";
+        Traced one{.unit = &unit};
+        if (why.empty()) {
+            // Nothing like a flank is charged for, so a flank stops where another unit starts.
+            one.guides = guides_of(*windows);
+            const array<const StagedSite*, 2> outer{
+                unit.span ? unit.span->sites.front() : sites[unit.members.front()],
+                unit.span ? unit.span->sites.back() : sites[unit.members.front()]};
+            for (int strand = 0; strand < 2; ++strand) {
+                const Window& window = *(*windows)[strand];
+                for (const bool after : {false, true}) {
+                    const optional<size_t> clear = flank_to_unit(parts, selected, window, *outer[after],
+                                                                 strand, after, itself, p);
+                    string& guide = after ? one.guides[strand].after : one.guides[strand].before;
+                    if (!clear || *clear >= guide.size()) {
+                        continue;
+                    }
+                    report << "[vg call] assembly unit " << unit.name << " strand " << strand
+                           << ": its flank " << (after ? "after" : "before") << " it stops after "
+                           << *clear << " of " << guide.size()
+                           << " bases, where another unit assembled with it is" << endl;
+                    guide = after ? guide.substr(0, *clear) : guide.substr(guide.size() - *clear);
+                    (after ? one.guides[strand].path_ends : one.guides[strand].path_starts) = false;
+                    if (*clear < UnitPathOptions().min_overlap) {
+                        // The end of the graph's paths would be taken for that of a chromosome.
+                        why = "another unit is next to it";
+                    }
+                }
+            }
         }
-        if (alone) {
-            report << "[vg call] assembly unit " << unit.name
-                   << ": its paths are found without those of the units assembled with it" << endl;
+        if (!why.empty()) {
+            report << "[vg call] assembly unit " << unit.name << ": its paths are found without those"
+                   << " of the units assembled with it, as " << why << endl;
             continue;
         }
         unit.pool_windows = windows;
-        together.push_back(&unit);
+        together.push_back(std::move(one));
     }
     vector<NamedBases> named;
     for (int haplotype = 0; haplotype < 2; ++haplotype) {
@@ -3906,9 +3957,9 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
     while (together.size() > 1) {
         unordered_set<string> own;
         vector<array<ScaffoldGuide, 2>> guides;
-        for (const Unit* unit : together) {
-            own.insert(unit->own_reads.begin(), unit->own_reads.end());
-            guides.push_back(guides_of(*unit->pool_windows));
+        for (const Traced& one : together) {
+            own.insert(one.unit->own_reads.begin(), one.unit->own_reads.end());
+            guides.push_back(one.guides);
         }
         graph.share = own_shares(assembled.unitig_reads, own);
         const auto start = std::chrono::steady_clock::now();
@@ -3922,7 +3973,7 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
         const std::chrono::duration<double> took = std::chrono::steady_clock::now() - start;
         std::ostringstream line;
         line << std::fixed << std::setprecision(1) << "[vg call] assembly: paths of "
-             << together.size() << " units together, " << together.front()->name << " first: "
+             << together.size() << " units together, " << together.front().unit->name << " first: "
              << (found.declined.empty() ? "found" : found.declined) << "; unitigs "
              << graph.unitigs.size() << "; cost " << found.cost << "; proved " << found.proved
              << "; open unitigs " << found.open_unitigs << ',' << found.open_bases
@@ -3932,15 +3983,15 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
         if (!found.declined.empty() || found.units.size() != together.size()) {
             break;
         }
-        vector<Unit*> with_paths;
+        vector<Traced> with_paths;
         for (size_t u = 0; u < together.size(); ++u) {
             if (found.units[u].declined.empty()) {
-                with_paths.push_back(together[u]);
+                with_paths.push_back(std::move(together[u]));
             }
         }
         if (with_paths.size() == together.size()) {
-            for (size_t u = 0; u < together.size(); ++u) {
-                together[u]->pool_paths = std::move(found.units[u]);
+            for (size_t u = 0; u < with_paths.size(); ++u) {
+                with_paths[u].unit->pool_paths = std::move(found.units[u]);
             }
             break;
         }

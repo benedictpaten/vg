@@ -1124,8 +1124,16 @@ private:
     /// (`trace_units`), as `pool_paths` of each that has some, and report on it. A unit is left to
     /// be traced alone where it is not one site or run called on both strands, or where the search
     /// gives nothing.
-    void trace_pool(const Parts& parts, const vector<StagedSite*>& sites, const vector<Unit*>& pool,
-                    const vector<Assembly>& assemblies, ostream& report) const;
+    void trace_pool(const Parts& parts, const vector<StagedSite*>& sites, const Selected& selected,
+                    const vector<Unit*>& pool, const vector<Assembly>& assemblies,
+                    ostream& report) const;
+
+    /// Return how many bases of `strand`'s flank after (or before) the site or run of `window` come
+    /// before the first node of another of `units` than `own`, each the nodes of one, or nothing
+    /// where the flank reaches none. `outer` is the last (or first) site of the run.
+    optional<size_t> flank_to_unit(const Parts& parts, const Selected& selected, const Window& window,
+                                   const StagedSite& outer, int strand, bool after,
+                                   const vector<unordered_set<nid_t>>& units, size_t own) const;
 
     /// Place each strand's allele of `built` on its called walk in `both`, from `start` to
     /// `end`, keep those `strands_to_propose` keeps, align the reads scored at `scored` to them
