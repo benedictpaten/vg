@@ -1567,6 +1567,26 @@ TEST_CASE("A unit grows to where its assembly has what is called next to it", "[
     }
 }
 
+TEST_CASE("Units are grown where more of them have paths then, or cheaper ones", "[assembly_proposer][grown_units]") {
+    auto paths = [](const vector<string>& declined, double cost, const string& all = "") {
+        PoolPaths made{.cost = cost, .declined = all};
+        for (const string& why : declined) {
+            made.units.push_back(UnitPaths{.declined = why});
+        }
+        return made;
+    };
+    REQUIRE(better_paths(paths({""}, 1'400.0), paths({""}, 1'900.0)));
+    REQUIRE(!better_paths(paths({""}, 1'900.0), paths({""}, 1'900.0)));
+    REQUIRE(!better_paths(paths({""}, 1'900.1), paths({""}, 1'900.0)));
+    REQUIRE(better_paths(paths({""}, 20.0), paths({"nopath"}, 0.0)));
+    REQUIRE(better_paths(paths({"", ""}, 90.0), paths({"", "one-path"}, 40.0)));
+    // A pair is not given up, and none is no better than none.
+    REQUIRE(!better_paths(paths({"nopath"}, 0.0), paths({""}, 1'900.0)));
+    REQUIRE(!better_paths(paths({"nopath"}, 0.0), paths({"one-path"}, 1'900.0)));
+    REQUIRE(better_paths(paths({"", ""}, 90.0), paths({}, 0.0, "undecided")));
+    REQUIRE(!better_paths(paths({}, 0.0, "undecided"), paths({"", ""}, 90.0)));
+}
+
 TEST_CASE("Groups that share a unit are one pool", "[assembly_proposer][pool_links]") {
     REQUIRE(united({}, 3).empty());
     REQUIRE(united({{1}, {}}, 3).empty());
