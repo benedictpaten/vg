@@ -465,6 +465,7 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
         // below.
         struct Said {
             int64_t score = 0;
+            bool placed = false;
             optional<pair<size_t, size_t>> linking;
             AllelePlaces alike;
             vector<size_t> unlike;
@@ -485,9 +486,8 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
                 return said;
             }
             const Alignment read = packed.unpack();
-            if (on_site && read.mapping_quality() >= UNEXPLAINED_MAPQ) {
-                placed_reads.insert(name);
-            }
+            const bool placed = on_site && read.mapping_quality() >= UNEXPLAINED_MAPQ;
+            said.placed = placed;
             // A read that fits both alike is counted once.
             said.score = !on_site || (elsewhere == read.score() && strand == 1) ? 0 : read.score();
             size_t aligned = 0;
@@ -499,7 +499,6 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
             if ((double)aligned < UNEXPLAINED_ALIGNED * (double)read.sequence().size()) {
                 return said;
             }
-            const bool placed = on_site && read.mapping_quality() >= UNEXPLAINED_MAPQ;
             if (elsewhere < read.score()) {
                 said.linking = told_apart(read, elsewhere > 0 ? there->second.unpack() : Alignment(),
                                           own.length, other.length, strand, said.alike);
@@ -558,8 +557,12 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
             for (size_t k = 0; k < said.size(); ++k) {
                 said[k] = say(all[begin + k]->first, all[begin + k]->second);
             }
-            for (const Said& one : said) {
+            for (size_t k = 0; k < said.size(); ++k) {
+                const Said& one = said[k];
                 fit.score += one.score;
+                if (one.placed) {
+                    placed_reads.insert(all[begin + k]->first);
+                }
                 count(linking, one.linking);
                 count(across, one.across);
                 count(through, one.through);
