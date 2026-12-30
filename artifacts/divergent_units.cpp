@@ -47,7 +47,9 @@ static size_t unit_end(const vector<DivergentBlock>& blocks, size_t edge, int st
         b += step;
         // A block whose reads cannot be judged does not say that they are the place's own.
         if (blocks[b].judged > 0.0 && blocks[b].share() < options.end_share) {
-            return b;
+            // One as long as a flank is the flank itself, and not of the unit: two units with it between
+            // them would else both have it, and so be one, however long it is.
+            return blocks[b].length < options.min_gap ? b : b - step;
         }
         beyond += blocks[b].length;
         if (beyond > options.max_extension) {

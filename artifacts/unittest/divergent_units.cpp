@@ -80,6 +80,12 @@ TEST_CASE("A divergent unit goes to the first block either way whose reads are t
         options.max_extension = 20'000;
         REQUIRE(divergent_units(blocks_of({0, 0.1, 0.1, 0.1, 0.1, 0.3, 0}), options) == Units{{5, 6}});
     }
+    SECTION("Two with a block between them that is as long as a flank are apart, and neither has it") {
+        vector<DivergentBlock> blocks = blocks_of({0, 0.3, 0, 0.3, 0});
+        REQUIRE(divergent_units(blocks, options) == Units{{0, 4}});
+        blocks[2].length = 100'000;
+        REQUIRE(divergent_units(blocks, options) == Units{{0, 1}, {3, 4}});
+    }
     SECTION("Two are one where there is too little between them for a flank") {
         vector<double> shares(30, 0.0);
         shares[5] = shares[12] = 0.3;

@@ -37,7 +37,8 @@ struct DivergentUnitOptions {
     double excess = 0.01;
     /// The fewest aligned bases on a block by which a read is judged there.
     size_t min_bases = 1'000;
-    /// A unit goes on, either way, to the first block with less than this share, which it includes.
+    /// A unit goes on, either way, to the first block with less than this share, which it includes unless
+    /// the block has `min_gap` bases or more.
     double end_share = 0.05;
     /// The bases that a unit goes on for at most to find that block: past them it ends where its last
     /// block of `share` is.

@@ -1846,9 +1846,9 @@ vector<RepeatRun> AssemblyProposer::repeat_runs(
             line << "[vg call] assembly: " << (divergent ? "divergent" : "repeat") << " unit "
                  << members.front()->id << ".." << members.back()->id << " bases " << (size_t)bases;
             if (divergent) {
-                line << std::fixed << std::setprecision(2) << "; share of divergent reads by block";
+                line << std::fixed << std::setprecision(2) << "; share of divergent reads and bases by block";
                 for (size_t b = first; b <= last; ++b) {
-                    line << ' ' << chain.divergent[b].share();
+                    line << ' ' << chain.divergent[b].share() << '/' << (size_t)chain.divergent[b].length;
                 }
             }
             cerr << line.str() << endl;
