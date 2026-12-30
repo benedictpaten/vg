@@ -657,6 +657,10 @@ void ProposalStep::report_assembly(ostream& out, const AssemblyCounts& proposed)
     for (const string& line : proposed.unit_lines) {
         out << "[vg call] assembly unit " << line << endl;
     }
+    if (proposed.given_up > 0) {
+        out << "[vg call] assembly: " << proposed.given_up
+            << " units given up after an error, their sites left as called" << endl;
+    }
     if (proposed.units_assembled > 0) {
         out << join_summary(proposed) << endl;
     }

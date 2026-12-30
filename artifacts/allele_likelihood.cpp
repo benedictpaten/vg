@@ -11,6 +11,7 @@
 #include "../src/crash.hpp"
 #include "off_panel.hpp"
 #include "string_aligner.hpp"
+#include "first_exception.hpp"
 #include "../src/path.hpp"
 #include "../src/statistics.hpp"
 
@@ -3632,10 +3633,11 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
             sequences.fill_unaligned(read.row);
         }
     };
+    FirstException failed;
     auto spawn = [&]() {
         for (size_t i = 0; i < pending.size(); ++i) {
-#pragma omp task firstprivate(i)
-            score_pending(i);
+#pragma omp task firstprivate(i) shared(failed)
+            failed.run([&]() { score_pending(i); });
         }
     };
     // Inside a parallel region, the threads of its team take the tasks; outside one, a team is
@@ -3648,6 +3650,7 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
 #pragma omp single
         spawn();
     }
+    failed.rethrow();
     for (Pending& read : pending) {
         add_row(read.row, read.classes, read.mismap, read.name, read.length,
                 read.start ? &*read.start : nullptr, read.held);

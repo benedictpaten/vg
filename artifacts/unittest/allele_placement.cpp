@@ -10,6 +10,7 @@
 #include <random>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 
 #include <bdsg/hash_graph.hpp>
 
@@ -258,6 +259,28 @@ TEST_CASE("Alleles are placed on recorded called walks", "[.][allele_placement_c
                   << "\t" << std::hash<string>()(serialized.str()) << std::endl;
     }
     REQUIRE(failed == 0);
+}
+
+TEST_CASE("An exception of one of several alignments made apart is thrown to the caller", "[allele_placement]") {
+    // Small and large ones, so on this thread and as tasks, inside a parallel region and outside one.
+    for (const size_t cells : {size_t(1), size_t(1) << 20}) {
+        for (const bool in_parallel : {false, true}) {
+            bool caught = false;
+#pragma omp parallel if (in_parallel) num_threads(4)
+#pragma omp single
+            try {
+                align_apart(40, 4, [&](size_t) { return cells; }, [](size_t s) {
+                    if (s == 7) {
+                        throw std::out_of_range("the seventh");
+                    }
+                });
+            } catch (const std::out_of_range&) {
+                caught = true;
+            }
+            CAPTURE(cells, in_parallel);
+            REQUIRE(caught);
+        }
+    }
 }
 
 }

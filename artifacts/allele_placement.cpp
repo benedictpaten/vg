@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "site_values.hpp"
+#include "first_exception.hpp"
 
 namespace vg::multipass {
 
@@ -202,6 +203,7 @@ void align_apart(size_t count, int most_threads, const function<size_t(size_t)>&
                  const function<void(size_t)>& align) {
     // Fewer cells than this are aligned in less time than it takes to hand them out many times over.
     constexpr size_t worth_a_task = 1 << 18;
+    FirstException failed;
     auto align_all = [&]() {
         vector<pair<size_t, size_t>> large;
         for (size_t s = 0; s < count; ++s) {
@@ -213,12 +215,12 @@ void align_apart(size_t count, int most_threads, const function<size_t(size_t)>&
         std::ranges::sort(large, std::greater<>());
         for (const pair<size_t, size_t>& one : large) {
             const size_t s = one.second;
-#pragma omp task firstprivate(s) shared(align)
-            align(s);
+#pragma omp task firstprivate(s) shared(align, failed)
+            failed.run([&]() { align(s); });
         }
         for (size_t s = 0; s < count; ++s) {
             if (cells(s) < worth_a_task) {
-                align(s);
+                failed.run([&]() { align(s); });
             }
         }
 #pragma omp taskwait
@@ -236,6 +238,7 @@ void align_apart(size_t count, int most_threads, const function<size_t(size_t)>&
             align(s);
         }
     }
+    failed.rethrow();
 }
 
 /// Add to `runs` the alignment of `first` to `second` with `aligner`, and return false, adding

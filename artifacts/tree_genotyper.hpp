@@ -147,6 +147,9 @@ public:
     optional<StagedSite> merged_site(const StagedSite& first, const StagedSite& last,
                                      CandidateAlleles alleles, size_t first_added) const;
 
+    /// Take `site`, made by `merged_site`, out of the sites, where it is given up after it was made.
+    void remove_merged_site(const StagedSite& site) const;
+
     /// Count the nodes whose free edit sites `genotype_top_level_edits` genotyped.
     size_t edit_nodes_after_pass() const { return placer.nodes_after_pass(); }
 

@@ -1,4 +1,5 @@
 #include "join_reads.hpp"
+#include "first_exception.hpp"
 
 #include <algorithm>
 #include <array>
@@ -244,11 +245,12 @@ vector<OverlapReads> reads_across(const vector<pair<string, string>>& sequences,
     vector<string> batch;
     size_t held = 0;
     auto look = [&]() {
+        FirstException failed;
 #pragma omp parallel for schedule(dynamic, 16)
         for (size_t r = 0; r < batch.size(); ++r) {
             vector<size_t> across;
             vector<Leaving> leaves;
-            look_at(batch[r], across, leaves);
+            failed.run([&]() { look_at(batch[r], across, leaves); });
             if (!across.empty() || !leaves.empty()) {
 #pragma omp critical(vg_reads_across)
                 {
@@ -259,6 +261,7 @@ vector<OverlapReads> reads_across(const vector<pair<string, string>>& sequences,
                 }
             }
         }
+        failed.rethrow();
         batch.clear();
         held = 0;
     };

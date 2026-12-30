@@ -1,6 +1,8 @@
+#include <cxxabi.h>
 #include <algorithm>
 #include <chrono>
 #include <thread>
+#include <typeinfo>
 #include <tuple>
 #include <deque>
 #include <system_error>
@@ -438,7 +440,24 @@ static size_t write_reads(const string& directory, const map<string, TakenRead>&
         listed << name << '\n';
         bases += read.sequence.size();
     }
+    out.close();
+    listed.close();
+    if (!out || !listed) {
+        throw std::runtime_error("cannot write " + std::to_string(names.size()) + " reads to " + directory);
+    }
     return bases;
+}
+
+/// Return what `error` says, after its type where that is not one a failed step throws: the unit it is of
+/// is given up, and not the call.
+static string reason_of(const std::exception& error) {
+    if (dynamic_cast<const std::runtime_error*>(&error) != nullptr) {
+        return error.what();
+    }
+    int failed = 0;
+    const unique_ptr<char, void (*)(void*)> name(
+        abi::__cxa_demangle(typeid(error).name(), nullptr, nullptr, &failed), std::free);
+    return string(failed == 0 && name ? name.get() : typeid(error).name()) + ": " + error.what();
 }
 
 /// Return a source of the reads that `write_reads` wrote to `directory`.
@@ -766,6 +785,7 @@ AssemblyCounts& AssemblyCounts::operator+=(const AssemblyCounts& other) {
     assemblies += other.assemblies;
     contigs += other.contigs;
     units_assembled += other.units_assembled;
+    given_up += other.given_up;
     abut_joins += other.abut_joins;
     fill_joins += other.fill_joins;
     fill_bases += other.fill_bases;
@@ -2448,7 +2468,18 @@ AssemblyProposer::Crew::JobResult AssemblyProposer::Crew::run_job(const Job& job
     JobResult made;
     if (job.kind == Job::Kind::write_reads) {
         StageTimer timed("unit " + file_safe(sites[unit.members.front()]->id) + ": reads written", 5.0);
-        proposer.prepare(parts, sites, pool);
+        try {
+            proposer.prepare(parts, sites, pool);
+        } catch (const std::exception& error) {
+            // The unit goes on without an assembly, as one with no reads does.
+            unit.report += "[vg call] assembly unit " + file_safe(sites[unit.members.front()]->id)
+                           + ": not assembled, as its reads were not written: " + reason_of(error) + "\n";
+            unit.assemblies.clear();
+            if (!unit.directory.empty()) {
+                temp_file::remove(unit.directory);
+                unit.directory.clear();
+            }
+        }
         for (const Assembly& assembly : unit.assemblies) {
             made.read_bases.push_back((double)assembly.bases);
         }
@@ -2486,7 +2517,12 @@ AssemblyProposer::Crew::JobResult AssemblyProposer::Crew::run_job(const Job& job
             }
         }
         StageTimer timed("unit " + unit.name + ": assembled", 5.0);
-        made.contigs = proposer.assemble(assembly, directory, job.threads, coverage, stop);
+        try {
+            made.contigs = proposer.assemble(assembly, directory, job.threads, coverage, stop);
+        } catch (const std::exception& error) {
+            made.contigs = ReadAssembler::Contigs();
+            made.contigs.error = reason_of(error);
+        }
     }
     return made;
 }
@@ -3227,17 +3263,51 @@ void AssemblyProposer::finish_pool(const Parts& parts, const vector<StagedSite*>
             assembly.result.unitigs.share = own_shares(assembly.result.unitig_reads, unit.own_reads);
         }
     };
-    if (pool.size() == 1) {
-        if (options.charge_own_reads) {
-            charge(first);
+    // Do `work`, which finishes `unit` into `own`. Where it throws, the unit is given up: what it proposed
+    // and counted is taken back, with the sites it made, and its sites are left as called.
+    auto or_give_up = [&](Unit& unit, vector<SiteProposals>& own, const function<void()>& work) {
+        const AssemblyCounts before = counts;
+        try {
+            work();
+        } catch (const std::exception& error) {
+            report << "[vg call] assembly unit " << unit.name << ": given up, and its sites left as called: "
+                   << reason_of(error) << endl;
+            for (const SiteProposals& one : own) {
+                if (one.site) {
+                    parts.tree_genotyper->remove_merged_site(*one.site);
+                }
+            }
+            own.clear();
+            counts = before;
+            ++counts.given_up;
+            if (!unit.directory.empty() && !unit.directory_shared) {
+                temp_file::remove(unit.directory);
+            }
         }
-        finish(parts, sites, first, selected, proposed, build, counts, report, run_tasks);
+    };
+    if (pool.size() == 1) {
+        vector<SiteProposals> own;
+        or_give_up(first, own, [&]() {
+            if (options.charge_own_reads) {
+                charge(first);
+            }
+            finish(parts, sites, first, selected, own, build, counts, report, run_tasks);
+        });
+        std::ranges::move(own, std::back_inserter(proposed));
         first = Unit();
         return;
     }
     // Each unit's alleles are made of the one assembly, between the unit's own flanks.
     vector<Assembly> assemblies = std::move(first.assemblies);
-    trace_pool(parts, sites, selected, pool, assemblies, report);
+    try {
+        trace_pool(parts, sites, selected, pool, assemblies, report);
+    } catch (const std::exception& error) {
+        report << "[vg call] assembly: pool of " << first.name << ": its units are traced one by one: "
+               << reason_of(error) << endl;
+        for (Unit* unit : pool) {
+            unit->pool_paths.reset();
+        }
+    }
     PoolAlleles together{.name = first.name, .left = pool.size()};
     // Its reads are in the first unit's directory, and any unit may be traced with them.
     const string shared = first.directory;
@@ -3250,12 +3320,14 @@ void AssemblyProposer::finish_pool(const Parts& parts, const vector<StagedSite*>
         } else {
             unit.assemblies = std::move(assemblies);
         }
-        charge(unit);
-        if (p > 0 && has_reads) {
-            unit.directory = temp_file::create_directory();
-        }
         vector<SiteProposals> own;
-        finish(parts, sites, unit, selected, own, build, counts, report, run_tasks, &together);
+        or_give_up(unit, own, [&]() {
+            charge(unit);
+            if (p > 0 && has_reads) {
+                unit.directory = temp_file::create_directory();
+            }
+            finish(parts, sites, unit, selected, own, build, counts, report, run_tasks, &together);
+        });
         std::ranges::move(own, std::back_inserter(proposed));
         // The unit's windows and contigs are let go once its alleles are made.
         unit = Unit();
@@ -4270,8 +4342,8 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
                     }
                 }
             }
-        } catch (const std::runtime_error& error) {
-            report << "[vg call] assembly unit " << one.unit->name << ": " << error.what() << endl;
+        } catch (const std::exception& error) {
+            report << "[vg call] assembly unit " << one.unit->name << ": " << reason_of(error) << endl;
         }
     }
     const UnitPathOptions how = path_options(options, assemblies.front().directory);
@@ -4291,8 +4363,8 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
             found = trace_units(graph, named, guides, align, how);
             report << overlap_lines(found.unlinked, "[vg call] assembly: pool of "
                                                         + together.front().unit->name);
-        } catch (const std::runtime_error& error) {
-            found.declined = error.what();
+        } catch (const std::exception& error) {
+            found.declined = reason_of(error);
         }
         const std::chrono::duration<double> took = std::chrono::steady_clock::now() - start;
         std::ostringstream line;
@@ -4396,8 +4468,8 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
             paths = trace_unit(graph, named, guides, align,
                                path_options(options, unit.assemblies.front().directory));
             report << overlap_lines(paths.unlinked, "[vg call] assembly unit " + unit.name);
-        } catch (const std::runtime_error& error) {
-            report << "[vg call] assembly unit " << unit.name << ": " << error.what() << endl;
+        } catch (const std::exception& error) {
+            report << "[vg call] assembly unit " << unit.name << ": " << reason_of(error) << endl;
             paths.declined = "not_aligned";
         }
     }
@@ -4489,6 +4561,8 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
     unit.alleles.clear();
     for (const Assembly& assembly : unit.assemblies) {
         if (!assembly.result.error.empty()) {
+            report << "[vg call] assembly unit " << unit.name << ": the assembler failed: "
+                   << assembly.result.error << endl;
             continue;
         }
         ran = true;
@@ -4887,7 +4961,8 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
         timed.next("unit " + unit_name + ": reads gathered");
         const vector<ReadRecord> region = region_of(parts, scored, both);
         timed.next("unit " + unit_name + ": reads realigned");
-        realign(parts, both, region, proposals, counts, run_tasks);
+        const string about = "[vg call] assembly unit " + unit_name + " site " + label;
+        realign(parts, both, region, proposals, counts, run_tasks, about, report);
         if (!proposals.empty()) {
             auto fit_of = [&](const array<shared_ptr<const RealignedReads>, 2>& reads) {
                 return pair_fit({reads[0].get(), reads[1].get()});
@@ -4901,7 +4976,8 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
             for (int strand = 0; strand < 2 && aligned; ++strand) {
                 if (!by_paths[strand] && both[strand]) {
                     const vector<shared_ptr<RealignedReads>> called = realigned_to(
-                        both, region, {{strand, called_bases(both[strand]->steps)}}, run_tasks);
+                        both, region, {{strand, called_bases(both[strand]->steps)}}, run_tasks, about,
+                        report);
                     if (!called.empty()) {
                         by_paths[strand] = called.front();
                     }
@@ -4943,7 +5019,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                                                          : called_bases(both[strand]->steps));
                     }
                     const vector<shared_ptr<RealignedReads>> reads = realigned_to(both, region, alleles,
-                                                                                  run_tasks);
+                                                                                  run_tasks, about, report);
                     if (reads.size() == 2) {
                         PairFit other = fit_of({reads[0], reads[1]});
                         for (int strand = 0; strand < 2; ++strand) {
@@ -4996,7 +5072,8 @@ void AssemblyProposer::mark(const Parts& parts, const StagedSite& first, const S
 
 vector<shared_ptr<RealignedReads>> AssemblyProposer::realigned_to(
         const array<optional<Window>, 2>& windows, const vector<ReadRecord>& region,
-        const vector<pair<int, string>>& alleles, const RealignRunner& run_tasks) const {
+        const vector<pair<int, string>>& alleles, const RealignRunner& run_tasks,
+        const string& about, ostream& report) const {
     vector<string> targets;
     vector<shared_ptr<RealignedReads>> realigned;
     for (const auto& [strand, allele] : alleles) {
@@ -5018,6 +5095,7 @@ vector<shared_ptr<RealignedReads>> AssemblyProposer::realigned_to(
                          .preset = options.hifi ? "hifi" : "r10"};
     Realigned aligned = realign_reads(targets, region, params);
     if (!aligned.error.empty()) {
+        report << about << ": its reads could not be aligned to its alleles: " << aligned.error << endl;
         return {};
     }
     for (size_t k = 0; k < realigned.size(); ++k) {
@@ -5029,13 +5107,14 @@ vector<shared_ptr<RealignedReads>> AssemblyProposer::realigned_to(
 void AssemblyProposer::realign(const Parts& parts, const array<optional<Window>, 2>& windows,
                                const vector<ReadRecord>& region,
                                vector<AlleleProposal>& proposals, AssemblyCounts& counts,
-                               const RealignRunner& run_tasks) const {
+                               const RealignRunner& run_tasks, const string& about,
+                               ostream& report) const {
     vector<pair<int, string>> alleles;
     for (const AlleleProposal& proposal : proposals) {
         alleles.emplace_back(proposal.strand, proposal.allele);
     }
     const vector<shared_ptr<RealignedReads>> realigned = realigned_to(windows, region, alleles,
-                                                                      run_tasks);
+                                                                      run_tasks, about, report);
     if (realigned.size() != proposals.size()) {
         // Without the reads aligned to them, the new alleles cannot be scored as the design
         // asks, so the site keeps none.

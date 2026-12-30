@@ -14,6 +14,7 @@
 #include "../src/utility.hpp"
 #include "external_program.hpp"
 #include "stage_timer.hpp"
+#include "first_exception.hpp"
 
 namespace vg::multipass {
 
@@ -183,7 +184,11 @@ Realigned realign_reads(const vector<string>& alleles, const vector<ReadRecord>&
         vector<std::jthread> builders;
         for (Target& target : targets) {
             builders.emplace_back([&params, &alleles, &target]() {
-                build_indexes(params, target.directory, alleles[target.allele], target.error);
+                try {
+                    build_indexes(params, target.directory, alleles[target.allele], target.error);
+                } catch (const std::exception& error) {
+                    target.error = string("the allele's indexes: ") + error.what();
+                }
             });
         }
         for (std::jthread& builder : builders) {
@@ -253,9 +258,14 @@ Realigned realign_reads(const vector<string>& alleles, const vector<ReadRecord>&
                 errors[i] = "could not write the reads in " + reads_directory;
                 return;
             }
-            run_giraffe(params, threads, target.directory, path,
-                        "reads_" + to_string(file.begin) + ".gam", order.size(),
-                        [&](size_t k, Alignment& alignment) { keep(target, k, alignment); }, errors[i]);
+            // A run can be on another unit's thread.
+            try {
+                run_giraffe(params, threads, target.directory, path,
+                            "reads_" + to_string(file.begin) + ".gam", order.size(),
+                            [&](size_t k, Alignment& alignment) { keep(target, k, alignment); }, errors[i]);
+            } catch (const std::exception& error) {
+                errors[i] = string("the reads' alignments: ") + error.what();
+            }
         }});
     }
     if (params.run_tasks) {
@@ -488,10 +498,12 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
         };
         for (size_t begin = 0; begin < all.size(); begin += AT_ONCE) {
             vector<Said> said(std::min(AT_ONCE, all.size() - begin));
+            FirstException failed;
 #pragma omp parallel for schedule(dynamic, 4)
             for (size_t k = 0; k < said.size(); ++k) {
-                said[k] = say(all[begin + k]->first, all[begin + k]->second);
+                failed.run([&]() { said[k] = say(all[begin + k]->first, all[begin + k]->second); });
             }
+            failed.rethrow();
             for (const Said& one : said) {
                 fit.score += one.score;
                 count(linking, one.linking);

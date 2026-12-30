@@ -897,6 +897,8 @@ struct OneContigAssembler : ReadAssembler {
     string contig;
     mutable std::atomic<size_t> runs{0};
     mutable std::atomic<size_t> genome_size{0};
+    /// Whether it throws, as reading contigs that are not as they should be does.
+    bool throws = false;
     optional<string> missing() const override {
         return std::nullopt;
     }
@@ -904,6 +906,9 @@ struct OneContigAssembler : ReadAssembler {
                      const std::atomic<bool>*) const override {
         ++runs;
         genome_size = size;
+        if (throws) {
+            throw std::out_of_range("no such contig");
+        }
         Contigs made;
         (haplotypes ? made.haplotypes[0] : made.primary).emplace_back("ctg1", contig);
         return made;
@@ -948,6 +953,23 @@ TEST_CASE("A snarl the reads of a strand assemble to an insertion is filed with 
                 == per_strand);
     }
     REQUIRE(given->runs > 0);
+}
+
+TEST_CASE("A unit whose assembler throws is given up with the reason, and the call goes on",
+          "[read_consensus_step][assembly_proposer]") {
+    bdsg::HashGraph graph;
+    make_long(graph);
+    const string flank0 = graph.get_sequence(graph.get_handle(1));
+    const string flank1 = graph.get_sequence(graph.get_handle(4));
+    auto assembler = make_shared<OneContigAssembler>();
+    assembler->throws = true;
+    const Called called = call_graph(make_long, {{1, 2, 4}, {1, 3, 4}, {1, 2, 4}, {1, 3, 4}},
+                                     reads_ending_in(flank0, flank1, inserted_bases()),
+                                     ReadConsensusOptions(), false, true, false, assembler);
+    CAPTURE(called.report);
+    REQUIRE(assembler->runs > 0);
+    REQUIRE(called.committed.assembled_filed == 0);
+    REQUIRE(called.report.find("the assembler failed: std::out_of_range: no such contig") != string::npos);
 }
 
 TEST_CASE("An assembly of both copies' reads is given a genome size from the sample's coverage",

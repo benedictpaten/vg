@@ -304,6 +304,8 @@ struct AssemblyCounts {
     size_t contigs = 0;
     /// Units with an assembly that ran.
     size_t units_assembled = 0;
+    /// Units given up as their finish threw, whose sites are left as called.
+    size_t given_up = 0;
     /// Over the strands' alleles scaffolded and offered for proposal (see `count_joins`): the
     /// pieces joined whole (`abut`), and those after called bases (`fill`), with all the called
     /// bases the alleles take.
@@ -1247,15 +1249,17 @@ private:
     /// flanks from `windows`, in runs of giraffe that `run_tasks` runs, or none where that fails.
     vector<shared_ptr<RealignedReads>> realigned_to(
         const array<optional<Window>, 2>& windows, const vector<ReadRecord>& region,
-        const vector<pair<int, string>>& alleles, const RealignRunner& run_tasks) const;
+        const vector<pair<int, string>>& alleles, const RealignRunner& run_tasks,
+        const string& about, ostream& report) const;
 
     /// Align `region`, the records of the reads of a site's region, to each of its proposals in
     /// `proposals` with flanks from `windows`, in runs of giraffe that `run_tasks` runs, and set
-    /// their `realigned`. Remove the proposals where that fails, counting it in `counts`.
+    /// their `realigned`. Remove the proposals where that fails, counting it in `counts` and writing
+    /// why to `report`, after `about`.
     void realign(const Parts& parts, const array<optional<Window>, 2>& windows,
                  const vector<ReadRecord>& region, vector<AlleleProposal>& proposals,
-                 AssemblyCounts& counts,
-                 const RealignRunner& run_tasks) const;
+                 AssemblyCounts& counts, const RealignRunner& run_tasks, const string& about,
+                 ostream& report) const;
 
     AssemblyOptions options;
     AssemblyCounts counted;
