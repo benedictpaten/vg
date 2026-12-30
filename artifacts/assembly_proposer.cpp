@@ -4420,16 +4420,22 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
         try {
             const UnitPathOptions how = path_options(options, unit.assemblies.front().directory);
             paths = trace_unit(graph, named, guides, align, how);
-            if (optional<GrownGuides> grown = grown_to_assembly(graph, named, guides, candidates, align)) {
-                UnitPaths moved = trace_unit(graph, named, grown->guides, align, how);
-                const bool better = better_paths(PoolPaths{.units = {moved}, .cost = moved.cost},
-                                                 PoolPaths{.units = {paths}, .cost = paths.cost});
-                report << "[vg call] assembly unit " << unit.name << " site " << label
-                       << growth_text(grown->moves, guides, better, moved.cost, paths.cost) << endl;
-                if (better) {
-                    moves = grown->moves;
-                    paths = std::move(moved);
+            try {
+                if (optional<GrownGuides> grown = grown_to_assembly(graph, named, guides, candidates, align)) {
+                    UnitPaths moved = trace_unit(graph, named, grown->guides, align, how);
+                    const bool better = better_paths(PoolPaths{.units = {moved}, .cost = moved.cost},
+                                                     PoolPaths{.units = {paths}, .cost = paths.cost});
+                    report << "[vg call] assembly unit " << unit.name << " site " << label
+                           << growth_text(grown->moves, guides, better, moved.cost, paths.cost) << endl;
+                    if (better) {
+                        moves = grown->moves;
+                        paths = std::move(moved);
+                    }
                 }
+            } catch (const std::runtime_error& error) {
+                // The paths of the unit as it stands are still good.
+                report << "[vg call] assembly unit " << unit.name << ": not looked at grown: "
+                       << error.what() << endl;
             }
             report << overlap_lines(paths.unlinked, "[vg call] assembly unit " + unit.name);
         } catch (const std::runtime_error& error) {
