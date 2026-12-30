@@ -476,6 +476,9 @@ private:
     size_t flat_wide_cells = (size_t)1 << 30;
     /// The most such alignments made at once, each tracing up to `flat_wide_cells` bytes.
     static constexpr size_t FLAT_WIDE_AT_ONCE = 8;
+    /// The most threads that align the stretches of one strand at once, each tracing up to the cells
+    /// of `flat_aligner`.
+    static constexpr int FLAT_THREADS = 16;
     /// The alignments that do not fit `flat_aligner`'s cells being made now, and what guards
     /// the count and tells a waiting thread that one has ended.
     mutable size_t flat_wide_running = 0;

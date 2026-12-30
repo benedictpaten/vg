@@ -34,6 +34,7 @@
 #include "proposal_step.hpp"
 #include "read_strand_table.hpp"
 #include "repeat_content.hpp"
+#include "stage_timer.hpp"
 #include "../src/snarls.hpp"
 #include "../src/statistics.hpp"
 #include "../src/utility.hpp"
@@ -2388,6 +2389,7 @@ AssemblyProposer::Crew::JobResult AssemblyProposer::Crew::run_job(const Job& job
     Unit& unit = *pool.front();
     JobResult made;
     if (job.kind == Job::Kind::write_reads) {
+        StageTimer timed("unit " + file_safe(sites[unit.members.front()]->id) + ": reads written", 5.0);
         proposer.prepare(parts, sites, pool);
         for (const Assembly& assembly : unit.assemblies) {
             made.read_bases.push_back((double)assembly.bases);
@@ -2395,6 +2397,7 @@ AssemblyProposer::Crew::JobResult AssemblyProposer::Crew::run_job(const Job& job
     } else if (job.kind == Job::Kind::finish) {
         UnitResult& result = results[job.unit];
         std::ostringstream report;
+        StageTimer timed("unit " + unit.name + ": finished on " + std::to_string(job.threads) + " threads", 5.0);
         // As many runs of giraffe can go at once as there are threads for runs that ask for the
         // most.
         const RealignRunner realigner{[this, &held](vector<RealignTask>& tasks) {
@@ -2424,6 +2427,7 @@ AssemblyProposer::Crew::JobResult AssemblyProposer::Crew::run_job(const Job& job
                 return made;
             }
         }
+        StageTimer timed("unit " + unit.name + ": assembled", 5.0);
         made.contigs = proposer.assemble(assembly, directory, job.threads, coverage, stop);
     }
     return made;
@@ -3455,6 +3459,7 @@ optional<SpanRefusal> AssemblyProposer::file_run(
                 run.called.push_back(std::move(called));
             }
         }
+        StageTimer timed("unit " + unit.name + ": site made", 2.0);
         build(run);
         why = SpanRefusal::not_made;
     }
@@ -3894,6 +3899,7 @@ RunLengthCounts AssemblyProposer::keep_run_lengths(
         return lengths;
     }
     // The assembler's reads miscount long runs, and nothing after this corrects them.
+    StageTimer timed("alleles' run lengths", 2.0);
     array<string, 2> called;
     for (int strand = 0; strand < 2; ++strand) {
         called[strand] = surely_called(parts, selected, crossed, *windows[strand]);
@@ -4280,6 +4286,7 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
     } else if (!windows[0] || !windows[1]) {
         paths.declined = "one_strand";
     } else {
+        StageTimer timed("unit " + unit.name + ": paths traced", 2.0);
         array<ScaffoldGuide, 2> guides = guides_of(windows);
         vector<NamedBases> named;
         for (const ScaffoldContig& contig : contigs) {
@@ -4687,6 +4694,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
     if (refused != nullptr) {
         *refused = {false, false};
     }
+    StageTimer timed("unit " + unit_name + ": alleles placed", 2.0);
     // Each strand's allele and where it is placed on the strand's called walk.
     array<optional<Placement>, 2> placements;
     string alleles[2];
@@ -4781,7 +4789,9 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                                            .edits = std::move(placements[strand]->edits)});
     }
     if (!proposals.empty() && !options.no_realign) {
+        timed.next("unit " + unit_name + ": reads gathered");
         const vector<ReadRecord> region = region_of(parts, scored, both);
+        timed.next("unit " + unit_name + ": reads realigned");
         realign(parts, both, region, proposals, counts, run_tasks);
         if (!proposals.empty()) {
             auto fit_of = [&](const array<shared_ptr<const RealignedReads>, 2>& reads) {
@@ -4805,6 +4815,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
             }
             if (aligned) {
                 // Reads align to what is filled in as called, and that does not make it assembled.
+                timed.next("unit " + unit_name + ": fit of the pair");
                 PairFit fit = fit_of(by_paths);
                 for (const optional<ScaffoldedAllele>& allele : scaffolded) {
                     fit.unspanned += allele ? allele->fill_bases : 0;
@@ -4828,6 +4839,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                      << " bases no read runs through or filled in, " << breaks->breaks.size()
                      << " places no read links across";
                 if (fit.flawed() && check != nullptr) {
+                    timed.next("unit " + unit_name + ": the scaffolder's alleles");
                     const array<optional<ScaffoldedAllele>, 2> others = check->scaffolded();
                     vector<pair<int, string>> alleles;
                     for (int strand = 0; strand < 2; ++strand) {

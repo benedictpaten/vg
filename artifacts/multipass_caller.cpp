@@ -7,6 +7,7 @@
 #include <omp.h>
 
 #include "multipass_caller.hpp"
+#include "stage_timer.hpp"
 #include "symbolic_allele.hpp"
 #include "../src/utility.hpp"
 
@@ -91,8 +92,10 @@ void MultiPassCaller::call(GraphCaller::RecurseType recurse_type,
     }
 
     // The direct pass.
+    StageTimer stage("direct pass");
     walker.walk(recurse_type, snarl_batch_window, show_progress,
                 [&](const net_handle_t& site) { return tree_genotyper.genotype(site); });
+    stage.next("edit sites outside the snarls");
     if (off_panel.is_enabled()) {
         // The edit sites no site holds. A windowed source has counted only the windows the sites
         // fetched, so first it counts every window of the called reference paths: then it has the
@@ -126,10 +129,14 @@ void MultiPassCaller::call(GraphCaller::RecurseType recurse_type,
     }
     release_reads();
 
+    stage.next("first linkage pass");
     // Round 1's linkage pass, then read phasing and any further rounds, then the render.
     run_linkage_pass();
+    stage.next("phasing, new alleles and re-genotyping");
     phase_and_regenotype();
+    stage.next("records");
     render_retained_records();
+    stage.next("mosaic, graph and marks");
     // Anchors are collected while records are built, so they are written afterwards. Does nothing
     // unless anchors are on. The render marked the called walks across the fill points, so the
     // fill anchors are made now.
@@ -882,7 +889,9 @@ void MultiPassCaller::plan_flat_records() {
     for (size_t i = 0; i < roots.size(); ++i) {
         can[i] = can_flatten(*roots[i]);
     }
+    StageTimer stage("records: flat records: runs");
     const vector<FlatRunPlan> runs = flat_runs(roots, can);
+    stage.next("records: flat records: alignment");
     // Align the runs longest first, so that a long run does not start last and keep one thread
     // busy after the others have finished.
     vector<size_t> run_bases(runs.size());
@@ -897,9 +906,8 @@ void MultiPassCaller::plan_flat_records() {
     // The sites under the sites of each run that is written, and the edit sites between them.
     vector<vector<size_t>> under(runs.size());
     vector<vector<size_t>> between(runs.size());
-#pragma omp parallel for schedule(dynamic, 1)
-    for (size_t k = 0; k < longest_first.size(); ++k) {
-        const size_t r = longest_first[k];
+    auto align_run = [&](size_t r) {
+        StageTimer one("flat run of " + std::to_string(run_bases[r]) + " bases", 5.0);
         auto write = [&](const FlatRunPlan& plan) {
             FlatRefusal refused{};
             if (!align_flat_run(plan, refused)) {
@@ -932,6 +940,16 @@ void MultiPassCaller::plan_flat_records() {
                 write(FlatRunPlan{{site}, {}, {}});
             }
         }
+    };
+    // A run of megabases takes minutes, long after the others have ended. So those are aligned one
+    // after another first, each on all threads, and then the others side by side.
+    size_t apart = 0;
+    while (apart < longest_first.size() && run_bases[longest_first[apart]] >= flat_run_apart_bases) {
+        align_run(longest_first[apart++]);
+    }
+#pragma omp parallel for schedule(dynamic, 1)
+    for (size_t k = apart; k < longest_first.size(); ++k) {
+        align_run(longest_first[k]);
     }
     size_t nested = 0;
     size_t edits = 0;
@@ -1321,8 +1339,11 @@ void MultiPassCaller::add_read_consensus_alleles() {
 
 void MultiPassCaller::phase_and_regenotype() {
     // Round 1 ends with read phasing. Its linkage pass has already run.
+    StageTimer stage("read phasing");
     phase_reads();
+    stage.next("new alleles");
     add_read_consensus_alleles();
+    stage.next("re-genotyping rounds");
     if (rescorer.enabled() && rescorer.passes() >= 2) {
         // Remember every state the rounds reach, so that a cycle is recognised.
         RoundHistory history;
@@ -1335,6 +1356,7 @@ void MultiPassCaller::phase_and_regenotype() {
         // With one pass, compute and report the correction, and keep nothing.
         rescore();
     }
+    stage.next("reports of new alleles");
     // The junctions of the assembled sites, reported once the phase is final.
     AssembledJunctions junctions;
     if (assembly.enabled() && linker.enabled()) {
@@ -1369,6 +1391,7 @@ void MultiPassCaller::phase_and_regenotype() {
 
 void MultiPassCaller::render_retained_records() {
     // Genotypes are final, and the phase is now only written out.
+    StageTimer stage("records: phase sets");
     read_phaser.split_phase_sets(
         staged_sites, phase_table, read_strands,
         [&](const string& contig, size_t phase_set) { return phase_set_id(contig, phase_set); });
@@ -1394,11 +1417,16 @@ void MultiPassCaller::render_retained_records() {
         [&](StagedSite& site, const vector<int>& genotype) { return write_site(site, genotype); },
         show_progress,
         [&]() {
+            stage.next("records: index");
             splicer.index(staged_sites, emit_phasing);
             rendered_sites = staged_sites.by_key();
+            stage.next("records: phase breaks");
             collect_phase_breaks();
+            stage.next("records: flat records");
             plan_flat_records();
+            stage.next("records: marks");
             collect_assembly_marks();
+            stage.next("records: strands kept");
             if (nested_check || check_paths) {
                 // Each strand at each top-level site, as the splicer spells it, before the sites
                 // are freed as they are rendered.
@@ -1480,6 +1508,7 @@ void MultiPassCaller::render_retained_records() {
                     }
                 });
             }
+            stage.next("records: lines");
         });
     if (nested_check) {
         check_nested_records(*nested_check);
@@ -1837,7 +1866,9 @@ void MultiPassCaller::finalise_linkage_outputs() {
         }
         // An exact mosaic also covers the genotyped sites with no record, since a strand's
         // haplotype can take another allele than the called one there too.
+        StageTimer stage("mosaic");
         mosaic_writer.write(written, panel_lookup, sample_name, &phase_table.calls(), &graph);
+        stage.next("graph out");
         if (graph_out.enabled()) {
             write_graph_out();
         }
@@ -1984,6 +2015,7 @@ void MultiPassCaller::configure(const Settings& settings) {
     set_regenotype(settings.regenotype, settings.regenotype_params, settings.regenotype_passes);
     set_group_candidates(settings.group_candidates);
     set_show_progress(settings.show_progress);
+    StageTimer::enabled = settings.show_progress;
     set_snarl_batching(settings.snarl_batch_window);
     if (settings.reference_only.has_value()) {
         set_reference_only(*settings.reference_only);

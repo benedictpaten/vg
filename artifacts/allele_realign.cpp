@@ -13,6 +13,7 @@
 
 #include "../src/utility.hpp"
 #include "external_program.hpp"
+#include "stage_timer.hpp"
 
 namespace vg::multipass {
 
@@ -175,6 +176,7 @@ Realigned realign_reads(const vector<string>& alleles, const vector<ReadRecord>&
         alignment.set_mapping_quality(read.mapping_quality);
         target.aligned[k].emplace(std::move(alignment), read.bases);
     };
+    StageTimer timed("realignment: indexes", 5.0);
     // Each allele's graph and indexes are built at once, each on threads of its own: an allele of
     // megabases takes tens of seconds, much of it on one thread.
     {
@@ -188,6 +190,7 @@ Realigned realign_reads(const vector<string>& alleles, const vector<ReadRecord>&
             builder.join();
         }
     }
+    timed.next("realignment: giraffe");
     // The runs of giraffe. Each run loads its allele's indexes again and starts on few reads at a
     // time, so an allele's reads are split only as far as it takes for the alleles' runs to fill
     // the runs that can go at once three times over, and into runs of no fewer than
@@ -395,9 +398,20 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
         vector<int32_t> through(own.length + 1, 0);
         // Those with it between two of their bases that only this allele has.
         vector<int32_t> linking(own.length + 1, 0);
-        for (const auto& [name, packed] : own.by_read) {
+        // What one read says: its score, and the places it says something of, as they are counted
+        // below.
+        struct Said {
+            int64_t score = 0;
+            optional<pair<size_t, size_t>> linking;
+            AllelePlaces alike;
+            vector<size_t> unlike;
+            optional<pair<size_t, size_t>> across;
+            optional<pair<size_t, size_t>> through;
+        };
+        auto say = [&](const string& name, const PackedAlignment& packed) {
+            Said said;
             if (!packed.aligned()) {
-                continue;
+                return said;
             }
             const bool on_site = counted(name);
             const auto there = other.by_read.find(name);
@@ -405,11 +419,11 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
                                               || !there->second.aligned()
                                           ? 0 : there->second.score();
             if (elsewhere > packed.score()) {
-                continue;
+                return said;
             }
             const Alignment read = packed.unpack();
             // A read that fits both alike is counted once.
-            fit.score += !on_site || (elsewhere == read.score() && strand == 1) ? 0 : read.score();
+            said.score = !on_site || (elsewhere == read.score() && strand == 1) ? 0 : read.score();
             size_t aligned = 0;
             for (const Mapping& mapping : read.path().mapping()) {
                 for (const Edit& edit : mapping.edit()) {
@@ -417,15 +431,12 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
                 }
             }
             if ((double)aligned < UNEXPLAINED_ALIGNED * (double)read.sequence().size()) {
-                continue;
+                return said;
             }
             const bool placed = on_site && read.mapping_quality() >= UNEXPLAINED_MAPQ;
             if (elsewhere < read.score()) {
-                if (const auto span = told_apart(read, elsewhere > 0 ? there->second.unpack() : Alignment(),
-                                                 own.length, other.length, strand, alike)) {
-                    ++linking[span->first];
-                    --linking[span->second];
-                }
+                said.linking = told_apart(read, elsewhere > 0 ? there->second.unpack() : Alignment(),
+                                          own.length, other.length, strand, said.alike);
             }
             size_t first = own.length, last = 0;
             for (const Mapping& mapping : read.path().mapping()) {
@@ -448,7 +459,7 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
                                                   ? reverse_complement(edit.sequence()[i]) : edit.sequence()[i];
                             const size_t code = string("ACGT").find(base);
                             if (code != string::npos) {
-                                ++unlike[4 * (position.is_reverse() ? at + from - 1 - i : at + i) + code];
+                                said.unlike.push_back(4 * (position.is_reverse() ? at + from - 1 - i : at + i) + code);
                             }
                         }
                     }
@@ -456,12 +467,40 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
                 }
             }
             if (placed && first < last) {
-                ++across[first];
-                --across[last];
+                said.across = {first, last};
             }
             if (last > first + 2 * THROUGH_MARGIN) {
-                ++through[first + THROUGH_MARGIN];
-                --through[last - THROUGH_MARGIN];
+                said.through = {first + THROUGH_MARGIN, last - THROUGH_MARGIN};
+            }
+            return said;
+        };
+        // The reads are looked at on several threads, so many at a time, and counted in their order.
+        constexpr size_t AT_ONCE = 1024;
+        vector<const pair<const string, PackedAlignment>*> all;
+        for (const auto& read : own.by_read) {
+            all.push_back(&read);
+        }
+        auto count = [](vector<int32_t>& steps, const optional<pair<size_t, size_t>>& span) {
+            if (span) {
+                ++steps[span->first];
+                --steps[span->second];
+            }
+        };
+        for (size_t begin = 0; begin < all.size(); begin += AT_ONCE) {
+            vector<Said> said(std::min(AT_ONCE, all.size() - begin));
+#pragma omp parallel for schedule(dynamic, 4)
+            for (size_t k = 0; k < said.size(); ++k) {
+                said[k] = say(all[begin + k]->first, all[begin + k]->second);
+            }
+            for (const Said& one : said) {
+                fit.score += one.score;
+                count(linking, one.linking);
+                count(across, one.across);
+                count(through, one.through);
+                for (const size_t place : one.unlike) {
+                    ++unlike[place];
+                }
+                alike.insert(alike.end(), one.alike.begin(), one.alike.end());
             }
         }
         std::partial_sum(across.begin(), across.end(), across.begin());

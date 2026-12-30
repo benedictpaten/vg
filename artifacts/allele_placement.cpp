@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <omp.h>
 #include <utility>
 
@@ -197,6 +198,46 @@ static vector<Anchor> find_anchors(const string& first, const string& second,
     return anchors;
 }
 
+void align_apart(size_t count, int most_threads, const function<size_t(size_t)>& cells,
+                 const function<void(size_t)>& align) {
+    // Fewer cells than this are aligned in less time than it takes to hand them out many times over.
+    constexpr size_t worth_a_task = 1 << 18;
+    auto align_all = [&]() {
+        vector<pair<size_t, size_t>> large;
+        for (size_t s = 0; s < count; ++s) {
+            if (const size_t of = cells(s); of >= worth_a_task) {
+                large.emplace_back(of, s);
+            }
+        }
+        // The largest first, so that none starts last and is waited for alone.
+        std::ranges::sort(large, std::greater<>());
+        for (const pair<size_t, size_t>& one : large) {
+            const size_t s = one.second;
+#pragma omp task firstprivate(s) shared(align)
+            align(s);
+        }
+        for (size_t s = 0; s < count; ++s) {
+            if (cells(s) < worth_a_task) {
+                align(s);
+            }
+        }
+#pragma omp taskwait
+    };
+    const int threads = std::min(omp_get_max_threads(), most_threads);
+    if (omp_in_parallel()) {
+        // The threads of the team that have nothing else to do take the tasks.
+        align_all();
+    } else if (threads > 1 && count > 1) {
+#pragma omp parallel num_threads(threads)
+#pragma omp single
+        align_all();
+    } else {
+        for (size_t s = 0; s < count; ++s) {
+            align(s);
+        }
+    }
+}
+
 /// Add to `runs` the alignment of `first` to `second` with `aligner`, and return false, adding
 /// nothing, if it does not fit the aligner's limits.
 static bool add_aligned(const string& first, const string& second,
@@ -291,7 +332,7 @@ static void add_anchored(const string& first, const string& second, size_t pass,
         return;
     }
     // The stretches before each anchor and after the last, which are aligned apart from one
-    // another: on threads, where this is not already one of several, and then joined in order.
+    // another, and then joined in order.
     struct Stretch {
         size_t first;
         size_t first_end;
@@ -318,11 +359,10 @@ static void add_anchored(const string& first, const string& second, size_t pass,
             add_anchored(part_first, part_second, 0, true, aligner, aligned[s]);
         }
     };
-    const int threads = omp_in_parallel() ? 1 : std::min(omp_get_max_threads(), placement_threads);
-#pragma omp parallel for num_threads(threads) schedule(dynamic, 1) if(threads > 1)
-    for (size_t s = 0; s < stretches.size(); ++s) {
-        align_stretch(s);
-    }
+    align_apart(stretches.size(), placement_threads, [&](size_t s) {
+        return (stretches[s].first_end - stretches[s].first)
+               * (stretches[s].second_end - stretches[s].second);
+    }, align_stretch);
     for (size_t s = 0; s < stretches.size(); ++s) {
         for (const AlignmentRun& run : aligned[s]) {
             append_run(runs, run.op, run.length);
