@@ -1325,6 +1325,18 @@ TEST_CASE("The reads realigned at a site are all those with a record on its node
     REQUIRE(own_shares({{"low", "near_only"}, {"low", "elsewhere"}, {"on_walk"}}, own) == vector<double>{1.0, 0.5, 1.0});
 }
 
+TEST_CASE("A pool with more bases of reads than there can be is taken out whole", "[assembly_proposer]") {
+    vector<PoolUnit> units(5);
+    for (size_t u = 0; u < units.size(); ++u) {
+        units[u].bases = 100 * (u + 1);
+    }
+    // 300 bases, the most there can be, and 700.
+    vector<vector<size_t>> pools{{0, 1}, {2, 3}};
+    const vector<vector<size_t>> oversized = take_oversized(pools, units, 300);
+    REQUIRE(pools == vector<vector<size_t>>{{0, 1}});
+    REQUIRE(oversized == vector<vector<size_t>>{{2, 3}});
+}
+
 TEST_CASE("Units are pooled where their reads' secondary records link them both ways, near each other",
           "[assembly_proposer][pool_links]") {
     // Units of 1,000 reads, on one path unless said otherwise, 1 Mb apart.

@@ -252,6 +252,10 @@ struct AssemblyOptions {
     /// GAF with no secondary records (`tp:A:S`) pools nothing.
     bool auto_pool = true;
     double pool_link_fraction = 0.05;
+    /// The most bases of reads in a pool the links make, as `take_oversized` sums them. hifiasm run on
+    /// its own peaked at 20 to 23 GB for each Gb of reads of two such pools; the largest pool seen has 0.5 Gb
+    /// and the largest unit 0.8 Gb, on chr9.
+    size_t most_pool_bases = 1'500'000'000;
     /// Whether only units within `pool_distance` bases on one reference path are pooled, neither of
     /// them a repeat run, and the sites of units pooled are made alleles one by one, as before units
     /// were pooled by their links alone. Kept for comparing the two; not for use.
@@ -614,6 +618,8 @@ string join_summary(const AssemblyCounts& counts);
 struct PoolUnit {
     string name;
     size_t reads = 0;
+    /// The bases of those reads.
+    size_t bases = 0;
     string path;
     int64_t start = 0;
     int64_t end = 0;
@@ -653,6 +659,11 @@ vector<vector<size_t>> pool_units(const vector<PoolUnit>& units,
                                   const map<pair<size_t, size_t>, size_t>& links,
                                   double fraction, const optional<int64_t>& distance,
                                   vector<PoolLink>& found);
+
+/// Take out of `pools`, indices in `units`, those whose units' reads have more than `most` bases in all, and
+/// return them: their units are assembled each alone.
+vector<vector<size_t>> take_oversized(vector<vector<size_t>>& pools, const vector<PoolUnit>& units,
+                                      size_t most);
 
 /// Return, for each unit, how many of the reads named in `secondaries[u]`, those with a secondary
 /// record on its nodes, are in no unit's reads, `primaries`: their primary records are elsewhere, in

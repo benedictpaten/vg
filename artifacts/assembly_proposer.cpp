@@ -2807,6 +2807,25 @@ static string unit_names(const vector<size_t>& pool, const vector<PoolUnit>& uni
     return names;
 }
 
+/// Return the bases of the reads of the units of `pool`, a read of several units counted in each.
+static size_t pool_bases(const vector<size_t>& pool, const vector<PoolUnit>& units) {
+    size_t bases = 0;
+    for (const size_t u : pool) {
+        bases += units[u].bases;
+    }
+    return bases;
+}
+
+vector<vector<size_t>> take_oversized(vector<vector<size_t>>& pools, const vector<PoolUnit>& units,
+                                      size_t most) {
+    vector<vector<size_t>> oversized, kept;
+    for (vector<size_t>& pool : pools) {
+        (pool_bases(pool, units) > most ? oversized : kept).push_back(std::move(pool));
+    }
+    pools = std::move(kept);
+    return oversized;
+}
+
 vector<size_t> AssemblyProposer::pool_together(const Parts& parts, const vector<StagedSite*>& sites,
                                                const vector<size_t>& selected,
                                                const vector<array<optional<Window>, 2>>& windows,
@@ -2940,7 +2959,9 @@ vector<vector<size_t>> AssemblyProposer::link_units(const Parts& parts,
         const vector<pair<nid_t, nid_t>> ranges = id_ranges(nodes[u]);
         auto take = [&](const SiteRead& read) {
             if (bases_on_nodes(graph, *read.aln, nodes[u]) >= min_window_bases) {
-                primaries[u].insert(read.aln->name());
+                if (primaries[u].insert(read.aln->name()).second) {
+                    described[u].bases += read.aln->sequence().size();
+                }
             }
         };
         parts.read_source->for_each_read_uncounted(ranges, take);
@@ -2951,13 +2972,20 @@ vector<vector<size_t>> AssemblyProposer::link_units(const Parts& parts,
     vector<PoolLink> found;
     vector<vector<size_t>> pools =
         pool_units(described, links, options.pool_link_fraction, distance, found);
+    const vector<vector<size_t>> oversized = take_oversized(pools, described, options.most_pool_bases);
     if (options.report) {
         for (const PoolLink& link : found) {
             cerr << pool_link_line(described, link) << endl;
         }
         for (const vector<size_t>& pool : pools) {
             cerr << "[vg call] assembly: pooled by their reads' secondary records: "
-                 << unit_names(pool, described) << endl;
+                 << unit_names(pool, described) << " (" << pool_bases(pool, described)
+                 << " bases of reads)" << endl;
+        }
+        for (const vector<size_t>& pool : oversized) {
+            cerr << "[vg call] assembly: not pooled, though their reads' secondary records link them, as"
+                 << " their reads have " << pool_bases(pool, described) << " bases and a pool at most "
+                 << options.most_pool_bases << ": " << unit_names(pool, described) << endl;
         }
         if (!distance) {
             const vector<size_t> outside = links_outside(secondaries, primaries);
