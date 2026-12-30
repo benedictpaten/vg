@@ -46,6 +46,10 @@ struct Matched {
     vector<int64_t> dearer;
 };
 
+/// The most bytes that the parts of a search that are still open may have. The search ends there, as it
+/// does where it has spent its budget.
+constexpr size_t MOST_OPEN = 2'000'000'000;
+
 /// The work of `cheapest_paths`.
 class Search {
 public:
@@ -94,11 +98,19 @@ private:
         /// The parts by the least that a pair in them costs, and then in order.
         std::map<pair<int64_t, size_t>, Open> open;
         size_t made = 0;
+        /// The bytes of the open parts, about.
+        size_t bytes = 0;
         /// The cheapest pair so far.
         optional<Matched> best;
         /// What a pair can cost at most to be of use.
         int64_t limit = std::numeric_limits<int64_t>::max();
     };
+
+    static size_t bytes_of(const Hunt::Open& open) {
+        return sizeof(Hunt::Open) + (open.part.uses.size() + open.part.unitigs.size()) * sizeof(Range)
+               + open.matched.uses.size() * sizeof(int) + open.matched.dearer.size() * sizeof(int64_t)
+               + open.crossed.size();
+    }
 
     struct Found {
         optional<Matched> pair;
@@ -595,7 +607,9 @@ void Search::add(Hunt& hunt, Part part) {
         hunt.best = std::move(pair);
     }
     const std::pair<int64_t, size_t> key(matched->cost, hunt.made++);
-    hunt.open.emplace(key, Hunt::Open{std::move(part), std::move(*matched), is_pair, std::move(crossed)});
+    Hunt::Open open{std::move(part), std::move(*matched), is_pair, std::move(crossed)};
+    hunt.bytes += bytes_of(open);
+    hunt.open.emplace(key, std::move(open));
 }
 
 void Search::split(Hunt& hunt, const Hunt::Open& from) {
@@ -646,7 +660,7 @@ Search::Found Search::cheapest_in(Part part, int64_t limit, bool any, optional<M
             found.least = hunt.best ? hunt.best->cost : found.least;
             break;
         }
-        if (spent > budget || (any && hunt.best)) {
+        if (spent > budget || hunt.bytes > MOST_OPEN || (any && hunt.best)) {
             found.least = hunt.open.begin()->first.first;
             break;
         }
@@ -657,6 +671,7 @@ Search::Found Search::cheapest_in(Part part, int64_t limit, bool any, optional<M
         }
         const Hunt::Open next = std::move(at->second);
         hunt.open.erase(at);
+        hunt.bytes -= bytes_of(next);
         split(hunt, next);
     }
     found.pair = std::move(hunt.best);
