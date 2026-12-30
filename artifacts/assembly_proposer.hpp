@@ -30,6 +30,7 @@
 #include "proposal_parts.hpp"
 #include "read_consensus.hpp"
 #include "region_marks.hpp"
+#include "divergent_units.hpp"
 #include "repeat_units.hpp"
 #include "unit_path.hpp"
 
@@ -259,6 +260,9 @@ struct AssemblyOptions {
     /// Which stretches of a chain are assembled as one site because they hold copies of a repeat
     /// that the reads cannot tell apart (`repeat_units`).
     RepeatUnitOptions repeat_units;
+    /// Which stretches of a chain are assembled as one site because many of the reads there differ from
+    /// the graph by more than their errors (`divergent_units`).
+    DivergentUnitOptions divergent_units;
     /// The alleles of a repeat unit take the length their strand is called with of a run of one base
     /// of this many bases or more (`ReadConsensusParams::homopolymer_min_run`), as read consensus's
     /// do, since their sites do not go to it. 0 leaves the assembler's lengths.
@@ -372,13 +376,15 @@ struct AssemblyCounts {
     AssemblyCounts& operator+=(const AssemblyCounts& other);
 };
 
-/// A run of a chain's top-level sites to assemble as one site (`repeat_units`).
+/// A run of a chain's top-level sites to assemble as one site (`repeat_units`, `divergent_units`).
 struct RepeatRun {
     /// Some of its sites in the order of the chain: the first and the last that a strand crosses,
     /// and enough between them for the windows of neighbours to share nodes.
     vector<StagedSite*> members;
     /// All of its sites.
     unordered_set<const StagedSite*> sites;
+    /// Whether it is there because its reads differ from the graph, and not for the copies of a repeat.
+    bool divergent = false;
 };
 
 /// Why the selected sites of a unit are not made one site across their run.
@@ -880,7 +886,9 @@ public:
                      const vector<RepeatRun>& repeats = {});
 
     /// Find the runs of the chains of `top_level`, the top-level sites with a phase and a call, that
-    /// hold copies of a repeat, to assemble each as one site (`repeat_units`).
+    /// hold copies of a repeat, or many reads that differ from the graph by more than their errors, to
+    /// assemble each as one site (`repeat_units`, `divergent_units`). A run of the second kind that
+    /// shares a stretch with one of the first is not made, since the first has its reads.
     vector<RepeatRun> repeat_runs(const Parts& parts, const AlleleSplicer& splicer,
                                   const vector<StagedSite*>& top_level) const;
 

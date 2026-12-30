@@ -175,8 +175,9 @@ struct AssemblyProposer::Unit {
     const array<optional<Window>, 2>* pool_windows = nullptr;
     /// Where the bounds of its site or run moved for those paths (`grown_to_assembly`).
     array<optional<ScaffoldBoundPair>, 2> pool_moves;
-    /// Whether it is a repeat run (`repeat_runs`).
+    /// Whether it is a run of `repeat_runs`, and whether one made for its divergent reads.
     bool repeat = false;
+    bool divergent = false;
     /// Its report line on its reads, under `AssemblyOptions::report`, written once all units'
     /// reads are.
     string report;
@@ -1404,6 +1405,7 @@ AssemblyProposer::Selection AssemblyProposer::select(const Parts& parts,
         Unit& unit = units[root(k)];
         unit.pooled = pooled[root(k)];
         unit.repeat = in_run[k];
+        unit.divergent = in_run[k] && repeats[run_of_site.at(sites[selected[k]])].divergent;
         unit.members.push_back(selected[k]);
         unit.top_members.push_back(top_index.at(sites[selected[k]]));
         unit.windows.push_back(std::move(windows[k]));
@@ -1546,6 +1548,8 @@ vector<RepeatRun> AssemblyProposer::repeat_runs(
         /// The place in `sites` where each block starts, and the end.
         vector<size_t> starts;
         vector<ChainBlock> blocks;
+        /// The same blocks, as the reads that differ from the graph are counted.
+        vector<DivergentBlock> divergent;
     };
     vector<Chain> chains;
     for (size_t t = 0; t < top_level.size(); ++t) {
@@ -1571,6 +1575,9 @@ vector<RepeatRun> AssemblyProposer::repeat_runs(
             chain.blocks.back().length += length;
         }
         chain.starts.push_back(chain.sites.size());
+        for (const ChainBlock& block : chain.blocks) {
+            chain.divergent.push_back({.length = block.length});
+        }
         chains.push_back(std::move(chain));
     }
     // The block of each node of the called walks and junctions of the blocks `from` to before `to`:
@@ -1628,6 +1635,13 @@ vector<RepeatRun> AssemblyProposer::repeat_runs(
             const bool uncertain = !secondary && aln.mapping_quality() < rule.certain_mapq;
             // The record's part on each block, the last one it was on first.
             const size_t first = found.size();
+            // A primary record's aligned bases on each block, and how many are substitutions.
+            struct Compared {
+                size_t block;
+                size_t aligned = 0;
+                size_t substituted = 0;
+            };
+            vector<Compared> compared;
             size_t at = 0;
             for (const Mapping& mapping : aln.path().mapping()) {
                 const size_t from = at;
@@ -1635,6 +1649,18 @@ vector<RepeatRun> AssemblyProposer::repeat_runs(
                 const auto on = block_of.find(mapping.position().node_id());
                 if (on == block_of.end()) {
                     continue;
+                }
+                if (!secondary && options.divergent_units.share > 0.0) {
+                    auto one = std::ranges::find(compared, on->second, &Compared::block);
+                    if (one == compared.end()) {
+                        one = compared.insert(compared.end(), Compared{on->second});
+                    }
+                    for (const Edit& edit : mapping.edit()) {
+                        if (edit.from_length() == edit.to_length()) {
+                            one->aligned += edit.from_length();
+                            one->substituted += edit.sequence().empty() ? 0 : edit.from_length();
+                        }
+                    }
                 }
                 if (!secondary) {
                     const double bases = (double)mapping_from_length(mapping);
@@ -1654,6 +1680,13 @@ vector<RepeatRun> AssemblyProposer::repeat_runs(
                     part->to = at;
                 }
             }
+            if (!compared.empty()) {
+                const double expected = expected_error(aln.quality());
+                for (const Compared& one : compared) {
+                    judge_read(chains[c].divergent[one.block], one.aligned, one.substituted, expected,
+                               options.divergent_units);
+                }
+            }
         };
         auto primary = [&](const SiteRead& read) { count(*read.aln, false); };
         parts.read_source->for_each_read_uncounted(ranges, primary);
@@ -1666,10 +1699,24 @@ vector<RepeatRun> AssemblyProposer::repeat_runs(
     for (size_t c = 0; c < chains.size(); ++c) {
         const Chain& chain = chains[c];
         const BlockLinks links = block_links(std::move(parts_of[c]), chain.blocks.size());
+        vector<std::tuple<size_t, size_t, bool>> units;
         for (const auto& [first, last] : repeat_units(chain.blocks, links, rule)) {
+            units.emplace_back(first, last, false);
+        }
+        const size_t of_repeats = units.size();
+        for (const auto& [first, last] : divergent_units(chain.divergent, options.divergent_units)) {
+            const bool held = std::any_of(units.begin(), units.begin() + of_repeats, [&](const auto& unit) {
+                return first <= std::get<1>(unit) && last >= std::get<0>(unit);
+            });
+            if (!held) {
+                units.emplace_back(first, last, true);
+            }
+        }
+        for (const auto& [first, last, divergent] : units) {
             // The first and the last site that a strand crosses, and between them each site that
             // the next one is more than half a flank of bases after the one taken before it.
             RepeatRun run;
+            run.divergent = divergent;
             vector<StagedSite*>& members = run.members;
             double bases = 0.0;
             size_t before = SIZE_MAX;
@@ -1700,8 +1747,16 @@ vector<RepeatRun> AssemblyProposer::repeat_runs(
             if (members.back() != top_level[before]) {
                 members.push_back(top_level[before]);
             }
-            cerr << "[vg call] assembly: repeat unit " << members.front()->id << ".."
-                 << members.back()->id << " bases " << (size_t)bases << endl;
+            std::ostringstream line;
+            line << "[vg call] assembly: " << (divergent ? "divergent" : "repeat") << " unit "
+                 << members.front()->id << ".." << members.back()->id << " bases " << (size_t)bases;
+            if (divergent) {
+                line << std::fixed << std::setprecision(2) << "; share of divergent reads by block";
+                for (size_t b = first; b <= last; ++b) {
+                    line << ' ' << chain.divergent[b].share();
+                }
+            }
+            cerr << line.str() << endl;
             found.push_back(std::move(run));
         }
     }
@@ -4292,7 +4347,8 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
             detail << (end.telomeres == 0 ? "none" : "apart");
         }
     }
-    report << "[vg call] assembly: contig graph at " << label << (unit.repeat ? " (repeat unit)" : "")
+    report << "[vg call] assembly: contig graph at " << label
+           << (unit.divergent ? " (divergent unit)" : unit.repeat ? " (repeat unit)" : "")
            << ' ' << detail.str() << ";runs=" << lengths.same << ',' << lengths.taken << ','
            << lengths.left << endl;
     const size_t marks = counts.unused.size();
