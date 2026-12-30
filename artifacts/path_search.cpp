@@ -49,7 +49,7 @@ struct Matched {
 /// The work of `cheapest_paths`.
 class Search {
 public:
-    Search(const PathProblem& problem, double budget);
+    Search(const PathProblem& problem, double budget, size_t most_ways = MOST_WAYS);
 
     /// Return the cheapest pair and what the others cost. With `start` the search has that pair to begin
     /// with.
@@ -163,6 +163,13 @@ private:
 
     const PathProblem& problem;
     const double budget;
+    const size_t most_ways;
+    /// The pair that the search began with, and how each unit's paths take it.
+    struct Began {
+        vector<int> uses;
+        vector<vector<int>> of_unit;
+    };
+    optional<Began> began_with;
     double spent = 0.0;
     size_t matchings = 0;
     vector<Join> joins;
@@ -177,8 +184,8 @@ private:
     vector<int64_t> root_dearer;
 };
 
-Search::Search(const PathProblem& p, double b)
-    : problem(p), budget(b), flanks(2 * p.left_out.size()), ends(flanks + 4 * (size_t)p.units) {
+Search::Search(const PathProblem& p, double b, size_t w)
+    : problem(p), budget(b), most_ways(w), flanks(2 * p.left_out.size()), ends(flanks + 4 * (size_t)p.units) {
     for (const PathProblem::Step& step : problem.steps) {
         joins.push_back({step.from ^ 1, step.to, whole_cost(step.cost) + STEP});
     }
@@ -375,8 +382,6 @@ Search::Shares Search::share_out(const Matched& matched) {
         // Any two paths of one unit can be put right.
         return shares;
     }
-    /// How many ways are followed at once.
-    constexpr size_t MOST_WAYS = 1 << 14;
     // Each time that a join is taken is a wire, and its two ends are twice its number and one more.
     vector<size_t> join_of;
     vector<vector<size_t>> at(ends);
@@ -492,7 +497,7 @@ Search::Shares Search::share_out(const Matched& matched) {
             }
             spent += 2.0 * (double)now.size() * (double)other.size();
             now = std::move(then);
-            if (now.size() > MOST_WAYS) {
+            if (now.size() > most_ways) {
                 shares.unknown = true;
                 return shares;
             }
@@ -681,6 +686,10 @@ PathPair Search::as_pair(const Matched& matched) {
     }
     if (problem.units > 1) {
         pair.of_unit = share_out(matched).of_unit;
+        if (pair.of_unit.empty() && began_with && began_with->uses == matched.uses) {
+            // There are too many ways to follow, but of what the search began with one is known.
+            pair.of_unit = began_with->of_unit;
+        }
         for (vector<int>& uses : pair.of_unit) {
             uses.resize(problem.steps.size());
         }
@@ -759,7 +768,12 @@ PathAnswer Search::run(double margin, const optional<PathPair>& start) {
         answer.spent = spent;
         return answer;
     }
-    const Found found = cheapest_in(whole(), any, false, start ? optional(as_matched(*start)) : std::nullopt);
+    optional<Matched> begin;
+    if (start) {
+        begin = as_matched(*start);
+        began_with = Began{begin->uses, start->of_unit};
+    }
+    const Found found = cheapest_in(whole(), any, false, std::move(begin));
     answer.proved = found.proved;
     answer.margins_proved = found.proved;
     answer.least = found.pair || !found.proved ? (double)found.least / PER_UNIT : 0.0;
@@ -979,7 +993,7 @@ PathPair with_group(PathPair all, const PathProblem& problem, const Group& group
         }
         for (size_t i = 0; problem.units > 1 && i < group.steps.size(); ++i) {
             all.of_unit[group.units[k]][group.steps[i]]
-                = own.of_unit.empty() ? own.steps[i] : own.of_unit[k][i];
+                = group.units.size() == 1 ? own.steps[i] : own.of_unit.at(k)[i];
         }
     }
     return all;
@@ -1073,6 +1087,7 @@ optional<PathPair> one_by_one(const PathProblem& problem, double budget, PathAns
             all.steps[s] += paths->steps[s];
         }
         all.fits.insert(all.fits.end(), paths->fits.begin(), paths->fits.end());
+        all.of_unit.push_back(paths->steps);
     }
     return all;
 }
@@ -1096,7 +1111,7 @@ PathAnswer any_paths(const PathProblem& problem, double budget) {
     return answer;
 }
 
-PathAnswer cheapest_paths(const PathProblem& problem, double margin, double budget) {
+PathAnswer cheapest_paths(const PathProblem& problem, double margin, double budget, size_t most_ways) {
     constexpr double none = std::numeric_limits<double>::infinity();
     const size_t steps = problem.steps.size();
     PathAnswer answer;
@@ -1122,7 +1137,7 @@ PathAnswer cheapest_paths(const PathProblem& problem, double margin, double budg
         if (part.units > 1) {
             start = one_by_one(part, share / 4.0, answer);
         }
-        parts.push_back(Search(part, share - (answer.spent - before)).run(margin, start));
+        parts.push_back(Search(part, share - (answer.spent - before), most_ways).run(margin, start));
         const PathAnswer& own = parts.back();
         answer.spent += own.spent;
         answer.matchings += own.matchings;

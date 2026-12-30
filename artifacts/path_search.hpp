@@ -78,6 +78,10 @@ struct PathProblem {
 
 constexpr int MOST_USES = 2;
 
+/// How many ways are followed at once to share a matching out among units. Where there are more, the
+/// matching is taken for none, and what is found without it is not proved.
+constexpr size_t MOST_WAYS = 1 << 14;
+
 /// Two paths of each unit, as how often they take each step, and the fit of each strand's flank on each
 /// side.
 struct PathPair {
@@ -139,7 +143,8 @@ struct PathAnswer {
  * What it had found by then is the answer, and not proved. This is a count and not a time so that a
  * call does not depend on what else the machine does.
  */
-PathAnswer cheapest_paths(const PathProblem& problem, double margin, double budget);
+PathAnswer cheapest_paths(const PathProblem& problem, double margin, double budget,
+                          size_t most_ways = MOST_WAYS);
 
 /// Look for any paths at all, and stop at the first. `pathless` of what it returns is empty where there
 /// are some, and `proved` says whether it is certain that there are none.

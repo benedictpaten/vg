@@ -186,7 +186,7 @@ TEST_CASE("The cheapest two paths of each unit are the cheapest of all, and the 
     const int units = GENERATE(1, 2, 3);
     std::minstd_rand random(11);
     constexpr double margin = 3.5, near = 1e-4;
-    size_t wrong = 0, none = 0, stopped = 0, close = 0, rejoins = 0, not_shared = 0, apart = 0;
+    size_t wrong = 0, none = 0, stopped = 0, close = 0, rejoins = 0, not_shared = 0, apart = 0, begun = 0;
     for (int round = 0; round < (units == 1 ? 3'000 : units == 2 ? 4'000 : 15'000); ++round) {
         PathProblem problem{.units = units};
         const size_t unitigs = (size_t)units + random() % (units == 1 ? 4 : 3);
@@ -229,6 +229,18 @@ TEST_CASE("The cheapest two paths of each unit are the cheapest of all, and the 
                 wrong += answer.proved && answer.best->cost > least + near;
             } else {
                 wrong += answer.proved && !pairs.empty();
+            }
+        }
+        if (units > 1) {
+            // Where no matching of several units can be shared out, there is what the search began with.
+            const PathAnswer unshared = cheapest_paths(problem, margin, 1e18, 0);
+            wrong += unshared.proved && unshared.best && unshared.best->cost > least + near;
+            if (unshared.best) {
+                not_shared += !shared_out(problem, *unshared.best);
+                wrong += !pairs.contains(taken_by(*unshared.best));
+                begun += !unshared.proved;
+            } else {
+                wrong += unshared.proved && !pairs.empty();
             }
         }
         const PathAnswer any = any_paths(problem, 1e18);
@@ -308,6 +320,7 @@ TEST_CASE("The cheapest two paths of each unit are the cheapest of all, and the 
     const size_t some = units == 3 ? 20 : 100;
     REQUIRE((none > some && stopped > some && close > some && rejoins > some));
     REQUIRE((units == 1 ? apart == 0 : apart > 0));
+    REQUIRE((begun > 0) == (units > 1));
 }
 
 TEST_CASE("Units that share no unitig are searched apart, and have the paths that they have alone",
