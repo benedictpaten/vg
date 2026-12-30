@@ -71,6 +71,11 @@ void judge_read(DivergentBlock& block, size_t aligned, size_t substituted, doubl
 vector<pair<size_t, size_t>> divergent_units(const vector<DivergentBlock>& blocks,
                                              const DivergentUnitOptions& options);
 
+/// Return those of `units` that share no block with one of `held`, the units that are there for the copies
+/// of a repeat: those have the blocks' reads already, and keep their ends.
+vector<pair<size_t, size_t>> apart_from(vector<pair<size_t, size_t>> units,
+                                        const vector<pair<size_t, size_t>>& held);
+
 }
 
 #endif

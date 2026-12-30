@@ -254,9 +254,37 @@ TEST_CASE("Both strands' alleles are proposed where either has a large insertion
     SECTION("without a large change on either strand, neither is") {
         REQUIRE(strands_to_propose({small, small}, {true, true}) == array<bool, 2>{false, false});
         REQUIRE(strands_to_propose({small, std::nullopt}, {true, false}) == array<bool, 2>{false, false});
+        // Unless any change counts, as in a unit made for its divergent reads.
+        REQUIRE(strands_to_propose({small, same}, {true, false}, true) == array<bool, 2>{true, false});
+        REQUIRE(strands_to_propose({small, std::nullopt}, {true, false}, true) == array<bool, 2>{true, false});
     }
     SECTION("a strand with no allele is not") {
         REQUIRE(strands_to_propose({std::nullopt, large}, {false, true}) == array<bool, 2>{false, true});
+    }
+}
+
+TEST_CASE("Selected sites are one unit where they are of one run or their windows share a node",
+          "[assembly_proposer][divergent_units]") {
+    const optional<size_t> none;
+    using Ranges = vector<vector<pair<nid_t, nid_t>>>;
+    using Units = vector<size_t>;
+    SECTION("Sites of no run are joined by their windows alone, whatever their order") {
+        REQUIRE(join_sites({none, none, none}, {0, 0, 0}, Ranges{{{50, 60}}, {{1, 10}}, {{8, 50}}}) == Units{0, 0, 0});
+        REQUIRE(join_sites({none, none}, {0, 0}, Ranges{{{1, 10}}, {{11, 20}}}) == Units{0, 1});
+    }
+    SECTION("The sites of a run are one unit though their windows are apart") {
+        REQUIRE(join_sites({0, none, 0}, {0, 0, 0}, Ranges{{{1, 10}}, {{20, 30}}, {{40, 50}}}) == Units{0, 1, 0});
+    }
+    SECTION("A run made for its divergent reads joins the neighbour its window reaches") {
+        REQUIRE(join_sites({0, 0, none}, {0, 0, 0}, Ranges{{{1, 10}}, {{20, 30}}, {{30, 90}}}) == Units{0, 0, 0});
+    }
+    SECTION("One inside a selected site that is not of it joins that site's unit, and does not cut it") {
+        REQUIRE(join_sites({none, 0, 0, none}, {0, 0, 0, 0},
+                           Ranges{{{1, 50}}, {{40, 60}}, {{80, 90}}, {{85, 200}}}) == Units{0, 0, 0, 0});
+    }
+    SECTION("A repeat run beside one, or beside a site, keeps its ends") {
+        REQUIRE(join_sites({0, 0, 1, none}, {0, 0, 1, 0},
+                           Ranges{{{1, 10}}, {{20, 30}}, {{25, 60}}, {{55, 70}}}) == Units{0, 0, 2, 3});
     }
 }
 

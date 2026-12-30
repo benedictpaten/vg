@@ -384,6 +384,7 @@ struct RepeatRun {
     /// All of its sites.
     unordered_set<const StagedSite*> sites;
     /// Whether it is there because its reads differ from the graph, and not for the copies of a repeat.
+    /// It joins the units whose windows reach its own.
     bool divergent = false;
 };
 
@@ -696,9 +697,18 @@ bool has_large_change(const Placement& placed);
 /// has one, and whether the allele `differs` from the bases the strand is called as, get their
 /// allele proposed: where either placement has a large indel, each strand whose allele differs;
 /// otherwise neither. Read consensus no longer takes a site that is made again with an assembled
-/// allele, so the other strand needs its own.
+/// allele, so the other strand needs its own. With `any_change` a strand's allele is proposed wherever
+/// it differs: a unit made for its divergent reads is assembled to replace small variants.
 array<bool, 2> strands_to_propose(const array<optional<Placement>, 2>& placed,
-                                  const array<bool, 2>& differs);
+                                  const array<bool, 2>& differs, bool any_change = false);
+
+/// Return the unit of each selected site, named by the unit's first site. The sites of a run (`run_of`)
+/// are one unit, and so are sites whose windows, the node ids of `ranges`, share a node. A site that
+/// `keeps_ends`, one of a repeat run, is joined to its own run alone. One of a run made for its divergent
+/// reads is joined as any other: what is called there is what an assembly is to replace, and says nothing
+/// of where the unit ends.
+vector<size_t> join_sites(const vector<optional<size_t>>& run_of, const vector<char>& keeps_ends,
+                          const vector<vector<pair<nid_t, nid_t>>>& ranges);
 
 /// Visit the steps that strand `strand` takes after `from`, reading on the way `from` faces:
 /// along the reference path `path`, with the strand's allele of each edit site of `edits_on`
@@ -1202,7 +1212,8 @@ private:
                                            const RealignRunner& run_tasks,
                                            string* why_none = nullptr,
                                            array<bool, 2>* refused = nullptr,
-                                           PathCheck* check = nullptr) const;
+                                           PathCheck* check = nullptr,
+                                           bool any_change = false) const;
 
     /// Add to `counts.unused` a mark of `kind` over the sites from `first` to `last`, with `reason`.
     void mark(const Parts& parts, const StagedSite& first, const StagedSite& last, MarkKind kind,

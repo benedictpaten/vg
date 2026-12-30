@@ -970,8 +970,8 @@ bool has_large_change(const Placement& placed) {
 }
 
 array<bool, 2> strands_to_propose(const array<optional<Placement>, 2>& placed,
-                                  const array<bool, 2>& differs) {
-    const bool large = std::ranges::any_of(placed, [](const optional<Placement>& strand) {
+                                  const array<bool, 2>& differs, bool any_change) {
+    const bool large = any_change || std::ranges::any_of(placed, [](const optional<Placement>& strand) {
         return strand && has_large_change(*strand);
     });
     array<bool, 2> proposed{false, false};
@@ -979,6 +979,56 @@ array<bool, 2> strands_to_propose(const array<optional<Placement>, 2>& placed,
         proposed[strand] = large && placed[strand] && differs[strand];
     }
     return proposed;
+}
+
+vector<size_t> join_sites(const vector<optional<size_t>>& run_of, const vector<char>& keeps_ends,
+                          const vector<vector<pair<nid_t, nid_t>>>& ranges) {
+    vector<size_t> unit_of(run_of.size());
+    std::iota(unit_of.begin(), unit_of.end(), 0);
+    std::function<size_t(size_t)> root = [&](size_t x) {
+        return unit_of[x] == x ? x : unit_of[x] = root(unit_of[x]);
+    };
+    // Each unit's root is its first site, whatever order its sites are joined in.
+    auto join = [&](size_t x, size_t y) {
+        const size_t a = root(x);
+        const size_t b = root(y);
+        if (a != b) {
+            unit_of[std::max(a, b)] = std::min(a, b);
+        }
+    };
+    unordered_map<size_t, size_t> first_of_run;
+    // Two windows share a node where two of their ranges overlap: the ranges of every window, sorted
+    // by their first ids, are swept once, and one that starts at or before the end of the
+    // furthest-reaching so far shares a node with it.
+    vector<std::tuple<nid_t, nid_t, size_t>> swept;
+    for (size_t k = 0; k < run_of.size(); ++k) {
+        if (run_of[k]) {
+            join(k, first_of_run.emplace(*run_of[k], k).first->second);
+        }
+        if (!keeps_ends[k]) {
+            for (const auto& [first, last] : ranges[k]) {
+                swept.emplace_back(first, last, k);
+            }
+        }
+    }
+    std::ranges::sort(swept);
+    bool reached = false;
+    nid_t reach = 0;
+    size_t reacher = 0;
+    for (const auto& [first, last, k] : swept) {
+        if (reached && first <= reach) {
+            join(k, reacher);
+        }
+        if (!reached || last > reach) {
+            reached = true;
+            reach = last;
+            reacher = k;
+        }
+    }
+    for (size_t k = 0; k < unit_of.size(); ++k) {
+        root(k);
+    }
+    return unit_of;
 }
 
 AssemblyProposer::SiteShares AssemblyProposer::share_at(const Parts& parts,
@@ -1335,13 +1385,21 @@ AssemblyProposer::Selection AssemblyProposer::select(const Parts& parts,
         window_nodes.push_back(std::move(site_nodes[i]));
     }
     counted.selected = selected.size();
-    // The units: the selected sites whose windows share a node, in the order of the sites. Each
-    // unit's root is its first site, whatever order its sites are joined in. A window's nodes are
-    // runs of consecutive ids (`id_ranges`), so two windows share a node where two of their runs
-    // overlap: the runs of every window, sorted by their first ids, are swept once, and a run
-    // that starts at or before the end of the furthest-reaching run so far shares a node with it.
-    vector<size_t> unit_of(selected.size());
-    std::iota(unit_of.begin(), unit_of.end(), 0);
+    // The units, each named by its first site.
+    vector<char> in_run(selected.size(), 0);
+    vector<optional<size_t>> runs_of(selected.size());
+    vector<char> keeps_ends(selected.size(), 0);
+    vector<vector<pair<nid_t, nid_t>>> ranges_of(selected.size());
+    for (size_t k = 0; k < selected.size(); ++k) {
+        const auto run = run_of_site.find(sites[selected[k]]);
+        if (run != run_of_site.end()) {
+            in_run[k] = 1;
+            runs_of[k] = run->second;
+            keeps_ends[k] = !repeats[run->second].divergent;
+        }
+        ranges_of[k] = id_ranges(window_nodes[k]);
+    }
+    vector<size_t> unit_of = join_sites(runs_of, keeps_ends, ranges_of);
     std::function<size_t(size_t)> root = [&](size_t x) {
         return unit_of[x] == x ? x : unit_of[x] = root(unit_of[x]);
     };
@@ -1353,41 +1411,6 @@ AssemblyProposer::Selection AssemblyProposer::select(const Parts& parts,
             unit_of[std::max(a, b)] = std::min(a, b);
         }
     };
-    // The sites of each repeat run are one unit, which keeps its ends: no other site joins it.
-    vector<char> in_run(selected.size(), 0);
-    vector<optional<size_t>> first_of_run(repeats.size());
-    for (size_t k = 0; k < selected.size(); ++k) {
-        const auto run = run_of_site.find(sites[selected[k]]);
-        if (run != run_of_site.end()) {
-            in_run[k] = 1;
-            optional<size_t>& first = first_of_run[run->second];
-            first = first.value_or(k);
-            join(k, *first);
-        }
-    }
-    vector<std::tuple<nid_t, nid_t, size_t>> runs;
-    for (size_t k = 0; k < selected.size(); ++k) {
-        if (in_run[k]) {
-            continue;
-        }
-        for (const auto& [first, last] : id_ranges(window_nodes[k])) {
-            runs.emplace_back(first, last, k);
-        }
-    }
-    std::ranges::sort(runs);
-    bool reached = false;
-    nid_t reach = 0;
-    size_t reacher = 0;
-    for (const auto& [first, last, k] : runs) {
-        if (reached && first <= reach) {
-            join(k, reacher);
-        }
-        if (!reached || last > reach) {
-            reached = true;
-            reach = last;
-            reacher = k;
-        }
-    }
     vector<size_t> pooled_sites;
     if (options.pool_near) {
         pooled_sites = pool_together(parts, sites, selected, windows, root, join, in_run);
@@ -1404,8 +1427,9 @@ AssemblyProposer::Selection AssemblyProposer::select(const Parts& parts,
     for (size_t k = 0; k < selected.size(); ++k) {
         Unit& unit = units[root(k)];
         unit.pooled = pooled[root(k)];
-        unit.repeat = in_run[k];
-        unit.divergent = in_run[k] && repeats[run_of_site.at(sites[selected[k]])].divergent;
+        unit.repeat = unit.repeat || in_run[k];
+        unit.divergent = unit.divergent
+                         || (in_run[k] && repeats[run_of_site.at(sites[selected[k]])].divergent);
         unit.members.push_back(selected[k]);
         unit.top_members.push_back(top_index.at(sites[selected[k]]));
         unit.windows.push_back(std::move(windows[k]));
@@ -1700,17 +1724,13 @@ vector<RepeatRun> AssemblyProposer::repeat_runs(
         const Chain& chain = chains[c];
         const BlockLinks links = block_links(std::move(parts_of[c]), chain.blocks.size());
         vector<std::tuple<size_t, size_t, bool>> units;
-        for (const auto& [first, last] : repeat_units(chain.blocks, links, rule)) {
+        const vector<pair<size_t, size_t>> of_repeats = repeat_units(chain.blocks, links, rule);
+        for (const auto& [first, last] : of_repeats) {
             units.emplace_back(first, last, false);
         }
-        const size_t of_repeats = units.size();
-        for (const auto& [first, last] : divergent_units(chain.divergent, options.divergent_units)) {
-            const bool held = std::any_of(units.begin(), units.begin() + of_repeats, [&](const auto& unit) {
-                return first <= std::get<1>(unit) && last >= std::get<0>(unit);
-            });
-            if (!held) {
-                units.emplace_back(first, last, true);
-            }
+        for (const auto& [first, last] :
+             apart_from(divergent_units(chain.divergent, options.divergent_units), of_repeats)) {
+            units.emplace_back(first, last, true);
         }
         for (const auto& [first, last, divergent] : units) {
             // The first and the last site that a strand crosses, and between them each site that
@@ -3431,7 +3451,7 @@ optional<SpanRefusal> AssemblyProposer::file_run(
         parts, unit.name, span.label, first.record_key, span.sites,
         parts.sites->get_site_start(first.net),
         parts.sites->get_site_end(span.sites.back()->net), span.windows, built.alleles, counts,
-        unit.alleles, report, run_tasks, nullptr, &run.refused, check);
+        unit.alleles, report, run_tasks, nullptr, &run.refused, check, unit.divergent);
     if (refused != nullptr) {
         *refused = run.refused[0] || run.refused[1];
     }
@@ -4572,7 +4592,7 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
             parts, unit.name, site.id, site.record_key, {&site},
             parts.sites->get_site_start(site.net), parts.sites->get_site_end(site.net),
             unit.windows[k], done[k].result.alleles, counts, unit.alleles, report, run_tasks,
-            &why_none, &refused, done[k].traced ? &check : nullptr);
+            &why_none, &refused, done[k].traced ? &check : nullptr, unit.divergent);
         if (proposals.empty()
             && (left_to_scaffolder(done[k], check.worse, "worse")
                 || left_to_scaffolder(done[k], (refused[0] || refused[1]) && !unit.repeat, "refused"))) {
@@ -4681,7 +4701,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
         const array<optional<ScaffoldedAllele>, 2>& scaffolded, AssemblyCounts& counts,
         vector<ScaffoldedAllele>& offered, ostream& report,
         const RealignRunner& run_tasks, string* why_none, array<bool, 2>* refused,
-        PathCheck* check) const {
+        PathCheck* check, bool any_change) const {
     const PathPositionHandleGraph& graph = *parts.graph;
     vector<AlleleProposal> proposals;
     if (refused != nullptr) {
@@ -4739,7 +4759,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
             placements[strand] = std::move(placed);
         }
     }
-    const array<bool, 2> kept = strands_to_propose(placements, differs);
+    const array<bool, 2> kept = strands_to_propose(placements, differs, any_change);
     if (options.report) {
         for (int strand = 0; strand < 2; ++strand) {
             if (placements[strand]) {

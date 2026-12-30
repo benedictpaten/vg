@@ -1,5 +1,6 @@
 #include "divergent_units.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -82,6 +83,16 @@ vector<pair<size_t, size_t>> divergent_units(const vector<DivergentBlock>& block
             units.emplace_back(first, last);
         }
     }
+    return units;
+}
+
+vector<pair<size_t, size_t>> apart_from(vector<pair<size_t, size_t>> units,
+                                        const vector<pair<size_t, size_t>>& held) {
+    std::erase_if(units, [&](const pair<size_t, size_t>& unit) {
+        return std::any_of(held.begin(), held.end(), [&](const pair<size_t, size_t>& other) {
+            return unit.first <= other.second && unit.second >= other.first;
+        });
+    });
     return units;
 }
 

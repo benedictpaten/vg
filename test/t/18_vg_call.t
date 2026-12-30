@@ -9,7 +9,7 @@ PATH=../bin:$PATH # for vg
 # FORMAT field shifts every later one, which broke four assertions here that were not
 # testing field order at all -- one of them silently compared BL against a GQ threshold.
 
-plan tests 274
+plan tests 276
 
 # Toy example of hand-made pileup (and hand inspected truth) to make sure some
 # obvious (and only obvious) SNPs are detected by vg call
@@ -1636,6 +1636,49 @@ BEGIN {
   is "$(cat pool.out)" "1" "and a call of one of the chromosomes says that a unit has a partner outside it"
   rm -f pool.gfa pool.reads.fa pool.gbz pool.dist pool.longread.withzip.min pool.longread.zipcodes pool.gaf \
       pool.sorted.gaf.gz pool.sorted.gaf.gz.tbi pool.vcf pool.err pool.near.vcf pool.near.err pool.out
+  # A chromosome with a bubble of one base every kilobase, and on 60 kb of it as many reads again of a sequence that
+  # the graph does not have, 3% unlike it, as those of another chromosome's copy are.
+  awk -v gfa=div.gfa -v fq=div.reads.fq '
+  function base() { seed = (seed * 16807) % 2147483647; return substr("ACGT", int(seed / 65536) % 4 + 1, 1) }
+  function bases(n,   s) { s = ""; while (n-- > 0) s = s base(); return s }
+  function read(name, s,   q) { q = sprintf("%" length(s) "s", ""); gsub(/ /, "I", q); printf "@%s\n%s\n+\n%s\n", name, s, q > fq }
+  BEGIN {
+    seed = 11; n = 400; print "H\tVN:Z:1.1\tRS:Z:GRCh" > gfa
+    for (i = 0; i <= n; i++) {
+      s = bases(999); id = 3 * i + 1; print "S\t" id "\t" s > gfa
+      h0 = h0 s; h1 = h1 s; walk0 = walk0 ">" id; walk1 = walk1 ">" id
+      if (i < n) {
+        print "S\t" id + 1 "\tA" > gfa; print "S\t" id + 2 "\tC" > gfa
+        print "L\t" id "\t+\t" id + 1 "\t+\t0M" > gfa; print "L\t" id "\t+\t" id + 2 "\t+\t0M" > gfa
+        print "L\t" id + 1 "\t+\t" id + 3 "\t+\t0M" > gfa; print "L\t" id + 2 "\t+\t" id + 3 "\t+\t0M" > gfa
+        h0 = h0 "A"; h1 = h1 "C"; walk0 = walk0 ">" id + 1; walk1 = walk1 ">" id + 2
+      }
+    }
+    print "W\tGRCh\t0\tchr1\t0\t" length(h0) "\t" walk0 > gfa
+    print "W\tpanel\t1\tchr1\t0\t" length(h0) "\t" walk0 > gfa; print "W\tpanel\t2\tchr1\t0\t" length(h1) "\t" walk1 > gfa
+    for (at = 1; at + 14999 <= length(h1); at += 600) {
+      read("a" ++k, substr(h0, at, 15000))
+      read("b" ++k, substr(h1, at + 300, 15000))
+    }
+    for (i = 170001; i <= 230000; i++) { x = substr(h0, i, 1); if (++m % 33 == 0) x = x == "A" ? "G" : x == "G" ? "A" : x == "C" ? "T" : "C"; far = far x }
+    for (at = 1; at + 14999 <= length(far); at += 600) read("far" ++k, substr(far, at, 15000))
+  }'
+  vg gbwt -G div.gfa --gbz-format -g div.gbz 2>/dev/null
+  vg autoindex -G div.gbz -w lr-giraffe -p div 2>/dev/null
+  vg giraffe -b hifi -Z div.gbz -d div.dist -m div.longread.withzip.min -z div.longread.zipcodes \
+      -f div.reads.fq > div.gam 2>/dev/null
+  div_call() {
+    vg call div.gbz --read-likelihood --phased --gam div.gam --preset hifi --read-consensus --assemble-alleles --progress \
+        -s samp -t 4 "$@"
+  }
+  div_call > div.vcf 2> div.err
+  is "$(grep -c 'assembly: divergent unit' div.err) $(grep -c '(divergent unit) result=taken' div.err) $(grep -v '^#' div.vcf | cut -f 3 | grep -c '^op')" "1 1 0" \
+     "call: --assemble-alleles assembles a stretch where many reads differ from the graph, and proposes its alleles for changes of one base"
+  div_call --assemble-divergent-share 0 > div.off.vcf 2> div.off.err
+  is "$(grep -c 'divergent unit' div.off.err) $(( $(grep -v '^#' div.off.vcf | cut -f 3 | grep -c '^op') > 100 ))" "0 1" \
+     "and with a share of 0 calls what the reads of the other sequence have"
+  rm -f div.gfa div.reads.fq div.gbz div.dist div.longread.withzip.min div.longread.zipcodes div.gam \
+      div.vcf div.err div.off.vcf div.off.err
 else
-  for i in 1 2 3 4 5 6 7; do is 1 1 "call: --assemble-alleles not tested, as hifiasm or minimap2 is not on PATH"; done
+  for i in 1 2 3 4 5 6 7 8 9; do is 1 1 "call: --assemble-alleles not tested, as hifiasm or minimap2 is not on PATH"; done
 fi

@@ -100,4 +100,15 @@ TEST_CASE("A divergent unit goes to the first block either way whose reads are t
     }
 }
 
+TEST_CASE("A divergent unit that shares a block with a repeat unit is not made, and leaves that as it is",
+          "[assembly_proposer][divergent_units]") {
+    const Units repeats{{10, 20}};
+    REQUIRE(apart_from({{12, 14}}, repeats).empty());
+    REQUIRE(apart_from({{5, 10}}, repeats).empty());
+    REQUIRE(apart_from({{20, 25}}, repeats).empty());
+    REQUIRE(apart_from({{5, 25}}, repeats).empty());
+    REQUIRE(apart_from({{5, 9}, {15, 16}, {21, 25}}, repeats) == Units{{5, 9}, {21, 25}});
+    REQUIRE(apart_from({{5, 9}}, {}) == Units{{5, 9}});
+}
+
 }
