@@ -126,6 +126,21 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         // All but the 31-mers across the ends of the unit.
         REQUIRE(paths.unused < 0.001);
     }
+    SECTION("A unitig left out costs only the share of it that is the unit's") {
+        const string other = sequences.make(50'000);
+        for (const double share : {1.0, 0.5, 0.0}) {
+            const UnitigGraph graph{.unitigs = {{"a", strands[0]}, {"b", strands[1]}, {"c", other}},
+                                    .links = {}, .reads = {20, 20, 20}, .read_starts = 5e-4,
+                                    .share = {1.0, 1.0, share}};
+            const UnitPaths paths = trace_unit(graph, {}, guides, align_by_diagonals);
+            REQUIRE(right_alleles(paths));
+            REQUIRE(paths.left_unitigs == 1);
+            REQUIRE((share == 0.0 ? paths.unused < 0.001 : paths.unused > 0.1));
+            const UnitPaths alone = trace({{"a", strands[0]}, {"b", strands[1]}});
+            // Its reads, and its 31-mers.
+            REQUIRE(paths.cost - alone.cost == Approx(share * (20 + other.size() / 31.0)).epsilon(0.1).margin(1e-6));
+        }
+    }
     SECTION("Where each of two unitigs can go on to either of two others the phase is open") {
         // Both strands have the same 12 kb there, and the assembler links all four ways across it.
         const string same = alleles[0].substr(20'000, 12'000);
@@ -765,6 +780,31 @@ TEST_CASE("Units assembled together have the cheapest paths of all of them toget
         REQUIRE((lacking.units[1].declined == "nopath" && lacking.units[1].proved && !lacking.units[1].alleles[0]));
         REQUIRE((right(lacking.units[0], units[0]) && right(lacking.units[2], units[2])
                  && right(lacking.units[3], units[1])));
+    }
+    SECTION("Ends that the assembler links to nothing are joined by the reads of the units together") {
+        const Unit other = unit_of(sequences.make(50'000));
+        const vector<NamedBases> next{{"c0", units[2].strands[0].substr(0, 58'000)}, {"c1", units[2].strands[1]},
+                                      {"c2", units[2].strands[0].substr(52'000)},
+                                      {"d0", other.strands[0]}, {"d1", other.strands[1]}};
+        const vector<array<ScaffoldGuide, 2>> guides{units[2].guides, other.guides};
+        const PoolPaths without = trace_units(graph_of(next, {}), {}, guides, align_by_diagonals);
+        REQUIRE(without.unlinked.empty());
+        REQUIRE(!(without.declined.empty() && right(without.units[0], units[2])));
+        const ReadSource reads = [&](const function<void(const string&)>& visit) {
+            for (const Unit* unit : {&units[2], &other}) {
+                for (const string& strand : unit->strands) {
+                    for (size_t at = 0; at + 15'000 <= strand.size(); at += 1'000) {
+                        visit(strand.substr(at, 15'000));
+                    }
+                }
+            }
+        };
+        const PoolPaths pool = trace_units(graph_of(next, {}), {}, guides, align_by_diagonals,
+                                           {.joining_reads = reads});
+        REQUIRE((pool.proved && pool.declined.empty()));
+        REQUIRE((right(pool.units[0], units[2]) && right(pool.units[1], other)));
+        REQUIRE(pool.unlinked.size() == 1);
+        REQUIRE(pool.unlinked[0].reads.vouched());
     }
     SECTION("A unitig that no path takes costs only the share of it that is the units'") {
         vector<NamedBases> more = unitigs;

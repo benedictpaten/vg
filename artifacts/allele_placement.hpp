@@ -41,6 +41,16 @@ vector<pair<uint32_t, uint32_t>> chained_matches(const string& first, const stri
                                                  const AnchorPass& pass);
 
 /**
+ * Call `align` with each number under `count`, that of a stretch of an alignment that is aligned
+ * apart from the others, on up to `most_threads` threads, and return once all are done. `cells`
+ * gives how many cells a stretch's matrix has, by which the small ones are not handed out. In a
+ * parallel region this one's team runs them, so that a stretch can have stretches of its own that go
+ * to threads with nothing else to do.
+ */
+void align_apart(size_t count, int most_threads, const function<size_t(size_t)>& cells,
+                 const function<void(size_t)>& align);
+
+/**
  * Align all of `first` to all of `second` with `aligner`, for strings that may be too long for
  * one alignment within its limits: through the chained k-mers they share, each stretch between
  * two of them aligned with `aligner` or anchored again by the k-mers within it (see

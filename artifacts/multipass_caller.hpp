@@ -740,6 +740,8 @@ private:
     static constexpr size_t flat_run_join_bases = 500;
     /// The most bases the reference of a run of several sites can have.
     static constexpr size_t flat_run_max_bases = 50000;
+    /// The bases from which on a run of flat records is aligned by itself, on all threads.
+    static constexpr size_t flat_run_apart_bases = 1000000;
     /// The record keys of the sites in the render queues whose lines are kept out of the
     /// output, because the flat records of a run spell them: the sites nested in a site of the
     /// run, and the edit sites between two of its sites.

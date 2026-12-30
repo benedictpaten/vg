@@ -880,6 +880,10 @@ constexpr int OPT_ASSEMBLE_POOL = 1147;
 constexpr int OPT_ASSEMBLE_NO_AUTO_POOL = 1148;
 constexpr int OPT_ASSEMBLE_POOL_LINK_FRACTION = 1149;
 constexpr int OPT_ASSEMBLE_POOL_DISTANCE = 1150;
+constexpr int OPT_ASSEMBLE_POOL_NEAR = 1175;
+// Not in the help: charge a unit assembled by itself for its own reads alone.
+constexpr int OPT_ASSEMBLE_CHARGE_OWN = 1176;
+constexpr int OPT_ASSEMBLE_DIVERGENT_SHARE = 1177;
 constexpr int OPT_GRAPH_OUT = 1134;
 constexpr int OPT_GAF_OUT = 1135;
 constexpr int OPT_GRAPH_OUT_SPLIT = 1136;
@@ -1081,6 +1085,9 @@ static map<string, OptionGroup> call_option_groups() {
             {"assemble-no-auto-pool", no_argument, nullptr, OPT_ASSEMBLE_NO_AUTO_POOL},
             {"assemble-pool-link-fraction", required_argument, nullptr, OPT_ASSEMBLE_POOL_LINK_FRACTION},
             {"assemble-pool-distance", required_argument, nullptr, OPT_ASSEMBLE_POOL_DISTANCE},
+            {"assemble-pool-near", no_argument, nullptr, OPT_ASSEMBLE_POOL_NEAR},
+            {"assemble-divergent-share", required_argument, nullptr, OPT_ASSEMBLE_DIVERGENT_SHARE},
+            {"assemble-charge-own", no_argument, nullptr, OPT_ASSEMBLE_CHARGE_OWN},
         }}},
         // Re-genotyping needs read phasing, so it is off without it, even where a preset turned it
         // on.
@@ -1404,6 +1411,15 @@ static void apply_call_option(CallOptions& opts, int c, const char* optarg,
         break;
     case OPT_ASSEMBLE_POOL_LINK_FRACTION:
         opts.assembly.pool_link_fraction = parse<double>(optarg);
+        break;
+    case OPT_ASSEMBLE_CHARGE_OWN:
+        opts.assembly.charge_own_reads = true;
+        break;
+    case OPT_ASSEMBLE_DIVERGENT_SHARE:
+        opts.assembly.divergent_units.share = parse<double>(optarg);
+        break;
+    case OPT_ASSEMBLE_POOL_NEAR:
+        opts.assembly.pool_near = true;
         break;
     case OPT_ASSEMBLE_POOL_DISTANCE:
         opts.assembly.pool_distance = parse<int64_t>(optarg);

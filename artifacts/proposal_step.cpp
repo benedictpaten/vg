@@ -9,6 +9,7 @@
 #include "allele_likelihood.hpp"
 #include "parallel_sort.hpp"
 #include "proposal_step.hpp"
+#include "stage_timer.hpp"
 #include "site_values.hpp"
 
 namespace vg::multipass {
@@ -446,6 +447,7 @@ size_t ProposalStep::run(ReadConsensusStep& consensus, AssemblyProposer& assembl
         || !parts.linker->enabled()) {
         return 0;
     }
+    StageTimer stage("new alleles: dispatch");
     // The strands are those of the phase as it is now. The splicer reads the render phases.
     parts.phase_table->freeze_for_render(true);
     AlleleSplicer splicer(*parts.graph, *parts.sites, *parts.phase_table);
@@ -479,7 +481,9 @@ size_t ProposalStep::run(ReadConsensusStep& consensus, AssemblyProposer& assembl
             build_site(parts, splicer, dispatched.top_level, aligner, one, !assembly.realigns());
             let_go(one);
         };
+        stage.next("new alleles: units selected");
         Selection selected = select(parts, splicer, consensus, assembly, nullptr, &dispatched);
+        stage.next("new alleles: units assembled and finished");
         // The units are finished on several threads at once, each making its sites, so the
         // fetches count nothing for the whole of the proposer's work. The proposer fetches through
         // the calculator only to make its sites.
@@ -489,6 +493,7 @@ size_t ProposalStep::run(ReadConsensusStep& consensus, AssemblyProposer& assembl
         calculator.set_counted_fetches(true);
         std::erase_if(assembled, [](const SiteProposals& one) { return !one.site; });
     }
+    stage.next("new alleles: read consensus");
     const vector<StagedSite*> sites =
         assembly.enabled()
             ? consensus_sites(dispatched.phased, dispatched.top_level, assembled, splicer)
@@ -502,6 +507,7 @@ size_t ProposalStep::run(ReadConsensusStep& consensus, AssemblyProposer& assembl
             build_site(parts, splicer, sites, aligner, run);
         });
     }
+    stage.next("new alleles: filed");
     // One commit takes both proposers' sites, in the order of the snarls dispatch visited, so
     // the members are renumbered as indices of both lists together.
     vector<StagedSite*> both = sites;

@@ -9,7 +9,7 @@ PATH=../bin:$PATH # for vg
 # FORMAT field shifts every later one, which broke four assertions here that were not
 # testing field order at all -- one of them silently compared BL against a GQ threshold.
 
-plan tests 271
+plan tests 277
 
 # Toy example of hand-made pileup (and hand inspected truth) to make sure some
 # obvious (and only obvious) SNPs are detected by vg call
@@ -1576,6 +1576,111 @@ BEGIN {
   is "$(cat asm.vcf asm.fa | cksum)" "$(cat asm.again.vcf asm.again.fa | cksum)" "and calling again gives the same"
   rm -f asm.gfa asm.reads.fa asm.gbz asm.dist asm.longread.withzip.min asm.longread.zipcodes asm.gam \
       asm.vcf asm.err asm.fa asm.again.vcf asm.again.fa
+  # Two chromosomes, each with two bubbles of 20 kb close together, which are one unit. A tenth of the reads
+  # also have a secondary record on the same nodes of the other chromosome, as reads of a repeat do.
+  awk -v gfa=pool.gfa -v fa=pool.reads.fa '
+  function base() { seed = (seed * 16807) % 2147483647; return substr("ACGT", int(seed / 65536) % 4 + 1, 1) }
+  function bases(n,   s) { s = ""; while (n-- > 0) s = s base(); return s }
+  BEGIN {
+    seed = 7; n = 100; print "H\tVN:Z:1.1\tRS:Z:GRCh" > gfa
+    for (chrom = 1; chrom <= 2; chrom++) {
+      h0 = h1 = walk0 = walk1 = ""; len = 999
+      for (i = 0; i <= n; i++) {
+        s = bases(999); id = (chrom - 1) * (3 * n + 1) + 3 * i + 1
+        print "S\t" id "\t" s > gfa
+        h0 = h0 s; h1 = h1 s; walk0 = walk0 ">" id; walk1 = walk1 ">" id
+        if (i < n) {
+          big = i == 47 || i == 51
+          a = big ? bases(20000) : "A"; c = big ? bases(20000) : "C"
+          print "S\t" id + 1 "\t" a > gfa; print "S\t" id + 2 "\t" c > gfa
+          print "L\t" id "\t+\t" id + 1 "\t+\t0M" > gfa; print "L\t" id "\t+\t" id + 2 "\t+\t0M" > gfa
+          print "L\t" id + 1 "\t+\t" id + 3 "\t+\t0M" > gfa; print "L\t" id + 2 "\t+\t" id + 3 "\t+\t0M" > gfa
+          own = big ? substr(c, 1, 10000) bases(5000 * chrom) substr(c, 10001) : c
+          h0 = h0 a; h1 = h1 own; walk0 = walk0 ">" id + 1; walk1 = walk1 ">" id + 2
+          len += 999 + length(a)
+        }
+      }
+      print "W\tGRCh\t0\tchr" chrom "\t0\t" len "\t" walk0 > gfa
+      print "W\tpanel\t1\tchr" chrom "\t0\t" len "\t" walk0 > gfa; print "W\tpanel\t2\tchr" chrom "\t0\t" len "\t" walk1 > gfa
+      for (at = 1; at + 14999 <= length(h1); at += 600) {
+        if (at + 14999 <= length(h0)) printf ">a%d\n%s\n", ++k, substr(h0, at, 15000) > fa
+        printf ">b%d\n%s\n", ++k, substr(h1, at + 300, 15000) > fa
+      }
+    }
+  }'
+  vg gbwt -G pool.gfa --gbz-format -g pool.gbz 2>/dev/null
+  vg autoindex -G pool.gbz -w lr-giraffe -p pool 2>/dev/null
+  # The bubbles' nodes are chopped, so a chromosome has 377 nodes in the graph.
+  vg giraffe -b hifi -Z pool.gbz -d pool.dist -m pool.longread.withzip.min -z pool.longread.zipcodes \
+      -f pool.reads.fa -o gaf 2>/dev/null | awk -F '\t' -v OFS='\t' '!/^@/ {
+    print
+    if (++n % 10 == 0) {
+      path = ""; count = split($6, ids, /[<>]/); turns = $6; gsub(/[0-9]/, "", turns)
+      for (i = 2; i <= count; i++) path = path substr(turns, i - 1, 1) (ids[i] > 377 ? ids[i] - 377 : ids[i] + 377)
+      $6 = path; $12 = 0; sub(/tp:A:P/, "tp:A:S"); print
+    }
+  }' > pool.gaf
+  vg gamsort -G pool.gaf 2>/dev/null | bgzip > pool.sorted.gaf.gz
+  tabix -p gaf pool.sorted.gaf.gz
+  pool_call() {
+    vg call pool.gbz --read-likelihood --phased --gaf-reads pool.sorted.gaf.gz --gaf-index pool.sorted.gaf.gz.tbi \
+        --preset hifi --read-consensus --assemble-alleles --progress -s samp -t 4 "$@"
+  }
+  pool_call > pool.vcf 2> pool.err
+  is "$(grep -c 'assembled together with' pool.err) $(grep -c 'paths of 2 units together, .*: found; .* proved 1; .* joins by reads on; ' pool.err) $(grep -c 'contig graph at >[0-9>]*\.\.>.* result=taken' pool.err)" "1 1 2" \
+     "call: --assemble-alleles assembles units of two chromosomes that their reads link together, and makes each one site across its run"
+  pool_call --assemble-pool-near > pool.near.vcf 2> pool.near.err
+  is "$(grep -c 'not pooled, not on one reference path' pool.near.err) $(cksum < pool.vcf)" "1 $(cksum < pool.near.vcf)" \
+     "and calls the same alleles as from an assembly of each"
+  pool_call --assemble-no-read-joins 2>&1 > /dev/null | grep -c 'paths of 2 units together, .* joins by reads off; ' > pool.out
+  is "$(cat pool.out)" "1" "and a pool's paths are given its reads for joins unless they are turned off"
+  pool_call -p GRCh#0#chr1 2>&1 > /dev/null | grep -c 'partner outside this call: ' > pool.out
+  is "$(cat pool.out)" "1" "and a call of one of the chromosomes says that a unit has a partner outside it"
+  rm -f pool.gfa pool.reads.fa pool.gbz pool.dist pool.longread.withzip.min pool.longread.zipcodes pool.gaf \
+      pool.sorted.gaf.gz pool.sorted.gaf.gz.tbi pool.vcf pool.err pool.near.vcf pool.near.err pool.out
+  # A chromosome with a bubble of one base every kilobase, and on 60 kb of it as many reads again of a sequence that
+  # the graph does not have, 3% unlike it, as those of another chromosome's copy are.
+  awk -v gfa=div.gfa -v fq=div.reads.fq '
+  function base() { seed = (seed * 16807) % 2147483647; return substr("ACGT", int(seed / 65536) % 4 + 1, 1) }
+  function bases(n,   s) { s = ""; while (n-- > 0) s = s base(); return s }
+  function read(name, s,   q) { q = sprintf("%" length(s) "s", ""); gsub(/ /, "I", q); printf "@%s\n%s\n+\n%s\n", name, s, q > fq }
+  BEGIN {
+    seed = 11; n = 400; print "H\tVN:Z:1.1\tRS:Z:GRCh" > gfa
+    for (i = 0; i <= n; i++) {
+      s = bases(999); id = 3 * i + 1; print "S\t" id "\t" s > gfa
+      h0 = h0 s; h1 = h1 s; walk0 = walk0 ">" id; walk1 = walk1 ">" id
+      if (i < n) {
+        print "S\t" id + 1 "\tA" > gfa; print "S\t" id + 2 "\tC" > gfa
+        print "L\t" id "\t+\t" id + 1 "\t+\t0M" > gfa; print "L\t" id "\t+\t" id + 2 "\t+\t0M" > gfa
+        print "L\t" id + 1 "\t+\t" id + 3 "\t+\t0M" > gfa; print "L\t" id + 2 "\t+\t" id + 3 "\t+\t0M" > gfa
+        h0 = h0 "A"; h1 = h1 "C"; walk0 = walk0 ">" id + 1; walk1 = walk1 ">" id + 2
+      }
+    }
+    print "W\tGRCh\t0\tchr1\t0\t" length(h0) "\t" walk0 > gfa
+    print "W\tpanel\t1\tchr1\t0\t" length(h0) "\t" walk0 > gfa; print "W\tpanel\t2\tchr1\t0\t" length(h1) "\t" walk1 > gfa
+    for (at = 1; at + 14999 <= length(h1); at += 600) {
+      read("a" ++k, substr(h0, at, 15000))
+      read("b" ++k, substr(h1, at + 300, 15000))
+    }
+    for (i = 170001; i <= 230000; i++) { x = substr(h0, i, 1); if (++m % 33 == 0) x = x == "A" ? "G" : x == "G" ? "A" : x == "C" ? "T" : "C"; far = far x }
+    for (at = 1; at + 14999 <= length(far); at += 600) read("far" ++k, substr(far, at, 15000))
+  }'
+  vg gbwt -G div.gfa --gbz-format -g div.gbz 2>/dev/null
+  vg autoindex -G div.gbz -w lr-giraffe -p div 2>/dev/null
+  vg giraffe -b hifi -Z div.gbz -d div.dist -m div.longread.withzip.min -z div.longread.zipcodes \
+      -f div.reads.fq > div.gam 2>/dev/null
+  div_call() {
+    vg call div.gbz --read-likelihood --phased --gam div.gam --preset hifi --read-consensus --assemble-alleles --progress \
+        -s samp -t 4 "$@"
+  }
+  div_call > div.vcf 2> div.err
+  is "$(grep -c 'assembly: divergent unit' div.err) $(grep -c '(divergent unit) result=taken' div.err) $(grep -v '^#' div.vcf | cut -f 3 | grep -c '^op')" "1 1 0" \
+     "call: --assemble-alleles assembles a stretch where many reads differ from the graph, and proposes its alleles for changes of one base"
+  div_call --assemble-divergent-share 0 > div.off.vcf 2> div.off.err
+  is "$(grep -c 'divergent unit' div.off.err) $(( $(grep -v '^#' div.off.vcf | cut -f 3 | grep -c '^op') > 100 ))" "0 1" \
+     "and with a share of 0 calls what the reads of the other sequence have"
+  rm -f div.gfa div.reads.fq div.gbz div.dist div.longread.withzip.min div.longread.zipcodes div.gam \
+      div.vcf div.err div.off.vcf div.off.err
 else
-  for i in 1 2 3 4; do is 1 1 "call: --assemble-alleles not tested, as hifiasm or minimap2 is not on PATH"; done
+  for i in 1 2 3 4 5 6 7 8 9 10; do is 1 1 "call: --assemble-alleles not tested, as hifiasm or minimap2 is not on PATH"; done
 fi

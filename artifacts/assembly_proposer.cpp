@@ -34,6 +34,7 @@
 #include "proposal_step.hpp"
 #include "read_strand_table.hpp"
 #include "repeat_content.hpp"
+#include "stage_timer.hpp"
 #include "../src/snarls.hpp"
 #include "../src/statistics.hpp"
 #include "../src/utility.hpp"
@@ -124,6 +125,18 @@ struct AssemblyProposer::Assembly {
     int copies = 2;
 };
 
+/// What the units assembled together leave of their contigs, as each is finished.
+struct AssemblyProposer::PoolAlleles {
+    /// The pool's name, its first unit's.
+    string name;
+    /// How many of its units are not finished.
+    size_t left = 0;
+    /// Whether its contigs are counted.
+    bool counted = false;
+    /// The alleles its finished units offered.
+    vector<ScaffoldedAllele> alleles;
+};
+
 struct AssemblyProposer::Unit {
     /// The sites, as indices of the sites the proposer was given, and their windows.
     vector<size_t> members;
@@ -149,11 +162,23 @@ struct AssemblyProposer::Unit {
     vector<size_t> top_members;
     /// The run of a unit of several sites, where they can be one site.
     unique_ptr<Span> span;
-    /// Whether the unit was made of several by `AssemblyOptions::pools`: its sites are never made
-    /// one site.
+    /// Whether its reads were assembled with other units' (`Selected::pools`), or, under
+    /// `AssemblyOptions::pool_near`, whether it was made of several units, whose sites are then never
+    /// made one site.
     bool pooled = false;
-    /// Whether it is a repeat run (`repeat_runs`).
+    /// Where its reads are assembled with other units', or under `AssemblyOptions::charge_own_reads`,
+    /// the names of those that reach the unit itself, with `min_window_bases` bases or more on its
+    /// nodes between its flanks.
+    unordered_set<string> own_reads;
+    /// Where they are, its paths, found with those of the units it is assembled with
+    /// (`trace_pool`), between the flanks of `pool_windows`.
+    optional<UnitPaths> pool_paths;
+    const array<optional<Window>, 2>* pool_windows = nullptr;
+    /// Where the bounds of its site or run moved for those paths (`grown_to_assembly`).
+    array<optional<ScaffoldBoundPair>, 2> pool_moves;
+    /// Whether it is a run of `repeat_runs`, and whether one made for its divergent reads.
     bool repeat = false;
+    bool divergent = false;
     /// Its report line on its reads, under `AssemblyOptions::report`, written once all units'
     /// reads are.
     string report;
@@ -420,6 +445,11 @@ static ReadSource written_reads(const string& directory) {
     return reads_of_file(std::filesystem::exists(fastq) ? fastq : directory + "/reads.fa");
 }
 
+UnitPathOptions path_options(const AssemblyOptions& options, const string& directory) {
+    return {.telomere = options.telomere,
+            .joining_reads = options.read_joins ? written_reads(directory) : ReadSource()};
+}
+
 /// Return the lines, each after `about`, that say what the reads say of the overlaps `unlinked`: first how
 /// many there are, and then each that they can say something of.
 static string overlap_lines(const vector<UnlinkedOverlap>& unlinked, const string& about) {
@@ -469,8 +499,9 @@ static vector<pair<string, string>> gfa_contigs(const string& file) {
 }
 
 /// Return the unitig graph in the GFA `file`: its unitigs, the overlaps between them that are given as
-/// a match alone, and what its reads (the A lines) and their depth (`rd:i:`) say.
-static UnitigGraph gfa_unitigs(const string& file) {
+/// a match alone, and what its reads (the A lines) and their depth (`rd:i:`) say. Where `read_names`
+/// is given, it is set to the names of each unitig's reads.
+static UnitigGraph gfa_unitigs(const string& file, vector<vector<string>>* read_names = nullptr) {
     UnitigGraph graph;
     unordered_map<string, size_t> place;
     vector<pair<double, size_t>> depths;
@@ -494,12 +525,18 @@ static UnitigGraph gfa_unitigs(const string& file) {
             place.emplace(name, graph.unitigs.size());
             graph.unitigs.emplace_back(name, std::move(sequence));
             graph.reads.push_back(0);
+            if (read_names != nullptr) {
+                read_names->emplace_back();
+            }
         } else if (kind == "A") {
             string strand, read;
             size_t at = 0, from = 0, to = 0;
             const auto unitig = place.find(name);
             if (fields >> at >> strand >> read >> from >> to && unitig != place.end()) {
                 ++graph.reads[unitig->second];
+                if (read_names != nullptr) {
+                    (*read_names)[unitig->second].push_back(read);
+                }
                 ++reads;
                 read_bases += to - from;
             }
@@ -609,7 +646,7 @@ ReadAssembler::Contigs HifiasmAssembler::assemble(const string& directory, const
     if (haplotypes) {
         contigs.haplotypes[0] = gfa_contigs(directory + "/asm.bp.hap1.p_ctg.gfa");
         contigs.haplotypes[1] = gfa_contigs(directory + "/asm.bp.hap2.p_ctg.gfa");
-        contigs.unitigs = gfa_unitigs(directory + "/asm.bp.p_utg.gfa");
+        contigs.unitigs = gfa_unitigs(directory + "/asm.bp.p_utg.gfa", &contigs.unitig_reads);
     } else {
         contigs.primary = gfa_contigs(directory + "/asm.bp.p_ctg.gfa");
     }
@@ -970,8 +1007,8 @@ bool has_large_change(const Placement& placed) {
 }
 
 array<bool, 2> strands_to_propose(const array<optional<Placement>, 2>& placed,
-                                  const array<bool, 2>& differs) {
-    const bool large = std::ranges::any_of(placed, [](const optional<Placement>& strand) {
+                                  const array<bool, 2>& differs, bool any_change) {
+    const bool large = any_change || std::ranges::any_of(placed, [](const optional<Placement>& strand) {
         return strand && has_large_change(*strand);
     });
     array<bool, 2> proposed{false, false};
@@ -979,6 +1016,56 @@ array<bool, 2> strands_to_propose(const array<optional<Placement>, 2>& placed,
         proposed[strand] = large && placed[strand] && differs[strand];
     }
     return proposed;
+}
+
+vector<size_t> join_sites(const vector<optional<size_t>>& run_of, const vector<char>& keeps_ends,
+                          const vector<vector<pair<nid_t, nid_t>>>& ranges) {
+    vector<size_t> unit_of(run_of.size());
+    std::iota(unit_of.begin(), unit_of.end(), 0);
+    std::function<size_t(size_t)> root = [&](size_t x) {
+        return unit_of[x] == x ? x : unit_of[x] = root(unit_of[x]);
+    };
+    // Each unit's root is its first site, whatever order its sites are joined in.
+    auto join = [&](size_t x, size_t y) {
+        const size_t a = root(x);
+        const size_t b = root(y);
+        if (a != b) {
+            unit_of[std::max(a, b)] = std::min(a, b);
+        }
+    };
+    unordered_map<size_t, size_t> first_of_run;
+    // Two windows share a node where two of their ranges overlap: the ranges of every window, sorted
+    // by their first ids, are swept once, and one that starts at or before the end of the
+    // furthest-reaching so far shares a node with it.
+    vector<std::tuple<nid_t, nid_t, size_t>> swept;
+    for (size_t k = 0; k < run_of.size(); ++k) {
+        if (run_of[k]) {
+            join(k, first_of_run.emplace(*run_of[k], k).first->second);
+        }
+        if (!keeps_ends[k]) {
+            for (const auto& [first, last] : ranges[k]) {
+                swept.emplace_back(first, last, k);
+            }
+        }
+    }
+    std::ranges::sort(swept);
+    bool reached = false;
+    nid_t reach = 0;
+    size_t reacher = 0;
+    for (const auto& [first, last, k] : swept) {
+        if (reached && first <= reach) {
+            join(k, reacher);
+        }
+        if (!reached || last > reach) {
+            reached = true;
+            reach = last;
+            reacher = k;
+        }
+    }
+    for (size_t k = 0; k < unit_of.size(); ++k) {
+        root(k);
+    }
+    return unit_of;
 }
 
 AssemblyProposer::SiteShares AssemblyProposer::share_at(const Parts& parts,
@@ -1084,6 +1171,9 @@ struct AssemblyProposer::Selected {
     StrandWalks walks;
     /// The units, by their first site.
     map<size_t, Unit> units;
+    /// The units, by their first sites, whose reads are assembled together, each pool in order.
+    /// A unit in none is assembled by itself.
+    vector<vector<size_t>> pools;
     /// The top-level sites with a phase and a call, and their start and end bounds as their
     /// chain reads them.
     vector<StagedSite*> top_level;
@@ -1332,13 +1422,21 @@ AssemblyProposer::Selection AssemblyProposer::select(const Parts& parts,
         window_nodes.push_back(std::move(site_nodes[i]));
     }
     counted.selected = selected.size();
-    // The units: the selected sites whose windows share a node, in the order of the sites. Each
-    // unit's root is its first site, whatever order its sites are joined in. A window's nodes are
-    // runs of consecutive ids (`id_ranges`), so two windows share a node where two of their runs
-    // overlap: the runs of every window, sorted by their first ids, are swept once, and a run
-    // that starts at or before the end of the furthest-reaching run so far shares a node with it.
-    vector<size_t> unit_of(selected.size());
-    std::iota(unit_of.begin(), unit_of.end(), 0);
+    // The units, each named by its first site.
+    vector<char> in_run(selected.size(), 0);
+    vector<optional<size_t>> runs_of(selected.size());
+    vector<char> keeps_ends(selected.size(), 0);
+    vector<vector<pair<nid_t, nid_t>>> ranges_of(selected.size());
+    for (size_t k = 0; k < selected.size(); ++k) {
+        const auto run = run_of_site.find(sites[selected[k]]);
+        if (run != run_of_site.end()) {
+            in_run[k] = 1;
+            runs_of[k] = run->second;
+            keeps_ends[k] = !repeats[run->second].divergent;
+        }
+        ranges_of[k] = id_ranges(window_nodes[k]);
+    }
+    vector<size_t> unit_of = join_sites(runs_of, keeps_ends, ranges_of);
     std::function<size_t(size_t)> root = [&](size_t x) {
         return unit_of[x] == x ? x : unit_of[x] = root(unit_of[x]);
     };
@@ -1350,43 +1448,10 @@ AssemblyProposer::Selection AssemblyProposer::select(const Parts& parts,
             unit_of[std::max(a, b)] = std::min(a, b);
         }
     };
-    // The sites of each repeat run are one unit, which keeps its ends: no other site joins it.
-    vector<char> in_run(selected.size(), 0);
-    vector<optional<size_t>> first_of_run(repeats.size());
-    for (size_t k = 0; k < selected.size(); ++k) {
-        const auto run = run_of_site.find(sites[selected[k]]);
-        if (run != run_of_site.end()) {
-            in_run[k] = 1;
-            optional<size_t>& first = first_of_run[run->second];
-            first = first.value_or(k);
-            join(k, *first);
-        }
+    vector<size_t> pooled_sites;
+    if (options.pool_near) {
+        pooled_sites = pool_together(parts, sites, selected, windows, root, join, in_run);
     }
-    vector<std::tuple<nid_t, nid_t, size_t>> runs;
-    for (size_t k = 0; k < selected.size(); ++k) {
-        if (in_run[k]) {
-            continue;
-        }
-        for (const auto& [first, last] : id_ranges(window_nodes[k])) {
-            runs.emplace_back(first, last, k);
-        }
-    }
-    std::ranges::sort(runs);
-    bool reached = false;
-    nid_t reach = 0;
-    size_t reacher = 0;
-    for (const auto& [first, last, k] : runs) {
-        if (reached && first <= reach) {
-            join(k, reacher);
-        }
-        if (!reached || last > reach) {
-            reached = true;
-            reach = last;
-            reacher = k;
-        }
-    }
-    const vector<size_t> pooled_sites =
-        pool_together(parts, sites, selected, windows, root, join, in_run);
     vector<char> pooled(selected.size(), 0);
     for (const size_t k : pooled_sites) {
         pooled[root(k)] = 1;
@@ -1399,7 +1464,9 @@ AssemblyProposer::Selection AssemblyProposer::select(const Parts& parts,
     for (size_t k = 0; k < selected.size(); ++k) {
         Unit& unit = units[root(k)];
         unit.pooled = pooled[root(k)];
-        unit.repeat = in_run[k];
+        unit.repeat = unit.repeat || in_run[k];
+        unit.divergent = unit.divergent
+                         || (in_run[k] && repeats[run_of_site.at(sites[selected[k]])].divergent);
         unit.members.push_back(selected[k]);
         unit.top_members.push_back(top_index.at(sites[selected[k]]));
         unit.windows.push_back(std::move(windows[k]));
@@ -1407,6 +1474,9 @@ AssemblyProposer::Selection AssemblyProposer::select(const Parts& parts,
     counted.units = units.size();
     index_chains(parts, top_level, *selection.held);
     find_spans(parts, splicer, *selection.held);
+    if (!options.pool_near) {
+        find_pools(parts, sites, *selection.held);
+    }
     return selection;
 }
 
@@ -1539,6 +1609,8 @@ vector<RepeatRun> AssemblyProposer::repeat_runs(
         /// The place in `sites` where each block starts, and the end.
         vector<size_t> starts;
         vector<ChainBlock> blocks;
+        /// The same blocks, as the reads that differ from the graph are counted.
+        vector<DivergentBlock> divergent;
     };
     vector<Chain> chains;
     for (size_t t = 0; t < top_level.size(); ++t) {
@@ -1564,6 +1636,9 @@ vector<RepeatRun> AssemblyProposer::repeat_runs(
             chain.blocks.back().length += length;
         }
         chain.starts.push_back(chain.sites.size());
+        for (const ChainBlock& block : chain.blocks) {
+            chain.divergent.push_back({.length = block.length});
+        }
         chains.push_back(std::move(chain));
     }
     // The block of each node of the called walks and junctions of the blocks `from` to before `to`:
@@ -1621,6 +1696,13 @@ vector<RepeatRun> AssemblyProposer::repeat_runs(
             const bool uncertain = !secondary && aln.mapping_quality() < rule.certain_mapq;
             // The record's part on each block, the last one it was on first.
             const size_t first = found.size();
+            // A primary record's aligned bases on each block, and how many are substitutions.
+            struct Compared {
+                size_t block;
+                size_t aligned = 0;
+                size_t substituted = 0;
+            };
+            vector<Compared> compared;
             size_t at = 0;
             for (const Mapping& mapping : aln.path().mapping()) {
                 const size_t from = at;
@@ -1628,6 +1710,18 @@ vector<RepeatRun> AssemblyProposer::repeat_runs(
                 const auto on = block_of.find(mapping.position().node_id());
                 if (on == block_of.end()) {
                     continue;
+                }
+                if (!secondary && options.divergent_units.share > 0.0) {
+                    auto one = std::ranges::find(compared, on->second, &Compared::block);
+                    if (one == compared.end()) {
+                        one = compared.insert(compared.end(), Compared{on->second});
+                    }
+                    for (const Edit& edit : mapping.edit()) {
+                        if (edit.from_length() == edit.to_length()) {
+                            one->aligned += edit.from_length();
+                            one->substituted += edit.sequence().empty() ? 0 : edit.from_length();
+                        }
+                    }
                 }
                 if (!secondary) {
                     const double bases = (double)mapping_from_length(mapping);
@@ -1647,6 +1741,13 @@ vector<RepeatRun> AssemblyProposer::repeat_runs(
                     part->to = at;
                 }
             }
+            if (!compared.empty()) {
+                const double expected = expected_error(aln.quality());
+                for (const Compared& one : compared) {
+                    judge_read(chains[c].divergent[one.block], one.aligned, one.substituted, expected,
+                               options.divergent_units);
+                }
+            }
         };
         auto primary = [&](const SiteRead& read) { count(*read.aln, false); };
         parts.read_source->for_each_read_uncounted(ranges, primary);
@@ -1659,10 +1760,20 @@ vector<RepeatRun> AssemblyProposer::repeat_runs(
     for (size_t c = 0; c < chains.size(); ++c) {
         const Chain& chain = chains[c];
         const BlockLinks links = block_links(std::move(parts_of[c]), chain.blocks.size());
-        for (const auto& [first, last] : repeat_units(chain.blocks, links, rule)) {
+        vector<std::tuple<size_t, size_t, bool>> units;
+        const vector<pair<size_t, size_t>> of_repeats = repeat_units(chain.blocks, links, rule);
+        for (const auto& [first, last] : of_repeats) {
+            units.emplace_back(first, last, false);
+        }
+        for (const auto& [first, last] :
+             apart_from(divergent_units(chain.divergent, options.divergent_units), of_repeats)) {
+            units.emplace_back(first, last, true);
+        }
+        for (const auto& [first, last, divergent] : units) {
             // The first and the last site that a strand crosses, and between them each site that
             // the next one is more than half a flank of bases after the one taken before it.
             RepeatRun run;
+            run.divergent = divergent;
             vector<StagedSite*>& members = run.members;
             double bases = 0.0;
             size_t before = SIZE_MAX;
@@ -1693,8 +1804,16 @@ vector<RepeatRun> AssemblyProposer::repeat_runs(
             if (members.back() != top_level[before]) {
                 members.push_back(top_level[before]);
             }
-            cerr << "[vg call] assembly: repeat unit " << members.front()->id << ".."
-                 << members.back()->id << " bases " << (size_t)bases << endl;
+            std::ostringstream line;
+            line << "[vg call] assembly: " << (divergent ? "divergent" : "repeat") << " unit "
+                 << members.front()->id << ".." << members.back()->id << " bases " << (size_t)bases;
+            if (divergent) {
+                line << std::fixed << std::setprecision(2) << "; share of divergent reads by block";
+                for (size_t b = first; b <= last; ++b) {
+                    line << ' ' << chain.divergent[b].share();
+                }
+            }
+            cerr << line.str() << endl;
             found.push_back(std::move(run));
         }
     }
@@ -2101,12 +2220,13 @@ class AssemblyProposer::Crew {
 public:
     /**
      * Make a crew for `proposer` that runs the jobs of `units`, the units of `selected` made from
-     * `sites`, as `dispatcher` orders them. `build` makes each proposal's site. The genome size
+     * `sites`, as `dispatcher` orders them. The units of one of `units` are assembled together: they
+     * are one unit to the dispatcher, and the first of them holds their reads and their assembly. `build` makes each proposal's site. The genome size
      * given to each assembly is computed from `coverage`.
      */
     Crew(const AssemblyProposer& proposer, const Parts& parts, const vector<StagedSite*>& sites,
          const Selected& selected, const function<void(SiteProposals&)>& build,
-         const vector<Unit*>& units, AssemblyJobDispatcher&& dispatcher, double coverage);
+         const vector<vector<Unit*>>& units, AssemblyJobDispatcher&& dispatcher, double coverage);
 
     /// Run every job on `workers` worker threads, and return once every unit is finished. The
     /// worker threads are made once and live until the process ends (`run_on_kept_threads`).
@@ -2192,8 +2312,8 @@ private:
     const vector<StagedSite*>& sites;
     const Selected& selected;
     const function<void(SiteProposals&)>& build;
-    /// The units, by their index among the dispatcher's.
-    vector<Unit*> units;
+    /// The units, those assembled together as one, by their index among the dispatcher's.
+    vector<vector<Unit*>> units;
     /// The dispatcher that says which job starts next, and on how many threads.
     AssemblyJobDispatcher dispatcher;
     /// The coverage that the genome size given to each assembly is computed from.
@@ -2222,7 +2342,7 @@ private:
 AssemblyProposer::Crew::Crew(const AssemblyProposer& proposer, const Parts& parts,
                              const vector<StagedSite*>& sites, const Selected& selected,
                              const function<void(SiteProposals&)>& build,
-                             const vector<Unit*>& units, AssemblyJobDispatcher&& dispatcher,
+                             const vector<vector<Unit*>>& units, AssemblyJobDispatcher&& dispatcher,
                              double coverage)
     : proposer(proposer), parts(parts), sites(sites), selected(selected), build(build),
       units(units), dispatcher(std::move(dispatcher)), coverage(coverage),
@@ -2277,7 +2397,7 @@ void AssemblyProposer::Crew::work() {
         // The report line on a run is made with the lock held, and written after it is let go.
         string start_line;
         if (stop && proposer.options.report) {
-            start_line = assembly_start_line(units[job.unit]->name, job, dispatcher.footprint(job.unit));
+            start_line = assembly_start_line(units[job.unit].front()->name, job, dispatcher.footprint(job.unit));
         }
         int held = job.held;
         lock.unlock();
@@ -2321,26 +2441,28 @@ AssemblyProposer::Crew::JobResult AssemblyProposer::Crew::run_job(const Job& job
     // What the job runs on OpenMP, the placement of an allele and the indexes of an allele, takes
     // the job's threads.
     omp_set_num_threads(job.threads);
-    Unit& unit = *units[job.unit];
+    const vector<Unit*>& pool = units[job.unit];
+    Unit& unit = *pool.front();
     JobResult made;
     if (job.kind == Job::Kind::write_reads) {
-        proposer.prepare(parts, sites, unit);
+        StageTimer timed("unit " + file_safe(sites[unit.members.front()]->id) + ": reads written", 5.0);
+        proposer.prepare(parts, sites, pool);
         for (const Assembly& assembly : unit.assemblies) {
             made.read_bases.push_back((double)assembly.bases);
         }
     } else if (job.kind == Job::Kind::finish) {
         UnitResult& result = results[job.unit];
         std::ostringstream report;
-        proposer.finish(parts, sites, unit, selected, result.proposed, build, result.counts, report,
-                        // As many runs of giraffe can go at once as there are threads for runs
-                        // that ask for the most.
-                        RealignRunner{[this, &held](vector<RealignTask>& tasks) {
+        StageTimer timed("unit " + unit.name + ": finished on " + std::to_string(job.threads) + " threads", 5.0);
+        // As many runs of giraffe can go at once as there are threads for runs that ask for the
+        // most.
+        const RealignRunner realigner{[this, &held](vector<RealignTask>& tasks) {
                                           run_giraffe(tasks, held);
                                       },
                                       (size_t)std::max(1, (dispatcher.threads() + realign_threads
-                                                           - 1) / realign_threads)});
-        // The unit's windows and contigs are let go once its alleles are made.
-        unit = Unit();
+                                                           - 1) / realign_threads)};
+        proposer.finish_pool(parts, sites, pool, selected, result.proposed, build, result.counts,
+                             report, realigner);
         // Each unit's report lines are written together, as the unit ends.
         const string lines = report.str();
         if (!lines.empty()) {
@@ -2361,13 +2483,14 @@ AssemblyProposer::Crew::JobResult AssemblyProposer::Crew::run_job(const Job& job
                 return made;
             }
         }
+        StageTimer timed("unit " + unit.name + ": assembled", 5.0);
         made.contigs = proposer.assemble(assembly, directory, job.threads, coverage, stop);
     }
     return made;
 }
 
 string AssemblyProposer::Crew::job_ended(const Job& job, JobResult& made) {
-    Unit& unit = *units[job.unit];
+    Unit& unit = *units[job.unit].front();
     string lines;
     if (job.kind == Job::Kind::write_reads) {
         dispatcher.reads_written(job.unit, made.read_bases);
@@ -2451,9 +2574,24 @@ vector<SiteProposals> AssemblyProposer::propose(const Parts& parts,
     // Each unit's reads are written, assembled, and then its alleles are cut, placed and aligned,
     // as many units at once as the threads allow, each job when and on the threads the dispatcher
     // says.
-    vector<Unit*> units;
+    vector<vector<Unit*>> units;
+    // The units of a pool take the place of its first.
+    unordered_map<size_t, const vector<size_t>*> pool_of;
+    for (const vector<size_t>& pool : selection.held->pools) {
+        for (const size_t first : pool) {
+            pool_of.emplace(first, &pool);
+        }
+    }
     for (auto& [first, unit] : selection.held->units) {
-        units.push_back(&unit);
+        const auto pool = pool_of.find(first);
+        if (pool == pool_of.end()) {
+            units.push_back({&unit});
+        } else if (pool->second->front() == first) {
+            units.emplace_back();
+            for (const size_t one : *pool->second) {
+                units.back().push_back(&selection.held->units.at(one));
+            }
+        }
     }
     // With no unit, no assembly takes a genome size, so the staged sites are not walked and no
     // depth is reported.
@@ -2461,7 +2599,13 @@ vector<SiteProposals> AssemblyProposer::propose(const Parts& parts,
     vector<WindowFootprint> footprints(units.size());
 #pragma omp parallel for schedule(dynamic, 1)
     for (size_t u = 0; u < units.size(); ++u) {
-        footprints[u] = footprint(parts, *sites[units[u]->members.front()], *units[u]);
+        for (const Unit* unit : units[u]) {
+            const WindowFootprint one = footprint(parts, *sites[unit->members.front()], *unit);
+            footprints[u].window_bases += one.window_bases;
+            footprints[u].span_bases += one.span_bases;
+            footprints[u].repeats.repeated += one.repeats.repeated;
+            footprints[u].repeats.high_copy += one.repeats.high_copy;
+        }
     }
     const int threads = std::max(omp_get_max_threads(), assembler_threads);
     AssemblyJobDispatcher dispatcher(
@@ -2469,7 +2613,7 @@ vector<SiteProposals> AssemblyProposer::propose(const Parts& parts,
         AssemblyJobDispatcher::Limits{.threads = threads, .least = assembler_threads,
                                       .finish_most = finish_threads, .writers = preparing_threads},
         [this, &units](size_t unit, int assembly) {
-            return options.assembler->well_under_way(units[unit]->assemblies[assembly].directory);
+            return options.assembler->well_under_way(units[unit].front()->assemblies[assembly].directory);
         });
     Crew crew(*this, parts, sites, *selection.held, build, units, std::move(dispatcher),
               chosen.coverage);
@@ -2592,6 +2736,30 @@ static map<pair<size_t, size_t>, size_t> count_links(const vector<unordered_set<
     return links;
 }
 
+vector<size_t> links_outside(const vector<unordered_set<string>>& secondaries,
+                             const vector<unordered_set<string>>& primaries) {
+    unordered_set<string> held;
+    for (const unordered_set<string>& names : primaries) {
+        held.insert(names.begin(), names.end());
+    }
+    vector<size_t> outside;
+    for (const unordered_set<string>& names : secondaries) {
+        outside.push_back(std::ranges::count_if(names, [&](const string& name) {
+            return !held.contains(name);
+        }));
+    }
+    return outside;
+}
+
+string outside_link_line(const PoolUnit& unit, size_t reads) {
+    std::ostringstream line;
+    line << std::fixed << std::setprecision(3) << "[vg call] assembly: pool links " << unit.name
+         << " (" << unit.reads << " reads): partner outside this call: " << reads
+         << " reads that no unit of this call has have a secondary on it ("
+         << (double)reads / (double)std::max<size_t>(unit.reads, 1) << " of its reads)";
+    return line.str();
+}
+
 /// Return the names of the units of `pool`, indices in `units`, separated by commas.
 static string unit_names(const vector<size_t>& pool, const vector<PoolUnit>& units) {
     string names;
@@ -2609,11 +2777,29 @@ vector<size_t> AssemblyProposer::pool_together(const Parts& parts, const vector<
                                                const vector<char>& in_run) const {
     vector<size_t> pooled_sites;
     if (options.auto_pool) {
-        // The units the reads' secondary records link are made one (`link_units`).
-        for (const vector<size_t>& pool : link_units(parts, sites, selected, windows, root, in_run)) {
-            for (const size_t k : pool) {
-                join(pool.front(), k);
-                pooled_sites.push_back(k);
+        // The units as they stand, each as its first site's index in `selected` and its sites',
+        // without the repeat runs.
+        map<size_t, vector<size_t>> by_root;
+        for (size_t k = 0; k < selected.size(); ++k) {
+            by_root[root(k)].push_back(k);
+        }
+        vector<size_t> firsts;
+        vector<LinkedUnit> units;
+        for (const auto& [first, ks] : by_root) {
+            if (std::ranges::any_of(ks, [&](size_t k) { return in_run[k] != 0; })) {
+                continue;
+            }
+            firsts.push_back(first);
+            LinkedUnit& unit = units.emplace_back();
+            for (const size_t k : ks) {
+                unit.members.push_back(selected[k]);
+                unit.windows.push_back(&windows[k]);
+            }
+        }
+        for (const vector<size_t>& pool : link_units(parts, sites, units, options.pool_distance)) {
+            for (const size_t u : pool) {
+                join(firsts[pool.front()], firsts[u]);
+                pooled_sites.push_back(firsts[u]);
             }
         }
     }
@@ -2636,28 +2822,52 @@ vector<size_t> AssemblyProposer::pool_together(const Parts& parts, const vector<
     return pooled_sites;
 }
 
-vector<vector<size_t>> AssemblyProposer::link_units(const Parts& parts, const vector<StagedSite*>& sites,
-                                                  const vector<size_t>& selected,
-                                                  const vector<array<optional<Window>, 2>>& windows,
-                                                  const function<size_t(size_t)>& root,
-                                                  const vector<char>& in_run) const {
-    const PathPositionHandleGraph& graph = *parts.graph;
-    // The units as they stand, each as its first site's index in `selected` and its sites'.
+void AssemblyProposer::find_pools(const Parts& parts, const vector<StagedSite*>& sites,
+                                  Selected& selected) const {
     vector<size_t> firsts;
-    map<size_t, vector<size_t>> by_root;
-    for (size_t k = 0; k < selected.size(); ++k) {
-        by_root[root(k)].push_back(k);
-    }
-    vector<vector<size_t>> unit_sites;
-    for (auto& [first, ks] : by_root) {
-        if (std::ranges::any_of(ks, [&](size_t k) { return in_run[k] != 0; })) {
-            continue;
-        }
+    vector<LinkedUnit> units;
+    unordered_map<string, size_t> named;
+    for (const auto& [first, unit] : selected.units) {
+        named[file_safe(sites[unit.members.front()]->id)] = firsts.size();
         firsts.push_back(first);
-        unit_sites.push_back(std::move(ks));
+        LinkedUnit& linked = units.emplace_back(
+            LinkedUnit{.members = unit.members, .windows = {}, .span = unit.span.get()});
+        for (const array<optional<Window>, 2>& both : unit.windows) {
+            linked.windows.push_back(&both);
+        }
     }
-    const size_t count = firsts.size();
-    if (count < 2) {
+    vector<vector<size_t>> pools;
+    if (options.auto_pool) {
+        pools = link_units(parts, sites, units, nullopt);
+    }
+    for (const vector<string>& pool : options.pools) {
+        vector<size_t>& one = pools.emplace_back();
+        for (const string& name : pool) {
+            const auto found = named.find(name);
+            if (found == named.end()) {
+                cerr << "[vg call] assembly: no unit " << name << " to pool" << endl;
+            } else {
+                one.push_back(found->second);
+            }
+        }
+    }
+    for (vector<size_t>& pool : united(pools, units.size())) {
+        for (size_t& u : pool) {
+            u = firsts[u];
+            selected.units.at(u).pooled = true;
+        }
+        selected.pools.push_back(std::move(pool));
+    }
+}
+
+vector<vector<size_t>> AssemblyProposer::link_units(const Parts& parts,
+                                                    const vector<StagedSite*>& sites,
+                                                    const vector<LinkedUnit>& units,
+                                                    const optional<int64_t>& distance) const {
+    const PathPositionHandleGraph& graph = *parts.graph;
+    const size_t count = units.size();
+    // One unit has no other to be pooled with, but can have a partner outside the call.
+    if (count == 0 || (distance && count < 2)) {
         return {};
     }
     vector<unordered_set<nid_t>> nodes(count);
@@ -2665,23 +2875,19 @@ vector<vector<size_t>> AssemblyProposer::link_units(const Parts& parts, const ve
     vector<PoolUnit> described(count);
 #pragma omp parallel for schedule(dynamic, 1)
     for (size_t u = 0; u < count; ++u) {
-        vector<size_t> members;
-        vector<const array<optional<Window>, 2>*> unit_windows;
-        for (const size_t k : unit_sites[u]) {
-            members.push_back(selected[k]);
-            unit_windows.push_back(&windows[k]);
-        }
+        const LinkedUnit& given = units[u];
         unordered_set<nid_t> bounds;
         size_t window_nodes = 0;
-        nodes[u] = read_nodes(parts, sites, members, unit_windows, nullptr, bounds, window_nodes);
+        nodes[u] = read_nodes(parts, sites, given.members, given.windows, given.span, bounds,
+                              window_nodes);
         parts.read_source->for_each_secondary(id_ranges(nodes[u]), [&](const Alignment& aln) {
             if (bases_on_nodes(graph, aln, nodes[u]) >= min_window_bases) {
                 secondaries[u].insert(aln.name());
             }
         });
         PoolUnit& unit = described[u];
-        unit.name = file_safe(sites[members.front()]->id);
-        for (const size_t member : members) {
+        unit.name = file_safe(sites[given.members.front()]->id);
+        for (const size_t member : given.members) {
             widen_to_site(graph, *parts.sites, *sites[member], unit);
         }
     }
@@ -2705,26 +2911,27 @@ vector<vector<size_t>> AssemblyProposer::link_units(const Parts& parts, const ve
     }
     const map<pair<size_t, size_t>, size_t> links = count_links(secondaries, primaries);
     vector<PoolLink> found;
-    const vector<vector<size_t>> pools =
-        pool_units(described, links, options.pool_link_fraction, options.pool_distance, found);
+    vector<vector<size_t>> pools =
+        pool_units(described, links, options.pool_link_fraction, distance, found);
     if (options.report) {
         for (const PoolLink& link : found) {
             cerr << pool_link_line(described, link) << endl;
         }
-    }
-    vector<vector<size_t>> out;
-    for (const vector<size_t>& pool : pools) {
-        vector<size_t> ks;
-        for (const size_t u : pool) {
-            ks.push_back(firsts[u]);
-        }
-        if (options.report) {
+        for (const vector<size_t>& pool : pools) {
             cerr << "[vg call] assembly: pooled by their reads' secondary records: "
                  << unit_names(pool, described) << endl;
         }
-        out.push_back(std::move(ks));
+        if (!distance) {
+            const vector<size_t> outside = links_outside(secondaries, primaries);
+            for (size_t u = 0; u < count; ++u) {
+                if (outside[u] > 0
+                    && (double)outside[u] >= options.pool_link_fraction * (double)described[u].reads) {
+                    cerr << outside_link_line(described[u], outside[u]) << endl;
+                }
+            }
+        }
     }
-    return out;
+    return pools;
 }
 
 unordered_set<nid_t> AssemblyProposer::read_nodes(const Parts& parts, const vector<StagedSite*>& sites,
@@ -2776,20 +2983,73 @@ unordered_set<nid_t> AssemblyProposer::read_nodes(const Parts& parts, const vect
     return in_window;
 }
 
-void AssemblyProposer::prepare(const Parts& parts, const vector<StagedSite*>& sites,
-                               Unit& unit) const {
-    unit.name = file_safe(sites[unit.members.front()]->id);
-    const PathPositionHandleGraph& graph = *parts.graph;
-    // The bound nodes of the unit's sites, which a read spanning the unit visits.
-    unordered_set<nid_t> bounds;
-    size_t window_nodes = 0;
-    vector<const array<optional<Window>, 2>*> windows;
-    for (const array<optional<Window>, 2>& both : unit.windows) {
-        windows.push_back(&both);
+unordered_set<nid_t> AssemblyProposer::nodes_between_flanks(const Parts& parts,
+                                                          const vector<StagedSite*>& sites,
+                                                          const Unit& unit) const {
+    unordered_set<nid_t> nodes;
+    vector<pair<handle_t, handle_t>> site_bounds;
+    auto add_walks = [&](const array<optional<Window>, 2>& windows) {
+        for (const optional<Window>& window : windows) {
+            if (window) {
+                for (const handle_t& node : window->walk) {
+                    nodes.insert(parts.graph->get_id(node));
+                }
+            }
+        }
+    };
+    auto add_site = [&](const StagedSite& site) {
+        if (!parts.sites->is_edit(site.net)) {
+            site_bounds.emplace_back(parts.sites->get_site_start(site.net),
+                                     parts.sites->get_site_end(site.net));
+        }
+    };
+    for (size_t k = 0; k < unit.members.size(); ++k) {
+        add_walks(unit.windows[k]);
+        add_site(*sites[unit.members[k]]);
     }
-    const unordered_set<nid_t> in_window = read_nodes(parts, sites, unit.members, windows,
-                                                      unit.span.get(), bounds, window_nodes);
-    unit.site_nodes = in_window.size() - window_nodes;
+    if (unit.span) {
+        add_walks(unit.span->windows);
+        for (const StagedSite* site : unit.span->sites) {
+            add_site(*site);
+        }
+    }
+    return unit_read_nodes(*parts.graph, site_bounds, std::move(nodes));
+}
+
+void AssemblyProposer::prepare(const Parts& parts, const vector<StagedSite*>& sites,
+                               const vector<Unit*>& pool) const {
+    const PathPositionHandleGraph& graph = *parts.graph;
+    Unit& unit = *pool.front();
+    // The bound nodes of each unit's sites, which a read spanning the unit visits, and the nodes
+    // the reads are taken on, those of every unit.
+    vector<unordered_set<nid_t>> bounds(pool.size());
+    // Where each unit is charged by its own reads, the nodes of each itself, without its flanks.
+    const bool charge_own = pool.size() > 1 || options.charge_own_reads;
+    vector<unordered_set<nid_t>> itself(pool.size());
+    unordered_set<nid_t> in_window;
+    // Each site of the units, with its windows.
+    vector<pair<const StagedSite*, const array<optional<Window>, 2>*>> members;
+    for (size_t p = 0; p < pool.size(); ++p) {
+        Unit& one = *pool[p];
+        one.name = file_safe(sites[one.members.front()]->id);
+        vector<const array<optional<Window>, 2>*> windows;
+        for (size_t k = 0; k < one.members.size(); ++k) {
+            windows.push_back(&one.windows[k]);
+            members.emplace_back(sites[one.members[k]], &one.windows[k]);
+        }
+        size_t window_nodes = 0;
+        unordered_set<nid_t> nodes = read_nodes(parts, sites, one.members, windows,
+                                                one.span.get(), bounds[p], window_nodes);
+        unit.site_nodes += nodes.size() - window_nodes;
+        if (pool.size() == 1) {
+            in_window = std::move(nodes);
+        } else {
+            in_window.insert(nodes.begin(), nodes.end());
+        }
+        if (charge_own) {
+            itself[p] = nodes_between_flanks(parts, sites, one);
+        }
+    }
     const vector<pair<nid_t, nid_t>> ranges = id_ranges(in_window);
     map<string, TakenRead> taken;
     // The reads the mapping quality floor drops, which are assembled and scored nowhere.
@@ -2804,12 +3064,24 @@ void AssemblyProposer::prepare(const Parts& parts, const vector<StagedSite*>& si
         for (const nid_t id : nodes) {
             on_window += in_window.contains(id) ? graph.get_length(graph.get_handle(id)) : 0;
         }
-        unit.spanned = unit.spanned || (scored && std::ranges::all_of(bounds, [&](nid_t id) {
-            return nodes.contains(id);
-        }));
+        for (size_t p = 0; p < pool.size(); ++p) {
+            pool[p]->spanned = pool[p]->spanned
+                               || (scored && std::ranges::all_of(bounds[p], [&](nid_t id) {
+                                      return nodes.contains(id);
+                                  }));
+        }
         if (on_window < min_window_bases) {
             unit.short_reads.note(0, on_window, min_window_bases);
             return;
+        }
+        for (size_t p = 0; p < pool.size() && charge_own; ++p) {
+            size_t on_unit = 0;
+            for (const nid_t id : nodes) {
+                on_unit += itself[p].contains(id) ? graph.get_length(graph.get_handle(id)) : 0;
+            }
+            if (on_unit >= min_window_bases) {
+                pool[p]->own_reads.insert(aln.name());
+            }
         }
         const auto [kept, first] = into.try_emplace(aln.name());
         kept->second.several = !first;
@@ -2843,11 +3115,12 @@ void AssemblyProposer::prepare(const Parts& parts, const vector<StagedSite*>& si
             const auto strand = parts.read_strands->read_strand_of(read_name);
             string line = read_name + '\t' + (strand ? std::to_string(strand->first) : "-") + '\t'
                           + (strand ? std::to_string(strand->second) : "-") + '\t';
-            for (size_t k = 0; k < unit.members.size(); ++k) {
-                const StagedSite& site = *sites[unit.members[k]];
+            for (size_t k = 0; k < members.size(); ++k) {
+                const StagedSite& site = *members[k].first;
+                const array<optional<Window>, 2>& both = *members[k].second;
                 const array<bool, 2> sets = read_sets_of(
                     strand, parts.read_strands->phase_set_of(site.record_key),
-                    {unit.windows[k][0].has_value(), unit.windows[k][1].has_value()});
+                    {both[0].has_value(), both[1].has_value()});
                 line += (k == 0 ? "" : ";") + site.id + ":" + (sets[0] ? "0" : "")
                         + (sets[1] ? "1" : "");
             }
@@ -2862,11 +3135,15 @@ void AssemblyProposer::prepare(const Parts& parts, const vector<StagedSite*>& si
         }
         if (options.report) {
             std::ostringstream line;
-            line << "[vg call] assembly unit " << unit.name << ": " << unit.members.size()
+            line << "[vg call] assembly unit " << unit.name << ": " << members.size()
                  << " sites, reads " << lengths.size() << " bases " << bases << " N50 "
                  << n50_of(lengths) << " strand0 " << labelled[0] << " strand1 " << labelled[1]
                  << " unlabelled " << unlabelled << " discarded-several " << several
-                 << " below-floor " << added << " site-nodes " << unit.site_nodes << '\n';
+                 << " below-floor " << added << " site-nodes " << unit.site_nodes;
+            for (size_t p = 1; p < pool.size(); ++p) {
+                line << (p == 1 ? " assembled together with " : ",") << pool[p]->name;
+            }
+            line << '\n';
             unit.report = line.str();
         }
     }
@@ -2879,24 +3156,28 @@ void AssemblyProposer::prepare(const Parts& parts, const vector<StagedSite*>& si
         names.push_back(read_name);
     }
     unit.directory = temp_file::create_directory();
-    // The unit's phase set, where all its sites share one, and the strands its sites have.
-    size_t phase_set = parts.read_strands->phase_set_of(sites[unit.members.front()]->record_key);
+    // The units' phase set, where all their sites share one, and the strands their sites have.
+    size_t phase_set = parts.read_strands->phase_set_of(members.front().first->record_key);
     array<bool, 2> has{false, false};
-    for (size_t k = 0; k < unit.members.size(); ++k) {
-        if (parts.read_strands->phase_set_of(sites[unit.members[k]]->record_key) != phase_set) {
+    for (const auto& [site, both] : members) {
+        if (parts.read_strands->phase_set_of(site->record_key) != phase_set) {
             phase_set = NO_PHASE_SET;
         }
         for (int strand = 0; strand < 2; ++strand) {
-            has[strand] = has[strand] || unit.windows[k][strand].has_value();
+            has[strand] = has[strand] || (*both)[strand].has_value();
         }
     }
-    const bool apart = !unit.repeat && assembled_apart(options.per_strand, phase_set, has);
-    unit.unseparated = options.per_strand && !apart;
+    // A strand of one unit is no strand of another's, so units assembled together are not taken apart.
+    const bool apart = pool.size() == 1 && !unit.repeat
+                       && assembled_apart(options.per_strand, phase_set, has);
+    for (Unit* one : pool) {
+        one->unseparated = options.per_strand && !apart;
+    }
     if (!apart) {
-        // Reads of a unit whose sites differ in ploidy cover the fewest copies of any of them.
-        int copies = sites[unit.members.front()]->ploidy;
-        for (const size_t member : unit.members) {
-            copies = std::min(copies, sites[member]->ploidy);
+        // Reads of units whose sites differ in ploidy cover the fewest copies of any of them.
+        int copies = members.front().first->ploidy;
+        for (const auto& [site, both] : members) {
+            copies = std::min(copies, site->ploidy);
         }
         const size_t bases = write_reads(unit.directory, taken, names);
         unit.assemblies.push_back(
@@ -2930,6 +3211,50 @@ void AssemblyProposer::prepare(const Parts& parts, const vector<StagedSite*>& si
         for (const string& line : read_lines) {
             out << line << '\n';
         }
+    }
+}
+
+void AssemblyProposer::finish_pool(const Parts& parts, const vector<StagedSite*>& sites,
+                                   const vector<Unit*>& pool, const Selected& selected,
+                                   vector<SiteProposals>& proposed,
+                                   const function<void(SiteProposals&)>& build,
+                                   AssemblyCounts& counts, ostream& report,
+                                   const RealignRunner& run_tasks) const {
+    Unit& first = *pool.front();
+    auto charge = [](Unit& unit) {
+        for (Assembly& assembly : unit.assemblies) {
+            assembly.result.unitigs.share = own_shares(assembly.result.unitig_reads, unit.own_reads);
+        }
+    };
+    if (pool.size() == 1) {
+        if (options.charge_own_reads) {
+            charge(first);
+        }
+        finish(parts, sites, first, selected, proposed, build, counts, report, run_tasks);
+        first = Unit();
+        return;
+    }
+    // Each unit's alleles are made of the one assembly, between the unit's own flanks.
+    vector<Assembly> assemblies = std::move(first.assemblies);
+    trace_pool(parts, sites, selected, pool, assemblies, report);
+    PoolAlleles together{.name = first.name, .left = pool.size()};
+    const bool has_reads = !first.directory.empty();
+    for (size_t p = 0; p < pool.size(); ++p) {
+        Unit& unit = *pool[p];
+        if (p + 1 < pool.size()) {
+            unit.assemblies = assemblies;
+        } else {
+            unit.assemblies = std::move(assemblies);
+        }
+        charge(unit);
+        if (p > 0 && has_reads) {
+            unit.directory = temp_file::create_directory();
+        }
+        vector<SiteProposals> own;
+        finish(parts, sites, unit, selected, own, build, counts, report, run_tasks, &together);
+        std::ranges::move(own, std::back_inserter(proposed));
+        // The unit's windows and contigs are let go once its alleles are made.
+        unit = Unit();
     }
 }
 
@@ -3063,26 +3388,10 @@ struct AssemblyProposer::Scaffolding {
     size_t candidates_stopped = 0;
 };
 
-AssemblyProposer::Scaffolding AssemblyProposer::scaffold(const Parts& parts,
-                                                         const Selected& selected,
-                                                         const vector<ScaffoldContig>& contigs,
-                                                         const string& label,
-                                                         const vector<size_t>& members,
-                                                         const array<optional<Window>, 2>& windows) const {
+array<vector<BoundCandidate>, 2> AssemblyProposer::candidates_of(
+        const Parts& parts, const Selected& selected, const vector<size_t>& members,
+        const array<optional<Window>, 2>& windows, size_t& stopped) const {
     const PathPositionHandleGraph& graph = *parts.graph;
-    Scaffolding done{.label = label, .members = members, .windows = &windows};
-    array<optional<ScaffoldGuide>, 2> guides;
-    array<size_t, 2> site_ends{0, 0};
-    for (int strand = 0; strand < 2; ++strand) {
-        if (const optional<Window>& window = windows[strand]) {
-            guides[strand] = ScaffoldGuide{window->guide_before, called_bases(window->steps),
-                                           window->guide_after};
-            site_ends[strand] = guides[strand]->before.size() + guides[strand]->called.size();
-        }
-    }
-    if (contigs.empty()) {
-        return done;
-    }
     // A bound may move to the outer bound node of a top-level site of the chain beyond it, where
     // each strand's guide has the node, up to the bound of another site or run the proposer
     // assembles.
@@ -3104,16 +3413,38 @@ AssemblyProposer::Scaffolding AssemblyProposer::scaffold(const Parts& parts,
                 if (found == on.end()) {
                     return std::nullopt;
                 }
-                pair[strand] = side == 0 ? found->second : site_ends[strand] + found->second;
+                pair[strand] = side == 0 ? found->second
+                                         : window->guide_before.size()
+                                               + called_bases(window->steps).size() + found->second;
                 any = true;
             }
         }
         return any ? optional<ScaffoldBoundPair>(pair) : std::nullopt;
     };
-    done.candidates = bound_candidates(graph, selected.starts_of, selected.ends_of,
+    return bound_candidates(graph, selected.starts_of, selected.ends_of,
                                        selected.starts, selected.flipped_ends, members.front(),
                                        members.back(), flank_bases, stops, position,
-                                       done.candidates_stopped);
+                                       stopped);
+}
+
+AssemblyProposer::Scaffolding AssemblyProposer::scaffold(const Parts& parts,
+                                                         const Selected& selected,
+                                                         const vector<ScaffoldContig>& contigs,
+                                                         const string& label,
+                                                         const vector<size_t>& members,
+                                                         const array<optional<Window>, 2>& windows) const {
+    Scaffolding done{.label = label, .members = members, .windows = &windows};
+    array<optional<ScaffoldGuide>, 2> guides;
+    for (int strand = 0; strand < 2; ++strand) {
+        if (const optional<Window>& window = windows[strand]) {
+            guides[strand] = ScaffoldGuide{window->guide_before, called_bases(window->steps),
+                                           window->guide_after};
+        }
+    }
+    if (contigs.empty()) {
+        return done;
+    }
+    done.candidates = candidates_of(parts, selected, members, windows, done.candidates_stopped);
     for (const vector<BoundCandidate>& side : done.candidates) {
         for (const BoundCandidate& candidate : side) {
             done.pairs.push_back(candidate.pair);
@@ -3163,7 +3494,7 @@ optional<SpanRefusal> AssemblyProposer::file_run(
         parts, unit.name, span.label, first.record_key, span.sites,
         parts.sites->get_site_start(first.net),
         parts.sites->get_site_end(span.sites.back()->net), span.windows, built.alleles, counts,
-        unit.alleles, report, run_tasks, nullptr, &run.refused, check);
+        unit.alleles, report, run_tasks, nullptr, &run.refused, check, unit.divergent);
     if (refused != nullptr) {
         *refused = run.refused[0] || run.refused[1];
     }
@@ -3187,6 +3518,7 @@ optional<SpanRefusal> AssemblyProposer::file_run(
                 run.called.push_back(std::move(called));
             }
         }
+        StageTimer timed("unit " + unit.name + ": site made", 2.0);
         build(run);
         why = SpanRefusal::not_made;
     }
@@ -3319,8 +3651,13 @@ unique_ptr<AssemblyProposer::Span> AssemblyProposer::grow(
         }
     }
     if (grown) {
+        PathCheck check{.scaffolded = [&]() {
+            return scaffold(parts, selected, contigs, grown->label, grown->run.members, grown->windows)
+                .result.alleles;
+        }};
         if (const optional<SpanRefusal> refused = file_run(parts, unit, *grown, result, proposed,
-                                                           build, counts, report, run_tasks)) {
+                                                           build, counts, report, run_tasks, nullptr,
+                                                           done.traced ? &check : nullptr)) {
             grown.reset();
             why = *refused;
         }
@@ -3368,11 +3705,35 @@ optional<int64_t> pool_distance_of(const PoolUnit& a, const PoolUnit& b) {
     return std::max<int64_t>({0, b.start - a.end, a.start - b.end});
 }
 
+vector<vector<size_t>> united(const vector<vector<size_t>>& groups, size_t count) {
+    vector<size_t> root(count);
+    std::iota(root.begin(), root.end(), 0);
+    std::function<size_t(size_t)> find = [&](size_t x) { return root[x] == x ? x : root[x] = find(root[x]); };
+    for (const vector<size_t>& group : groups) {
+        for (const size_t one : group) {
+            const size_t a = find(group.front());
+            const size_t b = find(one);
+            root[std::max(a, b)] = std::min(a, b);
+        }
+    }
+    map<size_t, vector<size_t>> components;
+    for (size_t u = 0; u < count; ++u) {
+        components[find(u)].push_back(u);
+    }
+    vector<vector<size_t>> pools;
+    for (auto& [first, members] : components) {
+        if (members.size() > 1) {
+            pools.push_back(std::move(members));
+        }
+    }
+    return pools;
+}
+
 /// Return what the links between units `a` and `b` show (see `pool_units`): their counts each
 /// way, their shares of the smaller unit's reads, the units' distance, and whether they pool.
 static PoolLink judge_link(const vector<PoolUnit>& units,
                            const map<pair<size_t, size_t>, size_t>& links, size_t a, size_t b,
-                           double fraction, int64_t distance) {
+                           double fraction, const optional<int64_t>& distance) {
     PoolLink link{.a = a, .b = b};
     const auto count = [&links](size_t x, size_t y) {
         const auto at = links.find({x, y});
@@ -3388,9 +3749,9 @@ static PoolLink judge_link(const vector<PoolUnit>& units,
         link.why_not = "links below the share both ways";
     } else if (link.a_share < fraction || link.b_share < fraction) {
         link.why_not = "links below the share one way";
-    } else if (!link.distance.has_value()) {
+    } else if (distance && !link.distance) {
         link.why_not = "not on one reference path";
-    } else if (*link.distance > distance) {
+    } else if (distance && *link.distance > *distance) {
         link.why_not = "too far apart";
     } else {
         link.linked = true;
@@ -3400,7 +3761,8 @@ static PoolLink judge_link(const vector<PoolUnit>& units,
 
 vector<vector<size_t>> pool_units(const vector<PoolUnit>& units,
                                   const map<pair<size_t, size_t>, size_t>& links,
-                                  double fraction, int64_t distance, vector<PoolLink>& found) {
+                                  double fraction, const optional<int64_t>& distance,
+                                  vector<PoolLink>& found) {
     found.clear();
     // Each pair with links either way, once.
     std::set<pair<size_t, size_t>> pairs;
@@ -3409,27 +3771,15 @@ vector<vector<size_t>> pool_units(const vector<PoolUnit>& units,
             pairs.emplace(std::min(ends.first, ends.second), std::max(ends.first, ends.second));
         }
     }
-    vector<size_t> root(units.size());
-    std::iota(root.begin(), root.end(), 0);
-    std::function<size_t(size_t)> find = [&](size_t x) { return root[x] == x ? x : root[x] = find(root[x]); };
+    vector<vector<size_t>> linked;
     for (const auto& [a, b] : pairs) {
         PoolLink link = judge_link(units, links, a, b, fraction, distance);
         if (link.linked) {
-            root[std::max(find(a), find(b))] = std::min(find(a), find(b));
+            linked.push_back({a, b});
         }
         found.push_back(std::move(link));
     }
-    map<size_t, vector<size_t>> components;
-    for (size_t u = 0; u < units.size(); ++u) {
-        components[find(u)].push_back(u);
-    }
-    vector<vector<size_t>> pools;
-    for (auto& [first, members] : components) {
-        if (members.size() > 1) {
-            pools.push_back(std::move(members));
-        }
-    }
-    return pools;
+    return united(linked, units.size());
 }
 
 string pool_link_line(const vector<PoolUnit>& units, const PoolLink& link) {
@@ -3448,6 +3798,18 @@ string pool_link_line(const vector<PoolUnit>& units, const PoolLink& link) {
     }
     line << ": " << (link.linked ? "pooled" : "not pooled, " + link.why_not);
     return line.str();
+}
+
+vector<double> own_shares(const vector<vector<string>>& unitig_reads,
+                          const unordered_set<string>& own) {
+    vector<double> shares;
+    for (const vector<string>& reads : unitig_reads) {
+        const auto count = std::ranges::count_if(reads, [&](const string& name) {
+            return own.contains(name);
+        });
+        shares.push_back(reads.empty() ? 0.0 : (double)count / (double)reads.size());
+    }
+    return shares;
 }
 
 map<string, ContigUse> contig_uses(const ScaffoldResult& result,
@@ -3589,15 +3951,26 @@ string AssemblyProposer::surely_called(const Parts& parts, const Selected& selec
 
 RunLengthCounts AssemblyProposer::keep_run_lengths(
         const Parts& parts, const Selected& selected, const unordered_set<size_t>& crossed,
-        const array<optional<Window>, 2>& windows, array<optional<ScaffoldedAllele>, 2>& alleles) const {
+        const array<optional<Window>, 2>& windows, array<optional<ScaffoldedAllele>, 2>& alleles,
+        const array<optional<ScaffoldBoundPair>, 2>& moves) const {
     RunLengthCounts lengths;
     if (options.homopolymer_min_run == 0 || !windows[0] || !windows[1]) {
         return lengths;
     }
     // The assembler's reads miscount long runs, and nothing after this corrects them.
+    StageTimer timed("alleles' run lengths", 2.0);
     array<string, 2> called;
     for (int strand = 0; strand < 2; ++strand) {
         called[strand] = surely_called(parts, selected, crossed, *windows[strand]);
+        // The assembly does not have what is called of a flank up to a moved bound.
+        const size_t start = windows[strand]->guide_before.size();
+        const size_t end = start + called_bases(windows[strand]->steps).size();
+        if (moves[0]) {
+            called[strand].insert(0, start - (*moves[0])[strand], 'N');
+        }
+        if (moves[1]) {
+            called[strand].append((*moves[1])[strand] - end, 'N');
+        }
     }
     for (optional<ScaffoldedAllele>& allele : alleles) {
         if (!allele || allele->contig_bases == 0) {
@@ -3620,6 +3993,331 @@ RunLengthCounts AssemblyProposer::keep_run_lengths(
     return lengths;
 }
 
+array<ScaffoldGuide, 2> AssemblyProposer::guides_of(const array<optional<Window>, 2>& windows) {
+    array<ScaffoldGuide, 2> guides;
+    for (int strand = 0; strand < 2; ++strand) {
+        const Window& window = *windows[strand];
+        guides[strand] = ScaffoldGuide{window.guide_before, called_bases(window.steps),
+                                       window.guide_after, window.path_starts, window.path_ends};
+    }
+    return guides;
+}
+
+optional<size_t> AssemblyProposer::flank_to_unit(const Parts& parts, const Selected& selected,
+                                                 const Window& window, const StagedSite& outer,
+                                                 int strand, bool after,
+                                                 const vector<unordered_set<nid_t>>& units,
+                                                 size_t own) const {
+    const PathPositionHandleGraph& graph = *parts.graph;
+    if (!graph.has_path(outer.reference.path_name)) {
+        return std::nullopt;
+    }
+    size_t clear = after ? window.end_bound : window.start_bound;
+    bool reached = false;
+    walk_on(graph, *selected.splicer, selected.walks.entered, selected.walks.edits_on,
+            graph.get_path_handle(outer.reference.path_name),
+            after ? window.walk.back() : graph.flip(window.walk.front()), strand, &outer,
+            [&](handle_t node, const string& bases) {
+                for (size_t u = 0; u < units.size() && !reached; ++u) {
+                    reached = u != own && units[u].contains(graph.get_id(node));
+                }
+                clear += reached ? 0 : bases.size();
+                return !reached && clear < flank_bases;
+            });
+    return reached ? std::optional<size_t>(clear) : std::nullopt;
+}
+
+/// Return how many bases of each strand's flank, before the unit (first) and after it, come before the
+/// first that a unitig or contig aligns with, or nothing for a flank none does: 0 where the one that
+/// aligns is near enough to the unit for a path to end there (`trace_unit`), or where the chromosome
+/// ends.
+static array<array<optional<size_t>, 2>, 2> flanks_unlike(const vector<NamedBases>& assembled,
+                                                          const array<ScaffoldGuide, 2>& guides,
+                                                          const PathAligner& align,
+                                                          const UnitPathOptions& options) {
+    array<array<optional<size_t>, 2>, 2> unlike;
+    vector<NamedBases> flanks;
+    for (int side = 0; side < 2; ++side) {
+        const bool at_end = std::ranges::all_of(guides, [&](const ScaffoldGuide& guide) {
+            return (side == 0 ? guide.path_starts : guide.path_ends)
+                   && (side == 0 ? guide.before : guide.after).size() < options.min_overlap;
+        });
+        for (int strand = 0; strand < 2; ++strand) {
+            if (at_end) {
+                unlike[side][strand] = 0;
+                continue;
+            }
+            const string& flank = side == 0 ? guides[strand].before : guides[strand].after;
+            const size_t near = std::min(options.near_flank, flank.size());
+            flanks.emplace_back(std::to_string(side) + std::to_string(strand),
+                                side == 0 ? flank.substr(flank.size() - near) : flank.substr(0, near));
+        }
+    }
+    if (flanks.empty()) {
+        return unlike;
+    }
+    for (const PathHit& hit : align(flanks, assembled)) {
+        if (hit.target_to - hit.target_from < options.min_overlap) {
+            continue;
+        }
+        const int side = hit.query[0] - '0';
+        optional<size_t>& least = unlike[side][hit.query[1] - '0'];
+        const size_t beyond = side == 0 ? hit.query_length - hit.query_to : hit.query_from;
+        least = std::min(least.value_or(beyond), beyond <= options.end_slack ? 0 : beyond);
+    }
+    return unlike;
+}
+
+optional<GrownGuides> grown_to_assembly(const UnitigGraph& graph, const vector<NamedBases>& contigs,
+                                        const array<ScaffoldGuide, 2>& guides,
+                                        const array<vector<BoundCandidate>, 2>& candidates,
+                                        const PathAligner& align, const UnitPathOptions& options) {
+    vector<NamedBases> assembled;
+    for (const auto& [name, bases] : graph.unitigs) {
+        assembled.emplace_back(name + "+", bases);
+        assembled.emplace_back(name + "-", reverse_complement(bases));
+    }
+    assembled.insert(assembled.end(), contigs.begin(), contigs.end());
+    GrownGuides grown{.guides = guides};
+    while (!assembled.empty()) {
+        const auto unlike = flanks_unlike(assembled, grown.guides, align, options);
+        bool moved = false;
+        for (int side = 0; side < 2; ++side) {
+            if (!unlike[side][0] || !unlike[side][1]) {
+                return nullopt;
+            }
+            if (*unlike[side][0] == 0 && *unlike[side][1] == 0) {
+                continue;
+            }
+            // The first place at which both strands are past what is unlike the assembly.
+            const auto place = std::ranges::find_if(candidates[side], [&](const BoundCandidate& at) {
+                for (int strand = 0; strand < 2; ++strand) {
+                    const ScaffoldGuide& guide = grown.guides[strand];
+                    const size_t start = guide.before.size(), end = start + guide.called.size();
+                    const size_t all = end + guide.after.size();
+                    if (side == 0 ? at.pair[strand] + *unlike[side][strand] > start
+                                  : at.pair[strand] < end + *unlike[side][strand] || at.pair[strand] > all) {
+                        return false;
+                    }
+                }
+                return true;
+            });
+            if (place == candidates[side].end()) {
+                return nullopt;
+            }
+            for (int strand = 0; strand < 2; ++strand) {
+                ScaffoldGuide& guide = grown.guides[strand];
+                if (side == 0) {
+                    guide.called.insert(0, guide.before, place->pair[strand]);
+                    guide.before.resize(place->pair[strand]);
+                } else {
+                    const size_t more = place->pair[strand] - guide.before.size() - guide.called.size();
+                    guide.called.append(guide.after, 0, more);
+                    guide.after.erase(0, more);
+                }
+            }
+            grown.moves[side] = place->pair;
+            moved = true;
+        }
+        if (!moved) {
+            break;
+        }
+    }
+    return grown.moves[0] || grown.moves[1] ? optional<GrownGuides>(std::move(grown)) : nullopt;
+}
+
+/// Return where `moves` are, as the report says it: how far on each strand from the bounds of
+/// `guides`.
+static string moves_text(const array<optional<ScaffoldBoundPair>, 2>& moves,
+                         const array<ScaffoldGuide, 2>& guides) {
+    std::ostringstream text;
+    for (int side = 0; side < 2; ++side) {
+        if (moves[side]) {
+            const auto by = [&](int strand) {
+                const size_t start = guides[strand].before.size(), at = (*moves[side])[strand];
+                return side == 0 ? start - at : at - start - guides[strand].called.size();
+            };
+            text << (side == 0 ? " its start by " : " its end by ") << by(0) << ',' << by(1);
+        }
+    }
+    return text.str();
+}
+
+void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>& sites,
+                                  const Selected& selected, const vector<Unit*>& pool, const vector<Assembly>& assemblies,
+                                  ostream& report) const {
+    if (options.builder != AlleleBuilder::graph || assemblies.size() != 1
+        || assemblies.front().strand || !assemblies.front().result.error.empty()) {
+        return;
+    }
+    const ReadAssembler::Contigs& assembled = assemblies.front().result;
+    // The units that are one site or run, called on both strands, with what is known of each.
+    struct Traced {
+        Unit* unit;
+        array<ScaffoldGuide, 2> guides;
+        // The bases taken off the start of each strand's flank before it.
+        array<size_t, 2> cut{0, 0};
+    };
+    vector<Traced> together;
+    vector<unordered_set<nid_t>> itself;
+    for (const Unit* unit : pool) {
+        itself.push_back(nodes_between_flanks(parts, sites, *unit));
+    }
+    for (size_t p = 0; p < pool.size(); ++p) {
+        Unit& unit = *pool[p];
+        const array<optional<Window>, 2>* windows =
+            unit.span ? &unit.span->windows : unit.members.size() == 1 ? &unit.windows.front() : nullptr;
+        string why = windows == nullptr ? "it is not one site or run"
+                     : !(*windows)[0] || !(*windows)[1] ? "it is not called on both strands" : "";
+        Traced one{.unit = &unit};
+        if (why.empty()) {
+            // Nothing like a flank is charged for, so a flank stops where another unit starts.
+            one.guides = guides_of(*windows);
+            const array<const StagedSite*, 2> outer{
+                unit.span ? unit.span->sites.front() : sites[unit.members.front()],
+                unit.span ? unit.span->sites.back() : sites[unit.members.front()]};
+            for (int strand = 0; strand < 2; ++strand) {
+                const Window& window = *(*windows)[strand];
+                for (const bool after : {false, true}) {
+                    const optional<size_t> clear = flank_to_unit(parts, selected, window, *outer[after],
+                                                                 strand, after, itself, p);
+                    string& guide = after ? one.guides[strand].after : one.guides[strand].before;
+                    if (!clear || *clear >= guide.size()) {
+                        continue;
+                    }
+                    report << "[vg call] assembly unit " << unit.name << " strand " << strand
+                           << ": its flank " << (after ? "after" : "before") << " it stops after "
+                           << *clear << " of " << guide.size()
+                           << " bases, where another unit assembled with it is" << endl;
+                    one.cut[strand] += after ? 0 : guide.size() - *clear;
+                    guide = after ? guide.substr(0, *clear) : guide.substr(guide.size() - *clear);
+                    (after ? one.guides[strand].path_ends : one.guides[strand].path_starts) = false;
+                    if (*clear < UnitPathOptions().min_overlap) {
+                        // The end of the graph's paths would be taken for that of a chromosome.
+                        why = "another unit is next to it";
+                    }
+                }
+            }
+        }
+        if (!why.empty()) {
+            report << "[vg call] assembly unit " << unit.name << ": its paths are found without those"
+                   << " of the units assembled with it, as " << why << endl;
+            continue;
+        }
+        unit.pool_windows = windows;
+        together.push_back(std::move(one));
+    }
+    vector<NamedBases> named;
+    for (int haplotype = 0; haplotype < 2; ++haplotype) {
+        for (const auto& [name, bases] : assembled.haplotypes[haplotype]) {
+            named.emplace_back("hap" + std::to_string(haplotype + 1) + ":" + name, bases);
+        }
+    }
+    UnitigGraph graph = assembled.unitigs;
+    const PathAligner align = minimap2_aligner(pool.front()->directory, omp_get_max_threads());
+    for (Traced& one : together) {
+        // The candidates' places are on the whole flanks.
+        const vector<size_t> members = one.unit->span ? one.unit->span->run.members
+                                                      : vector<size_t>{one.unit->top_members.front()};
+        size_t stopped = 0;
+        array<vector<BoundCandidate>, 2> candidates =
+            candidates_of(parts, selected, members, *one.unit->pool_windows, stopped);
+        for (vector<BoundCandidate>& side : candidates) {
+            std::erase_if(side, [&](const BoundCandidate& at) {
+                return at.pair[0] < one.cut[0] || at.pair[1] < one.cut[1];
+            });
+            for (BoundCandidate& at : side) {
+                at.pair = {at.pair[0] - one.cut[0], at.pair[1] - one.cut[1]};
+            }
+        }
+        try {
+            if (optional<GrownGuides> grown = grown_to_assembly(graph, named, one.guides, candidates, align)) {
+                report << "[vg call] assembly unit " << one.unit->name << ": its assembly does not have what is"
+                       << " called next to it, so it grows," << moves_text(grown->moves, one.guides) << endl;
+                one.guides = std::move(grown->guides);
+                one.unit->pool_moves = grown->moves;
+                for (optional<ScaffoldBoundPair>& move : one.unit->pool_moves) {
+                    if (move) {
+                        *move = {(*move)[0] + one.cut[0], (*move)[1] + one.cut[1]};
+                    }
+                }
+            }
+        } catch (const std::runtime_error& error) {
+            report << "[vg call] assembly unit " << one.unit->name << ": " << error.what() << endl;
+        }
+    }
+    const UnitPathOptions how = path_options(options, assemblies.front().directory);
+    // A unit that has no paths is left out and the rest searched again, so that they are not charged for
+    // what it leaves. One whose paths were not found may have some, so its reads still count.
+    while (together.size() > 1) {
+        unordered_set<string> own;
+        vector<array<ScaffoldGuide, 2>> guides;
+        for (const Traced& one : together) {
+            own.insert(one.unit->own_reads.begin(), one.unit->own_reads.end());
+            guides.push_back(one.guides);
+        }
+        graph.share = own_shares(assembled.unitig_reads, own);
+        const auto start = std::chrono::steady_clock::now();
+        PoolPaths found;
+        try {
+            found = trace_units(graph, named, guides, align, how);
+            report << overlap_lines(found.unlinked, "[vg call] assembly: pool of "
+                                                        + together.front().unit->name);
+        } catch (const std::runtime_error& error) {
+            found.declined = error.what();
+        }
+        const std::chrono::duration<double> took = std::chrono::steady_clock::now() - start;
+        std::ostringstream line;
+        line << std::fixed << std::setprecision(1) << "[vg call] assembly: paths of "
+             << together.size() << " units together, " << together.front().unit->name << " first: "
+             << (found.declined.empty() ? "found" : found.declined) << "; unitigs "
+             << graph.unitigs.size() << "; cost " << found.cost << "; proved " << found.proved
+             << (found.proved || !found.declined.empty() ? ""
+                 : ", " + std::to_string((size_t)std::ceil(found.cost - found.least))
+                       + " above the least there could be")
+             << "; searched apart";
+        for (const int units : found.groups) {
+            line << ' ' << units;
+        }
+        line << "; spent " << std::scientific << found.spent << std::fixed << " in " << found.matchings
+             << " matchings"
+             << "; open unitigs " << found.open_unitigs << ',' << found.open_bases
+             << "; shared unitigs " << found.shared_unitigs << ',' << found.shared_bases
+             << "; joins by reads " << (how.joining_reads ? "on" : "off") << "; "
+             << took.count() << " s" << endl;
+        report << line.str();
+        if (!found.declined.empty() || found.units.size() != together.size()) {
+            break;
+        }
+        vector<Traced> rest;
+        for (size_t u = 0; u < together.size(); ++u) {
+            if (found.units[u].declined != "nopath") {
+                rest.push_back(std::move(together[u]));
+            }
+        }
+        if (rest.size() == together.size()) {
+            for (size_t u = 0; u < rest.size(); ++u) {
+                UnitPaths& paths = found.units[u];
+                if (!paths.declined.empty()) {
+                    report << "[vg call] assembly unit " << rest[u].unit->name << ": its paths are found without"
+                           << " those of the units assembled with it, as together they are "
+                           << paths.declined << endl;
+                    continue;
+                }
+                for (int strand = 0; strand < 2; ++strand) {
+                    if (optional<ScaffoldedAllele>& allele = paths.alleles[strand]) {
+                        allele->start += rest[u].cut[strand];
+                        allele->end += rest[u].cut[strand];
+                    }
+                }
+                rest[u].unit->pool_paths = std::move(paths);
+            }
+            break;
+        }
+        together = std::move(rest);
+    }
+}
+
 AssemblyProposer::Scaffolding AssemblyProposer::trace(
         const Parts& parts, const Selected& selected, const Unit& unit,
         const vector<ScaffoldContig>& contigs, const string& label, const vector<size_t>& members,
@@ -3627,29 +4325,48 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
         AssemblyCounts& counts, ostream& report) const {
     UnitPaths paths;
     RunLengthCounts lengths;
-    if (unit.assemblies.size() != 1 || unit.assemblies.front().strand) {
+    const bool with_pool = unit.pool_paths && unit.pool_windows == &windows;
+    array<optional<ScaffoldBoundPair>, 2> moves;
+    array<vector<BoundCandidate>, 2> candidates;
+    size_t stopped = 0;
+    if (windows[0] && windows[1]) {
+        candidates = candidates_of(parts, selected, members, windows, stopped);
+    }
+    if (with_pool) {
+        paths = *unit.pool_paths;
+        moves = unit.pool_moves;
+        if (paths.open_shared > 0) {
+            // Another unit could as well have a stretch of these alleles, so they do not say what
+            // is on one strand on both sides of it.
+            for (optional<ScaffoldedAllele>& allele : paths.alleles) {
+                if (allele) {
+                    allele->one_piece = false;
+                }
+            }
+        }
+    } else if (unit.assemblies.size() != 1 || unit.assemblies.front().strand) {
         paths.declined = "strands_apart";
     } else if (!windows[0] || !windows[1]) {
         paths.declined = "one_strand";
     } else {
-        array<ScaffoldGuide, 2> guides;
-        for (int strand = 0; strand < 2; ++strand) {
-            const Window& window = *windows[strand];
-            guides[strand] = ScaffoldGuide{window.guide_before, called_bases(window.steps),
-                                           window.guide_after, window.path_starts,
-                                           window.path_ends};
-        }
+        StageTimer timed("unit " + unit.name + ": paths traced", 2.0);
+        array<ScaffoldGuide, 2> guides = guides_of(windows);
         vector<NamedBases> named;
         for (const ScaffoldContig& contig : contigs) {
             named.emplace_back(contig.name, contig.bases);
         }
+        const UnitigGraph& graph = unit.assemblies.front().result.unitigs;
+        const PathAligner align = minimap2_aligner(unit.directory, omp_get_max_threads());
         try {
-            const Assembly& assembly = unit.assemblies.front();
-            paths = trace_unit(assembly.result.unitigs, named, guides,
-                               minimap2_aligner(unit.directory, omp_get_max_threads()),
-                               {.telomere = options.telomere,
-                                .joining_reads = options.read_joins ? written_reads(assembly.directory)
-                                                                    : ReadSource()});
+            if (optional<GrownGuides> grown = grown_to_assembly(graph, named, guides, candidates, align)) {
+                report << "[vg call] assembly unit " << unit.name << " site " << label
+                       << ": its assembly does not have what is called next to it, so it grows,"
+                       << moves_text(grown->moves, guides) << endl;
+                guides = std::move(grown->guides);
+                moves = grown->moves;
+            }
+            paths = trace_unit(graph, named, guides, align,
+                               path_options(options, unit.assemblies.front().directory));
             report << overlap_lines(paths.unlinked, "[vg call] assembly unit " + unit.name);
         } catch (const std::runtime_error& error) {
             report << "[vg call] assembly unit " << unit.name << ": " << error.what() << endl;
@@ -3658,7 +4375,7 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
     }
     const bool taken = paths.declined.empty();
     if (taken) {
-        lengths = keep_run_lengths(parts, selected, crossed, windows, paths.alleles);
+        lengths = keep_run_lengths(parts, selected, crossed, windows, paths.alleles, moves);
     }
     if (taken) {
         ++counts.traced;
@@ -3679,6 +4396,9 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
     }
     detail << ";joins=" << paths.joins << ";open-phase=" << paths.open_phase << ";open-order="
            << paths.open_order << ";open-unitigs=" << paths.open_unitigs << ',' << paths.open_bases;
+    if (with_pool) {
+        detail << ";open-shared=" << paths.open_shared << ',' << paths.open_shared_bases;
+    }
     if (!paths.proved) {
         detail << ";unproved;least=" << paths.least << ";gap=" << paths.cost - paths.least;
     }
@@ -3699,7 +4419,8 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
             detail << (end.telomeres == 0 ? "none" : "apart");
         }
     }
-    report << "[vg call] assembly: contig graph at " << label << (unit.repeat ? " (repeat unit)" : "")
+    report << "[vg call] assembly: contig graph at " << label
+           << (unit.divergent ? " (divergent unit)" : unit.repeat ? " (repeat unit)" : "")
            << ' ' << detail.str() << ";runs=" << lengths.same << ',' << lengths.taken << ','
            << lengths.left << endl;
     const size_t marks = counts.unused.size();
@@ -3713,6 +4434,12 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
     Scaffolding traced{.label = label, .members = members, .windows = &windows};
     traced.result.alleles = std::move(paths.alleles);
     traced.traced = true;
+    for (int side = 0; side < 2; ++side) {
+        if (moves[side]) {
+            traced.result.moves[side] = ScaffoldBoundMove{.pair = *moves[side]};
+            traced.candidates = candidates;
+        }
+    }
     traced.one_path = paths.one_path;
     traced.unused = paths.unused;
     traced.run_lengths = lengths;
@@ -3726,7 +4453,7 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
                               const Selected& selected, vector<SiteProposals>& proposed,
                               const function<void(SiteProposals&)>& build, AssemblyCounts& counts,
                               ostream& report,
-                              const RealignRunner& run_tasks) const {
+                              const RealignRunner& run_tasks, PoolAlleles* pool) const {
     // The haplotype contigs of an assembly of all the unit's reads, or the primary contigs of
     // each strand's, which serve that strand.
     vector<ScaffoldContig> contigs;
@@ -3757,7 +4484,9 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
     // unit's run, last.
     if (ran) {
         ++counts.units_assembled;
-        counts.contigs += contigs.size();
+        if (!pool || !std::exchange(pool->counted, true)) {
+            counts.contigs += contigs.size();
+        }
         counts.unit_lines.push_back(
             sites[unit.members.front()]->id + " " + std::to_string(unit.members.size())
             + " sites: " + std::to_string(contigs.size()) + " haplotype contigs; "
@@ -3829,10 +4558,14 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
         for (bool by_graph = graph_first; ; by_graph = false) {
             across = alleles_of(span.label, span.run.members, crossed, span.windows, by_graph);
             counted = across->result.counters;
+            const bool moved = across->result.moves[0] || across->result.moves[1];
             grown = grow(parts, unit, selected, contigs, *across,
                          unit.windows[position(span.run.members.front())],
                          unit.windows[position(span.run.members.back())], windows, proposed, build,
                          counts, report, run_tasks);
+            if (!grown && moved && left_to_scaffolder(*across, true, "not_grown")) {
+                continue;
+            }
             bool refused = false;
             PathCheck check{.scaffolded = [&]() {
                 return scaffolded(contigs, span.label, span.run.members, crossed, span.windows)
@@ -3888,8 +4621,15 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
     for (size_t k = 0; k < unit.members.size() && !run_made; ++k) {
         const StagedSite& site = *sites[unit.members[k]];
         count_used(done[k].candidates_stopped, done[k].result.counters);
+        const bool moved = done[k].result.moves[0] || done[k].result.moves[1];
         if (grow(parts, unit, selected, site_contigs[k], done[k], unit.windows[k], unit.windows[k],
                  {&unit.windows[k]}, proposed, build, counts, report, run_tasks)) {
+            continue;
+        }
+        if (moved && left_to_scaffolder(done[k], true, "not_grown")) {
+            done[k] = scaffolded(site_contigs[k], done[k].label, done[k].members, {},
+                                 unit.windows[k]);
+            --k;
             continue;
         }
         string why_none;
@@ -3904,7 +4644,7 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
             parts, unit.name, site.id, site.record_key, {&site},
             parts.sites->get_site_start(site.net), parts.sites->get_site_end(site.net),
             unit.windows[k], done[k].result.alleles, counts, unit.alleles, report, run_tasks,
-            &why_none, &refused, done[k].traced ? &check : nullptr);
+            &why_none, &refused, done[k].traced ? &check : nullptr, unit.divergent);
         if (proposals.empty()
             && (left_to_scaffolder(done[k], check.worse, "worse")
                 || left_to_scaffolder(done[k], (refused[0] || refused[1]) && !unit.repeat, "refused"))) {
@@ -3936,8 +4676,14 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
         }
     }
     std::erase_if(proposed, [](const SiteProposals& one) { return !one.site; });
-    if (ran) {
+    if (ran && !pool) {
         note_left_out(unit.name, contigs, unit.alleles, counts);
+    } else if (ran) {
+        // A contig is left out where no unit of the pool uses it.
+        std::ranges::copy(unit.alleles, std::back_inserter(pool->alleles));
+        if (--pool->left == 0) {
+            note_left_out(pool->name, contigs, pool->alleles, counts);
+        }
     }
     if (unit.directory.empty()) {
         return;
@@ -4007,12 +4753,13 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
         const array<optional<ScaffoldedAllele>, 2>& scaffolded, AssemblyCounts& counts,
         vector<ScaffoldedAllele>& offered, ostream& report,
         const RealignRunner& run_tasks, string* why_none, array<bool, 2>* refused,
-        PathCheck* check) const {
+        PathCheck* check, bool any_change) const {
     const PathPositionHandleGraph& graph = *parts.graph;
     vector<AlleleProposal> proposals;
     if (refused != nullptr) {
         *refused = {false, false};
     }
+    StageTimer timed("unit " + unit_name + ": alleles placed", 2.0);
     // Each strand's allele and where it is placed on the strand's called walk.
     array<optional<Placement>, 2> placements;
     string alleles[2];
@@ -4065,7 +4812,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
             placements[strand] = std::move(placed);
         }
     }
-    const array<bool, 2> kept = strands_to_propose(placements, differs);
+    const array<bool, 2> kept = strands_to_propose(placements, differs, any_change);
     if (options.report) {
         for (int strand = 0; strand < 2; ++strand) {
             if (placements[strand]) {
@@ -4107,7 +4854,9 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                                            .edits = std::move(placements[strand]->edits)});
     }
     if (!proposals.empty() && !options.no_realign) {
+        timed.next("unit " + unit_name + ": reads gathered");
         const vector<ReadRecord> region = region_of(parts, scored, both);
+        timed.next("unit " + unit_name + ": reads realigned");
         realign(parts, both, region, proposals, counts, run_tasks);
         if (!proposals.empty()) {
             auto fit_of = [&](const array<shared_ptr<const RealignedReads>, 2>& reads) {
@@ -4131,6 +4880,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
             }
             if (aligned) {
                 // Reads align to what is filled in as called, and that does not make it assembled.
+                timed.next("unit " + unit_name + ": fit of the pair");
                 PairFit fit = fit_of(by_paths);
                 for (const optional<ScaffoldedAllele>& allele : scaffolded) {
                     fit.unspanned += allele ? allele->fill_bases : 0;
@@ -4154,6 +4904,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                      << " bases no read runs through or filled in, " << breaks->breaks.size()
                      << " places no read links across, " << fit.placed << " reads placed";
                 if (fit.flawed() && check != nullptr) {
+                    timed.next("unit " + unit_name + ": the scaffolder's alleles");
                     const array<optional<ScaffoldedAllele>, 2> others = check->scaffolded();
                     vector<pair<int, string>> alleles;
                     for (int strand = 0; strand < 2; ++strand) {

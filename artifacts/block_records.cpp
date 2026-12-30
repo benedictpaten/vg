@@ -655,34 +655,50 @@ vector<AlignmentRun> BlockRecordWriter::align_anchored(const string& reference,
             runs.push_back(AlignmentRun{op, length});
         }
     };
-    // Where the bases of the reference and of the strand not yet aligned start.
+    // The bases of the reference and of the strand before each anchor, and after the last: each such
+    // stretch is aligned apart from the others.
+    struct Stretch {
+        size_t from;
+        size_t to;
+        size_t strand_from;
+        size_t strand_to;
+        vector<AlignmentRun> runs;
+    };
+    vector<Stretch> stretches;
+    stretches.reserve(anchors.size() + 1);
     size_t from = 0;
     size_t strand_from = 0;
-    auto align_to = [&](size_t to, size_t strand_to) {
-        const string first = reference.substr(from, to - from);
-        const string second = sequence.substr(strand_from, strand_to - strand_from);
-        const optional<StringAlignment> aligned =
-            first.empty() || second.empty() ? std::nullopt : align_global(first, second, flat_aligner);
+    for (const FlatAnchor& anchor : anchors) {
+        stretches.push_back(Stretch{from, anchor.reference, strand_from, anchor.strand, {}});
+        from = anchor.reference + anchor.length;
+        strand_from = anchor.strand + anchor.length;
+    }
+    stretches.push_back(Stretch{from, reference.size(), strand_from, sequence.size(), {}});
+    align_apart(stretches.size(), FLAT_THREADS, [&](size_t s) {
+        return (stretches[s].to - stretches[s].from) * (stretches[s].strand_to - stretches[s].strand_from);
+    }, [&](size_t s) {
+        Stretch& one = stretches[s];
+        if (one.from == one.to || one.strand_from == one.strand_to) {
+            one.runs = {{AlignmentOp::Deletion, one.to - one.from},
+                        {AlignmentOp::Insertion, one.strand_to - one.strand_from}};
+            return;
+        }
+        const string first = reference.substr(one.from, one.to - one.from);
+        const string second = sequence.substr(one.strand_from, one.strand_to - one.strand_from);
+        optional<StringAlignment> aligned = align_global(first, second, flat_aligner);
         // Bases too many for one alignment are aligned through the k-mers they share, so that a
         // long stretch without anchors is still written as its small differences.
-        for (const AlignmentRun& run :
-             aligned ? aligned->runs
-             : first.empty() || second.empty()
-                 ? vector<AlignmentRun>{{AlignmentOp::Deletion, first.size()},
-                                        {AlignmentOp::Insertion, second.size()}}
-                 : align_through_anchors(first, second, flat_aligner)) {
+        one.runs = aligned ? std::move(aligned->runs)
+                           : align_through_anchors(first, second, flat_aligner);
+    });
+    for (size_t s = 0; s < stretches.size(); ++s) {
+        for (const AlignmentRun& run : stretches[s].runs) {
             add(run.op, run.length);
         }
-        from = to;
-        strand_from = strand_to;
-    };
-    for (const FlatAnchor& anchor : anchors) {
-        align_to(anchor.reference, anchor.strand);
-        add(AlignmentOp::Match, anchor.length);
-        from += anchor.length;
-        strand_from += anchor.length;
+        if (s < anchors.size()) {
+            add(AlignmentOp::Match, anchors[s].length);
+        }
     }
-    align_to(reference.size(), sequence.size());
     return runs;
 }
 

@@ -1,5 +1,8 @@
 #include <algorithm>
+#include <cstring>
 #include <limits>
+
+#include <simde/x86/sse4.1.h>
 
 #include "string_aligner.hpp"
 
@@ -13,6 +16,9 @@ namespace {
 
 /// A cost no alignment has.
 constexpr int32_t g_no_cost = 1 << 29;
+
+/// The most cells of a band that is always traced as its costs are found.
+constexpr size_t g_small_band = 1 << 16;
 
 /// Where the cost of a cell's match state came from, in the low bits of its trace byte.
 enum TraceSource : uint8_t {
@@ -78,15 +84,220 @@ struct CellRow {
         : match(m + 2, g_no_cost), deletion(m + 2, g_no_cost), long_deletion(m + 2, g_no_cost) {}
 };
 
+/// The cell to the left of the one to fill: its match state, and its two insertion states.
+struct LeftCell {
+    int32_t match = g_no_cost;
+    int32_t insertion = g_no_cost;
+    int32_t long_insertion = g_no_cost;
+};
+
+/// The rows and strings that one row of an alignment matrix is filled from, and where its cells go.
+struct RowCells {
+    /// The base of the first string that the row is of.
+    char base;
+    const char* b;
+    const int32_t* match_up;
+    const int32_t* deletion_up;
+    const int32_t* long_deletion_up;
+    int32_t* match;
+    int32_t* deletion;
+    int32_t* long_deletion;
+};
+
+/**
+ * Fill the cell in column `j` of row `i`, given the cell to its left, `left`, which is set to this
+ * one. Return its trace byte.
+ *
+ * A cell's match state comes from the cell above and to the left, then an insertion, a long
+ * insertion, a deletion and a long deletion, each taken only where it is cheaper.
+ */
+uint8_t fill_cell(const RowCells& row, size_t i, size_t j, const StringAlignerParams& params,
+                  LeftCell& left) {
+    // Column 0 has no base of `b` before it.
+    int32_t best = j == 0 ? (i == 0 ? 0 : g_no_cost)
+                          : std::min(g_no_cost, row.match_up[j - 1]
+                                                    + (row.base == row.b[j - 1] ? 0 : params.mismatch));
+    uint8_t source = FromDiagonal;
+    uint8_t bits = 0;
+    auto take = [&](int32_t cost, TraceSource from) {
+        if (cost < best) {
+            best = cost;
+            source = from;
+        }
+    };
+    const GapStep insertion = gap_step(left.match, left.insertion, params.gap_open,
+                                       params.gap_extend);
+    left.insertion = insertion.cost;
+    bits |= insertion.extended ? g_insertion_extended : 0;
+    take(insertion.cost, FromInsertion);
+    if (params.long_gaps) {
+        const GapStep long_insertion = gap_step(left.match, left.long_insertion,
+                                                params.long_gap_open, params.long_gap_extend);
+        left.long_insertion = long_insertion.cost;
+        bits |= long_insertion.extended ? g_long_insertion_extended : 0;
+        take(long_insertion.cost, FromLongInsertion);
+    }
+    const GapStep deletion = gap_step(row.match_up[j], row.deletion_up[j], params.gap_open,
+                                      params.gap_extend);
+    row.deletion[j] = deletion.cost;
+    bits |= deletion.extended ? g_deletion_extended : 0;
+    take(deletion.cost, FromDeletion);
+    if (params.long_gaps) {
+        const GapStep long_deletion = gap_step(row.match_up[j], row.long_deletion_up[j],
+                                               params.long_gap_open, params.long_gap_extend);
+        row.long_deletion[j] = long_deletion.cost;
+        bits |= long_deletion.extended ? g_long_deletion_extended : 0;
+        take(long_deletion.cost, FromLongDeletion);
+    }
+    row.match[j] = best;
+    left.match = best;
+    return bits | source;
+}
+
+/**
+ * Fill four cells of a row at a time, as `fill_cell` does, from column `j` on, as far as four are
+ * left up to column `hi`. Return the first column not filled. The trace byte of column `lo` goes to
+ * `traced[0]`, and so on, where `Traced`, and the long gap states are filled where `Long`.
+ *
+ * An insertion state is the least, over the cells to its left, of the cell's match state and the
+ * gap from there. The match states of the four cells are not known yet, so they stand in it without
+ * the insertions that can end there: an insertion that follows one costs more than one gap over both
+ * (so this needs costs as `gaps_join` says). Every match state is the same as cell by cell. An
+ * insertion state, and whether it extends one, can differ from those cell by cell only in cells
+ * whose state no best alignment takes: where one gap of the other kind over the same bases is
+ * cheaper. So `trace_cells`, which only follows the states taken, finds the same alignment.
+ */
+template<bool Traced, bool Long>
+size_t fill_cells(const RowCells& row, size_t lo, size_t j, size_t hi, const StringAlignerParams& params,
+                  LeftCell& left, uint8_t* traced) {
+    const simde__m128i none = simde_mm_set1_epi32(g_no_cost);
+    const simde__m128i base = simde_mm_set1_epi32((uint8_t)row.base);
+    const simde__m128i mismatch = simde_mm_set1_epi32(params.mismatch);
+    const simde__m128i open = simde_mm_set1_epi32(params.gap_open + params.gap_extend);
+    const simde__m128i extend = simde_mm_set1_epi32(params.gap_extend);
+    const simde__m128i extend_two = simde_mm_set1_epi32(2 * params.gap_extend);
+    const simde__m128i long_open = simde_mm_set1_epi32(params.long_gap_open + params.long_gap_extend);
+    const simde__m128i long_extend = simde_mm_set1_epi32(params.long_gap_extend);
+    const simde__m128i long_extend_two = simde_mm_set1_epi32(2 * params.long_gap_extend);
+    const simde__m128i low_bytes = simde_mm_set_epi8(-1, -1, -1, -1, -1, -1, -1, -1,
+                                                     -1, -1, -1, -1, 12, 8, 4, 0);
+    auto load = [](const int32_t* from) {
+        return simde_mm_loadu_si128((const simde__m128i*)from);
+    };
+    auto store = [](int32_t* to, simde__m128i cells) {
+        simde_mm_storeu_si128((simde__m128i*)to, cells);
+    };
+    // Four cells and the last of the four before them, moved one to the right.
+    auto after = [](simde__m128i before, simde__m128i cells) {
+        return simde_mm_alignr_epi8(cells, before, 12);
+    };
+    // The insertions into four cells, from the match states of the cells to their left, and from
+    // `before`, those into the four cells before them, which are the last to come in, so that four
+    // cells wait on the four before them for as little as can be. They are no more than one gap's
+    // opening over `g_no_cost`.
+    auto insertions = [&](simde__m128i from_match, simde__m128i before, simde__m128i opening,
+                          simde__m128i one, simde__m128i two, simde__m128i each) {
+        simde__m128i cells = simde_mm_add_epi32(from_match, opening);
+        cells = simde_mm_min_epi32(cells, simde_mm_add_epi32(after(none, cells), one));
+        cells = simde_mm_min_epi32(cells, simde_mm_add_epi32(simde_mm_alignr_epi8(cells, none, 8), two));
+        return simde_mm_min_epi32(cells, simde_mm_add_epi32(simde_mm_shuffle_epi32(before, 0xFF), each));
+    };
+    const simde__m128i one_to_four = simde_mm_set_epi32(4, 3, 2, 1);
+    const simde__m128i extend_each = simde_mm_mullo_epi32(extend, one_to_four);
+    const simde__m128i long_extend_each = simde_mm_mullo_epi32(long_extend, one_to_four);
+    simde__m128i match_left = simde_mm_set1_epi32(left.match);
+    simde__m128i not_inserted_left = match_left;
+    simde__m128i insertion_left = simde_mm_set1_epi32(left.insertion);
+    simde__m128i long_insertion_left = simde_mm_set1_epi32(left.long_insertion);
+    for (; j + 3 <= hi; j += 4) {
+        // From the row above.
+        int32_t bases;
+        std::memcpy(&bases, row.b + j - 1, sizeof(bases));
+        const simde__m128i same = simde_mm_cmpeq_epi32(
+            simde_mm_cvtepu8_epi32(simde_mm_cvtsi32_si128(bases)), base);
+        const simde__m128i diagonal = simde_mm_min_epi32(
+            none, simde_mm_add_epi32(load(row.match_up + j - 1), simde_mm_andnot_si128(same, mismatch)));
+        const simde__m128i up = load(row.match_up + j);
+        const simde__m128i opened = simde_mm_add_epi32(up, open);
+        const simde__m128i extended = simde_mm_add_epi32(load(row.deletion_up + j), extend);
+        const simde__m128i deletion = simde_mm_min_epi32(none, simde_mm_min_epi32(opened, extended));
+        store(row.deletion + j, deletion);
+        simde__m128i not_inserted = simde_mm_min_epi32(diagonal, deletion);
+        simde__m128i long_opened = none, long_extended = none, long_deletion = none;
+        if constexpr (Long) {
+            long_opened = simde_mm_add_epi32(up, long_open);
+            long_extended = simde_mm_add_epi32(load(row.long_deletion_up + j), long_extend);
+            long_deletion = simde_mm_min_epi32(none, simde_mm_min_epi32(long_opened, long_extended));
+            store(row.long_deletion + j, long_deletion);
+            not_inserted = simde_mm_min_epi32(not_inserted, long_deletion);
+        }
+        // From the left.
+        const simde__m128i from_match = after(not_inserted_left, not_inserted);
+        const simde__m128i insertion = insertions(from_match, insertion_left, open, extend, extend_two,
+                                                  extend_each);
+        simde__m128i match = simde_mm_min_epi32(not_inserted, insertion);
+        simde__m128i long_insertion = none;
+        if constexpr (Long) {
+            long_insertion = insertions(from_match, long_insertion_left, long_open, long_extend,
+                                        long_extend_two, long_extend_each);
+            match = simde_mm_min_epi32(match, long_insertion);
+        }
+        store(row.match + j, match);
+        if constexpr (Traced) {
+            simde__m128i best = diagonal;
+            simde__m128i trace = simde_mm_setzero_si128();
+            auto take = [&](simde__m128i cost, uint8_t from) {
+                trace = simde_mm_blendv_epi8(trace, simde_mm_set1_epi32(from),
+                                             simde_mm_cmplt_epi32(cost, best));
+                best = simde_mm_min_epi32(best, cost);
+            };
+            take(insertion, FromInsertion);
+            if constexpr (Long) {
+                take(long_insertion, FromLongInsertion);
+            }
+            take(deletion, FromDeletion);
+            if constexpr (Long) {
+                take(long_deletion, FromLongDeletion);
+            }
+            auto mark = [&](simde__m128i extending, simde__m128i opening, uint8_t bit) {
+                trace = simde_mm_or_si128(trace, simde_mm_and_si128(
+                    simde_mm_cmplt_epi32(extending, opening), simde_mm_set1_epi32(bit)));
+            };
+            const simde__m128i before = after(match_left, match);
+            mark(simde_mm_add_epi32(after(insertion_left, insertion), extend),
+                 simde_mm_add_epi32(before, open), g_insertion_extended);
+            mark(extended, opened, g_deletion_extended);
+            if constexpr (Long) {
+                mark(simde_mm_add_epi32(after(long_insertion_left, long_insertion), long_extend),
+                     simde_mm_add_epi32(before, long_open), g_long_insertion_extended);
+                mark(long_extended, long_opened, g_long_deletion_extended);
+            }
+            const int32_t bytes = simde_mm_cvtsi128_si32(simde_mm_shuffle_epi8(trace, low_bytes));
+            std::memcpy(traced + (j - lo), &bytes, sizeof(bytes));
+        }
+        match_left = match;
+        not_inserted_left = not_inserted;
+        insertion_left = insertion;
+        long_insertion_left = long_insertion;
+    }
+    left.match = simde_mm_extract_epi32(match_left, 3);
+    left.insertion = std::min(g_no_cost, simde_mm_extract_epi32(insertion_left, 3));
+    left.long_insertion = std::min(g_no_cost, simde_mm_extract_epi32(long_insertion_left, 3));
+    return j;
+}
+
+/// Return whether one gap costs less than two, of either kind, that follow each other over the same
+/// bases, as `fill_cells` needs.
+bool gaps_join(const StringAlignerParams& params) {
+    return params.mismatch >= 0 && params.gap_open > 0 && params.gap_extend >= 0
+           && (!params.long_gaps || (params.long_gap_open > 0 && params.long_gap_extend >= 0
+                                     && params.long_gap_extend <= params.gap_extend));
+}
+
 /**
  * Fill the cells of row `i` from column `lo` to `hi` of the alignment of `a` to `b` into `here`,
  * from the row above, `above`, and write their trace bytes to `trace`, at `trace[j - trace_lo]`
  * for column `j`, if it is not null.
- *
- * A cell's match state comes from the cell above and to the left, then an insertion, a long
- * insertion, a deletion and a long deletion, each taken only where it is cheaper. The cells that
- * depend only on the row above are filled first, in a loop the compiler can vectorise, and the
- * insertions, which come from the cell to the left, then from left to right.
  */
 void fill_row(const char* a, const char* b, size_t i, size_t lo, size_t hi,
               const StringAlignerParams& params, const CellRow& above, CellRow& here,
@@ -99,85 +310,37 @@ void fill_row(const char* a, const char* b, size_t i, size_t lo, size_t hi,
     }
     here.lo = lo;
     here.hi = hi;
-    const int32_t open = params.gap_open + params.gap_extend;
-    const int32_t extend = params.gap_extend;
-    const int32_t long_open = params.long_gap_open + params.long_gap_extend;
-    const int32_t long_extend = params.long_gap_extend;
-    const int32_t mismatch = params.mismatch;
-    const char base = i > 0 ? a[i - 1] : 0;
-    int32_t* match = here.match.data() + 1;
-    int32_t* deletion = here.deletion.data() + 1;
-    int32_t* long_deletion = here.long_deletion.data() + 1;
-    const int32_t* match_up = above.match.data() + 1;
-    const int32_t* deletion_up = above.deletion.data() + 1;
-    const int32_t* long_deletion_up = above.long_deletion.data() + 1;
-    // From the row above: the deletions and the diagonal, which `match` holds for now. Column 0
-    // has no base of `b` before it.
-    const size_t from = std::max<size_t>(lo, 1);
-    if (lo == 0) {
-        match[0] = i == 0 ? 0 : g_no_cost;
-    }
-    for (size_t j = from; j <= hi; ++j) {
-        match[j] = std::min(g_no_cost, match_up[j - 1] + (base == b[j - 1] ? 0 : mismatch));
-    }
-    // The trace bytes start with whether each deletion extends one.
+    const RowCells row{.base = i > 0 ? a[i - 1] : (char)0, .b = b,
+                       .match_up = above.match.data() + 1,
+                       .deletion_up = above.deletion.data() + 1,
+                       .long_deletion_up = above.long_deletion.data() + 1,
+                       .match = here.match.data() + 1, .deletion = here.deletion.data() + 1,
+                       .long_deletion = here.long_deletion.data() + 1};
+    LeftCell left;
+    // The trace byte of column `lo` is at the start of the row's.
     uint8_t* traced = trace != nullptr ? trace + ((int64_t)lo - trace_lo) : nullptr;
-    for (size_t j = lo; j <= hi; ++j) {
-        const int32_t opened = match_up[j] + open;
-        const int32_t extended = deletion_up[j] + extend;
-        deletion[j] = std::min(g_no_cost, std::min(opened, extended));
+    size_t j = lo;
+    auto fill_one = [&]() {
+        const uint8_t bits = fill_cell(row, i, j, params, left);
         if (traced != nullptr) {
-            traced[j - lo] = extended < opened ? g_deletion_extended : 0;
+            traced[j - lo] = bits;
+        }
+        ++j;
+    };
+    if (j == 0) {
+        fill_one();
+    }
+    if (gaps_join(params)) {
+        if (traced != nullptr) {
+            j = params.long_gaps ? fill_cells<true, true>(row, lo, j, hi, params, left, traced)
+                                 : fill_cells<true, false>(row, lo, j, hi, params, left, traced);
+        } else {
+            j = params.long_gaps ? fill_cells<false, true>(row, lo, j, hi, params, left, nullptr)
+                                 : fill_cells<false, false>(row, lo, j, hi, params, left, nullptr);
         }
     }
-    if (params.long_gaps) {
-        for (size_t j = lo; j <= hi; ++j) {
-            const int32_t opened = match_up[j] + long_open;
-            const int32_t extended = long_deletion_up[j] + long_extend;
-            long_deletion[j] = std::min(g_no_cost, std::min(opened, extended));
-            if (traced != nullptr) {
-                traced[j - lo] |= extended < opened ? g_long_deletion_extended : 0;
-            }
-        }
-    }
-    // From the left: the insertions, the choice of source, and the trace.
-    int32_t match_left = g_no_cost;
-    int32_t insertion = g_no_cost;
-    int32_t long_insertion = g_no_cost;
-    for (size_t j = lo; j <= hi; ++j) {
-        uint8_t bits = 0;
-        const GapStep ins = gap_step(match_left, insertion, params.gap_open, params.gap_extend);
-        insertion = ins.cost;
-        bits |= ins.extended ? g_insertion_extended : 0;
-        if (params.long_gaps) {
-            const GapStep long_ins = gap_step(match_left, long_insertion, params.long_gap_open,
-                                              params.long_gap_extend);
-            long_insertion = long_ins.cost;
-            bits |= long_ins.extended ? g_long_insertion_extended : 0;
-        }
-        int32_t best = match[j];
-        uint8_t source = FromDiagonal;
-        if (insertion < best) {
-            best = insertion;
-            source = FromInsertion;
-        }
-        if (long_insertion < best) {
-            best = long_insertion;
-            source = FromLongInsertion;
-        }
-        if (deletion[j] < best) {
-            best = deletion[j];
-            source = FromDeletion;
-        }
-        if (long_deletion[j] < best) {
-            best = long_deletion[j];
-            source = FromLongDeletion;
-        }
-        match[j] = best;
-        match_left = best;
-        if (traced != nullptr) {
-            traced[j - lo] |= bits | source;
-        }
+    while (j <= hi) {
+        fill_one();
     }
 }
 
@@ -461,8 +624,15 @@ optional<StringAlignment> align_global(const string& first, const string& second
         if (band.cells(n) > params.max_cells) {
             return std::nullopt;
         }
-        const int64_t cost = fill_band(a, n, b, m, band.low, band.high, params, &trace);
-        if (!least && cost > cost_outside(band, n, m, params) && cost == narrower_cost) {
+        // A trace takes as long again as the costs, and a byte for each cell, so a band is traced
+        // with its costs only where it is small, or where its alignment is sure to be taken: it
+        // costs no more than that of the narrower band, which is no more than leaving this one.
+        const int64_t outside = cost_outside(band, n, m, params);
+        const bool traced = band.cells(n) <= g_small_band
+                            || (narrower_cost >= 0 && narrower_cost <= outside);
+        const int64_t cost = fill_band(a, n, b, m, band.low, band.high, params,
+                                       traced ? &trace : nullptr);
+        if (!least && cost > outside && cost == narrower_cost) {
             // Doubling the band found nothing cheaper, so this is likely the least cost. Fill,
             // without tracing, the narrowest band that an alignment of this cost cannot leave.
             // The best alignment in that band is the best of all.
@@ -483,7 +653,10 @@ optional<StringAlignment> align_global(const string& first, const string& second
             }
             least = fill_band(a, n, b, m, proof.low, proof.high, params, nullptr);
         }
-        if (cost <= cost_outside(band, n, m, params) || (least && cost == *least)) {
+        if (cost <= outside || (least && cost == *least)) {
+            if (!traced) {
+                fill_band(a, n, b, m, band.low, band.high, params, &trace);
+            }
             const vector<AlignmentRun> middle = trace_back(trace, a, n, b, m, band.low,
                                                            band.high);
             for (size_t r = middle.size(); r-- > 0;) {

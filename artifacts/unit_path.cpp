@@ -1,4 +1,5 @@
 #include "unit_path.hpp"
+#include "stage_timer.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -1512,13 +1513,18 @@ void UnitTracer::add_gap() {
 
 UnitPaths UnitTracer::run() {
     UnitPaths best;
+    StageTimer timed("paths: steps", 2.0);
     find_steps();
+    timed.next("paths: flanks");
     find_flanks();
+    timed.next("paths: evidence");
     own = own_evidence({this});
     if (options.gaps) {
         add_gap();
     }
+    timed.next("paths: search");
     const PathAnswer answer = cheapest_paths(as_problem(), OPEN_MARGIN, SEARCH_BUDGET);
+    timed.next("paths: alleles spelled");
     best.least = answer.least;
     best.proved = answer.proved;
     if (!answer.best) {

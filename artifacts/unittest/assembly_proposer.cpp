@@ -254,9 +254,37 @@ TEST_CASE("Both strands' alleles are proposed where either has a large insertion
     SECTION("without a large change on either strand, neither is") {
         REQUIRE(strands_to_propose({small, small}, {true, true}) == array<bool, 2>{false, false});
         REQUIRE(strands_to_propose({small, std::nullopt}, {true, false}) == array<bool, 2>{false, false});
+        // Unless any change counts, as in a unit made for its divergent reads.
+        REQUIRE(strands_to_propose({small, same}, {true, false}, true) == array<bool, 2>{true, false});
+        REQUIRE(strands_to_propose({small, std::nullopt}, {true, false}, true) == array<bool, 2>{true, false});
     }
     SECTION("a strand with no allele is not") {
         REQUIRE(strands_to_propose({std::nullopt, large}, {false, true}) == array<bool, 2>{false, true});
+    }
+}
+
+TEST_CASE("Selected sites are one unit where they are of one run or their windows share a node",
+          "[assembly_proposer][divergent_units]") {
+    const optional<size_t> none;
+    using Ranges = vector<vector<pair<nid_t, nid_t>>>;
+    using Units = vector<size_t>;
+    SECTION("Sites of no run are joined by their windows alone, whatever their order") {
+        REQUIRE(join_sites({none, none, none}, {0, 0, 0}, Ranges{{{50, 60}}, {{1, 10}}, {{8, 50}}}) == Units{0, 0, 0});
+        REQUIRE(join_sites({none, none}, {0, 0}, Ranges{{{1, 10}}, {{11, 20}}}) == Units{0, 1});
+    }
+    SECTION("The sites of a run are one unit though their windows are apart") {
+        REQUIRE(join_sites({0, none, 0}, {0, 0, 0}, Ranges{{{1, 10}}, {{20, 30}}, {{40, 50}}}) == Units{0, 1, 0});
+    }
+    SECTION("A run made for its divergent reads joins the neighbour its window reaches") {
+        REQUIRE(join_sites({0, 0, none}, {0, 0, 0}, Ranges{{{1, 10}}, {{20, 30}}, {{30, 90}}}) == Units{0, 0, 0});
+    }
+    SECTION("One inside a selected site that is not of it joins that site's unit, and does not cut it") {
+        REQUIRE(join_sites({none, 0, 0, none}, {0, 0, 0, 0},
+                           Ranges{{{1, 50}}, {{40, 60}}, {{80, 90}}, {{85, 200}}}) == Units{0, 0, 0, 0});
+    }
+    SECTION("A repeat run beside one, or beside a site, keeps its ends") {
+        REQUIRE(join_sites({0, 0, 1, none}, {0, 0, 1, 0},
+                           Ranges{{{1, 10}}, {{20, 30}}, {{25, 60}}, {{55, 70}}}) == Units{0, 0, 2, 3});
     }
 }
 
@@ -1130,6 +1158,25 @@ struct FirstOnPath {
     ~FirstOnPath() { setenv("PATH", path.c_str(), 1); }
 };
 
+TEST_CASE("Paths are looked for with the reads that their assembly was made from", "[assembly_proposer][unit_path]") {
+    const string directory = temp_file::create_directory();
+    {
+        ofstream written(directory + "/reads.fq");
+        written << "@one\nGATTACA\n+\nIIIIIII\n@two\nCAT\n+\nIII\n";
+    }
+    AssemblyOptions options;
+    options.telomere = "TTAGGG";
+    vector<string> visited;
+    const UnitPathOptions given = path_options(options, directory);
+    REQUIRE(given.telomere == "TTAGGG");
+    REQUIRE((bool)given.joining_reads);
+    given.joining_reads([&](const string& bases) { visited.push_back(bases); });
+    REQUIRE(visited == vector<string>{"GATTACA", "CAT"});
+    options.read_joins = false;
+    REQUIRE(!path_options(options, directory).joining_reads);
+    temp_file::remove(directory);
+}
+
 TEST_CASE("hifiasm is given a genome size in kilobases, and none where it is 0", "[assembly_proposer]") {
     // A stand-in hifiasm on PATH writes its arguments, one to a line.
     const string bin = temp_file::create_directory();
@@ -1332,6 +1379,188 @@ TEST_CASE("Units are pooled where their reads' secondary records link them both 
                    "secondary on a (0.050 of the smaller unit's reads), 80 the other way (0.080); distance "
                    "1000000 bp on chr: pooled");
     }
+}
+
+TEST_CASE("Units are pooled by their reads' links both ways alone, wherever they are",
+          "[assembly_proposer][pool_links]") {
+    auto unit = [](const string& name, const string& path, int64_t start, size_t reads = 1000) {
+        return PoolUnit{.name = name, .reads = reads, .path = path, .start = start, .end = start + 500'000};
+    };
+    vector<PoolLink> found;
+    SECTION("On one path far apart, on two paths, and off every path: pooled") {
+        const vector<PoolUnit> units{unit("a", "chr9", 0), unit("b", "chr9", 38'000'000),
+                                     unit("c", "chr1", 0), unit("d", "chr14", 0),
+                                     unit("e", "", 0), unit("f", "", 0)};
+        const auto pools = pool_units(units,
+                                      {{{0, 1}, 50}, {{1, 0}, 50}, {{2, 3}, 50}, {{3, 2}, 50},
+                                       {{4, 5}, 50}, {{5, 4}, 50}},
+                                      0.05, nullopt, found);
+        REQUIRE(pools == vector<vector<size_t>>{{0, 1}, {2, 3}, {4, 5}});
+        REQUIRE(pool_link_line(units, found[1])
+                == "[vg call] assembly: pool links c (1000 reads) and d (1000 reads): 50 reads of d with a "
+                   "secondary on c (0.050 of the smaller unit's reads), 50 the other way (0.050); distance "
+                   "none, on chr1 and chr14: pooled");
+    }
+    SECTION("Links one way alone do not pool, however many") {
+        const vector<PoolUnit> units{unit("a", "chr3", 0), unit("b", "chr13", 0)};
+        REQUIRE(pool_units(units, {{{0, 1}, 1000}}, 0.05, nullopt, found).empty());
+        REQUIRE(found[0].why_not == "links below the share one way");
+        REQUIRE(pool_units(units, {{{0, 1}, 1000}, {{1, 0}, 49}}, 0.05, nullopt, found).empty());
+    }
+    SECTION("Units chain where each pair is at the share, and one link below it breaks the chain") {
+        const vector<PoolUnit> units{unit("a", "chr1", 0), unit("b", "chr14", 0),
+                                     unit("c", "chr22", 0, 400), unit("d", "chr21", 0)};
+        map<pair<size_t, size_t>, size_t> links{{{0, 1}, 50}, {{1, 0}, 50}, {{1, 2}, 20},
+                                                {{2, 1}, 20}, {{2, 3}, 20}, {{3, 2}, 20}};
+        REQUIRE(pool_units(units, links, 0.05, nullopt, found) == vector<vector<size_t>>{{0, 1, 2, 3}});
+        links[{1, 2}] = 19;
+        REQUIRE(pool_units(units, links, 0.05, nullopt, found)
+                == vector<vector<size_t>>{{0, 1}, {2, 3}});
+    }
+    SECTION("A unit with no reads is pooled with none") {
+        const vector<PoolUnit> units{unit("a", "chr1", 0, 0), unit("b", "chr14", 0)};
+        REQUIRE(pool_units(units, {{{1, 0}, 0}, {{0, 1}, 3}}, 0.05, nullopt, found).empty());
+    }
+}
+
+TEST_CASE("A unit grows to where its assembly has what is called next to it", "[assembly_proposer][grown_units]") {
+    std::minstd_rand random(5);
+    auto bases = [&](size_t length) {
+        string made;
+        while (made.size() < length) {
+            made += "ACGT"[random() / 7 % 4];
+        }
+        return made;
+    };
+    // Each query's longest stretches that a target has too, of those that a 50-mer of it at every
+    // 50th base finds.
+    const PathAligner align = [](const vector<NamedBases>& queries, const vector<NamedBases>& targets) {
+        vector<PathHit> hits;
+        for (const auto& [query, q] : queries) {
+            for (const auto& [target, t] : targets) {
+                for (size_t from = 0; from + 50 <= q.size();) {
+                    const size_t at = t.find(q.substr(from, 50));
+                    if (at == string::npos) {
+                        from += 50;
+                        continue;
+                    }
+                    size_t before = 0, after = 50;
+                    while (before < std::min(from, at) && q[from - before - 1] == t[at - before - 1]) {
+                        ++before;
+                    }
+                    while (from + after < q.size() && at + after < t.size() && q[from + after] == t[at + after]) {
+                        ++after;
+                    }
+                    hits.push_back(PathHit{.query = query, .query_length = q.size(), .query_from = from - before,
+                                           .query_to = from + after, .target = target, .target_length = t.size(),
+                                           .target_from = at - before, .target_to = at + after});
+                    from += after;
+                }
+            }
+        }
+        return hits;
+    };
+    const string left = bases(20'000), right = bases(20'000);
+    // Two strands of 300 and 400 called bases, whose flanks the assembly has all of.
+    array<ScaffoldGuide, 2> guides{ScaffoldGuide{left, bases(300), right}, ScaffoldGuide{left, bases(400), right}};
+    // It has them on a unitig that is read backwards.
+    UnitigGraph graph;
+    graph.unitigs = {{"utg1", reverse_complement(left + bases(350) + right)}};
+    // Places 1,500, 4,200 and 9,000 bases from the bounds of both strands.
+    array<vector<BoundCandidate>, 2> candidates;
+    for (const size_t out : {1'500, 4'200, 9'000}) {
+        candidates[0].push_back({out, {20'000 - out, 20'000 - out}});
+        candidates[1].push_back({out, {20'300 + out, 20'400 + out}});
+    }
+    auto grown = [&](const vector<NamedBases>& contigs = {}) {
+        return grown_to_assembly(graph, contigs, guides, candidates, align);
+    };
+
+    SECTION("It is left as it is where the flanks are the assembly's") {
+        REQUIRE(!grown());
+    }
+    SECTION("It is left as it is where what is unlike the assembly is less than a path may end from the flank") {
+        guides[0].after.replace(0, 900, bases(900));
+        REQUIRE(!grown());
+    }
+    SECTION("Its end moves past what is unlike the assembly on either strand") {
+        guides[0].after.replace(0, 2'100, bases(2'100));
+        guides[1].after.replace(0, 4'000, bases(4'000));
+        const array<string, 2> all{guides[0].before + guides[0].called + guides[0].after,
+                                   guides[1].before + guides[1].called + guides[1].after};
+        const auto made = grown();
+        REQUIRE(made);
+        REQUIRE(!made->moves[0]);
+        REQUIRE(made->moves[1] == ScaffoldBoundPair{24'500, 24'600});
+        for (int strand = 0; strand < 2; ++strand) {
+            const ScaffoldGuide& guide = made->guides[strand];
+            REQUIRE(guide.before + guide.called + guide.after == all[strand]);
+            REQUIRE(guide.before.size() + guide.called.size() == (*made->moves[1])[strand]);
+        }
+        // One strand's flank is enough for a haplotype contig that has it, but not for the other.
+        REQUIRE(grown({{"hap1", guides[0].after}}));
+        REQUIRE(!grown({{"hap1", guides[0].after}, {"hap2", guides[1].after}}));
+    }
+    SECTION("So does its start, and both do") {
+        guides[1].before.replace(20'000 - 1'200, 1'200, bases(1'200));
+        guides[1].after.replace(0, 4'500, bases(4'500));
+        const auto made = grown();
+        REQUIRE(made);
+        REQUIRE(made->moves[0] == ScaffoldBoundPair{18'500, 18'500});
+        REQUIRE(made->moves[1] == ScaffoldBoundPair{29'300, 29'400});
+        REQUIRE(made->guides[1].before == guides[1].before.substr(0, 18'500));
+        REQUIRE(made->guides[1].called.size() == 1'500 + 400 + 9'000);
+    }
+    SECTION("It moves on where the assembly parts from what is called again") {
+        // A repeat of 6,000 bases next to 3,000 that the assembly has not.
+        guides[0].after.replace(0, 1'400, bases(1'400));
+        guides[0].after.replace(7'000, 1'500, bases(1'500));
+        const auto made = grown();
+        REQUIRE(made);
+        // From 1,500 there are 5,500 bases alike, which are enough.
+        REQUIRE(made->moves[1] == ScaffoldBoundPair{21'800, 21'900});
+        guides[0].after.replace(6'000, 1'000, bases(1'000));
+        // From 1,500 there are but 4,500 now, so it goes on from 8,500.
+        REQUIRE(grown()->moves[1] == ScaffoldBoundPair{29'300, 29'400});
+    }
+    SECTION("It cannot where the assembly has nothing of a flank, or no place is far enough") {
+        guides[0].after = bases(20'000);
+        REQUIRE(!grown());
+        guides[0].after = right;
+        guides[0].after.replace(0, 10'000, bases(10'000));
+        REQUIRE(!grown());
+    }
+    SECTION("The end of a chromosome is none") {
+        for (ScaffoldGuide& guide : guides) {
+            guide.after = bases(3'000);
+            guide.path_ends = true;
+        }
+        REQUIRE(!grown());
+        guides[1].before.replace(20'000 - 1'200, 1'200, bases(1'200));
+        REQUIRE(grown()->moves[0] == ScaffoldBoundPair{18'500, 18'500});
+    }
+}
+
+TEST_CASE("Groups that share a unit are one pool", "[assembly_proposer][pool_links]") {
+    REQUIRE(united({}, 3).empty());
+    REQUIRE(united({{1}, {}}, 3).empty());
+    REQUIRE(united({{3, 1}, {4, 2}, {5, 3}}, 6) == vector<vector<size_t>>{{1, 3, 5}, {2, 4}});
+}
+
+TEST_CASE("A unit accounts for the share of each unitig that its own reads are",
+          "[assembly_proposer][pool_links]") {
+    REQUIRE(own_shares({{"a", "b"}, {"c", "d", "a", "e"}, {"c"}, {}}, {"a", "b"})
+            == vector<double>{1.0, 0.25, 0.0, 0.0});
+}
+
+TEST_CASE("Reads that no unit of the call has are links to a partner outside it",
+          "[assembly_proposer][pool_links]") {
+    // "in" is a read of the second unit, and "own" of the first itself.
+    REQUIRE(links_outside({{"in", "own", "out1", "out2"}, {"own"}}, {{"own"}, {"in"}})
+            == vector<size_t>{2, 0});
+    REQUIRE(outside_link_line(PoolUnit{.name = "a", .reads = 40}, 2)
+            == "[vg call] assembly: pool links a (40 reads): partner outside this call: 2 reads that no "
+               "unit of this call has have a secondary on it (0.050 of its reads)");
 }
 }
 }

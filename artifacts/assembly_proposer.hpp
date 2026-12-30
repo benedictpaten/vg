@@ -30,6 +30,7 @@
 #include "proposal_parts.hpp"
 #include "read_consensus.hpp"
 #include "region_marks.hpp"
+#include "divergent_units.hpp"
 #include "repeat_units.hpp"
 #include "unit_path.hpp"
 
@@ -55,6 +56,8 @@ public:
         array<vector<pair<string, string>>, 2> haplotypes;
         /// And its unitigs, where the assembler gives them. A repeat unit needs them.
         UnitigGraph unitigs;
+        /// The names of the reads each unitig is laid out from.
+        vector<vector<string>> unitig_reads;
         /// Of an assembly of one strand's reads, its primary contigs.
         vector<pair<string, string>> primary;
         /// Empty where the assembler ran, and otherwise what went wrong.
@@ -244,14 +247,26 @@ struct AssemblyOptions {
     vector<vector<string>> pools;
     /// Whether units are pooled where the reads' secondary records link them (`pool_units`):
     /// each sends at least `pool_link_fraction` of the smaller unit's reads to the other as
-    /// secondaries, and they are within `pool_distance` bases on one reference path. A GAF with
-    /// no secondary records (`tp:A:S`) pools nothing.
+    /// secondaries, wherever the two are. Their reads are assembled together, and each unit keeps
+    /// its sites, its run and its flanks, its alleles built between those from the one assembly. A
+    /// GAF with no secondary records (`tp:A:S`) pools nothing.
     bool auto_pool = true;
     double pool_link_fraction = 0.05;
+    /// Whether only units within `pool_distance` bases on one reference path are pooled, neither of
+    /// them a repeat run, and the sites of units pooled are made alleles one by one, as before units
+    /// were pooled by their links alone. Kept for comparing the two; not for use.
+    bool pool_near = false;
+    /// Whether a unit assembled by itself is, as units assembled together always are, charged for a
+    /// unitig that its paths leave out only by the share of the unitig's reads that reach the unit
+    /// itself (`own_shares`), and not for reads on its flanks alone.
+    bool charge_own_reads = false;
     int64_t pool_distance = 5'000'000;
     /// Which stretches of a chain are assembled as one site because they hold copies of a repeat
     /// that the reads cannot tell apart (`repeat_units`).
     RepeatUnitOptions repeat_units;
+    /// Which stretches of a chain are assembled as one site because many of the reads there differ from
+    /// the graph by more than their errors (`divergent_units`).
+    DivergentUnitOptions divergent_units;
     /// The alleles of a repeat unit take the length their strand is called with of a run of one base
     /// of this many bases or more (`ReadConsensusParams::homopolymer_min_run`), as read consensus's
     /// do, since their sites do not go to it. 0 leaves the assembler's lengths.
@@ -365,13 +380,16 @@ struct AssemblyCounts {
     AssemblyCounts& operator+=(const AssemblyCounts& other);
 };
 
-/// A run of a chain's top-level sites to assemble as one site (`repeat_units`).
+/// A run of a chain's top-level sites to assemble as one site (`repeat_units`, `divergent_units`).
 struct RepeatRun {
     /// Some of its sites in the order of the chain: the first and the last that a strand crosses,
     /// and enough between them for the windows of neighbours to share nodes.
     vector<StagedSite*> members;
     /// All of its sites.
     unordered_set<const StagedSite*> sites;
+    /// Whether it is there because its reads differ from the graph, and not for the copies of a repeat.
+    /// It joins the units whose windows reach its own.
+    bool divergent = false;
 };
 
 /// Why the selected sites of a unit are not made one site across their run.
@@ -489,6 +507,31 @@ array<vector<BoundCandidate>, 2> bound_candidates(
         const function<optional<ScaffoldBoundPair>(int, const handle_t&)>& position,
         size_t& stopped);
 
+/// The guides of a unit's two strands with its bounds moved outward, and the places its start bound
+/// and its end bound moved to, where they did.
+struct GrownGuides {
+    array<ScaffoldGuide, 2> guides;
+    array<optional<ScaffoldBoundPair>, 2> moves;
+};
+
+/**
+ * Return `guides`, those of a unit assembled as `graph` and `contigs`, with its bounds moved outward
+ * to where its assembly has what is called next to it, or nothing where they need not or cannot
+ * move.
+ *
+ * A path starts and ends where unitigs hold the flanks (`trace_unit`), which they do only as far as
+ * what is called there is right. Where the bases of a flank next to the unit align to no unitig and
+ * no contig, by what `trace_unit` asks of a flank, there is no path. Where the flank does align
+ * further out, what is called up to there is as wrong as the unit, and so is part of it. The bound
+ * moves to the first of its side's `candidates`, nearest first, that is no nearer than that on
+ * either strand, and again until the flanks align. A unit whose flanks all align next to it, as those
+ * of any unit with paths do, is left as it is.
+ */
+optional<GrownGuides> grown_to_assembly(const UnitigGraph& graph, const vector<NamedBases>& contigs,
+                                        const array<ScaffoldGuide, 2>& guides,
+                                        const array<vector<BoundCandidate>, 2>& candidates,
+                                        const PathAligner& align, const UnitPathOptions& options = {});
+
 /// The visits of one read to the steps of a walk, by step index, the steps at which it has a
 /// large indel, and those at which it departs from both of the site's called walks
 /// (`departure_mappings`).
@@ -594,18 +637,38 @@ struct PoolLink {
 /// nodes of their sites, 0 where their stretches overlap, or nothing on different paths.
 optional<int64_t> pool_distance_of(const PoolUnit& a, const PoolUnit& b);
 
+/// Return `groups` of the numbers below `count`, with those that share one made one: each of more
+/// than one number, in order, and in the order of their first.
+vector<vector<size_t>> united(const vector<vector<size_t>>& groups, size_t count);
+
 /// Decide which of `units` to pool from `links`, keyed (a, b) with the reads whose primary is in
 /// b's reads and that have a secondary record on a's nodes. A pair is linked where each way's
-/// reads are at least `fraction` of the smaller unit's reads, and the units are on one path at
-/// most `distance` bases apart. Linked pairs are pooled as connected components: a unit is in
+/// reads are at least `fraction` of the smaller unit's reads, and, where `distance` is given, the
+/// units are on one path at most that many bases apart. Linked pairs are pooled as connected components: a unit is in
 /// one assembly only, so a unit linked to two others pools all three. Return each pair with
 /// links, in order, in `found`, and the pools of more than one unit, each in order.
 vector<vector<size_t>> pool_units(const vector<PoolUnit>& units,
                                   const map<pair<size_t, size_t>, size_t>& links,
-                                  double fraction, int64_t distance, vector<PoolLink>& found);
+                                  double fraction, const optional<int64_t>& distance,
+                                  vector<PoolLink>& found);
+
+/// Return, for each unit, how many of the reads named in `secondaries[u]`, those with a secondary
+/// record on its nodes, are in no unit's reads, `primaries`: their primary records are elsewhere, in
+/// a unit that this call does not have, or in none.
+vector<size_t> links_outside(const vector<unordered_set<string>>& secondaries,
+                             const vector<unordered_set<string>>& primaries);
+
+/// Return the audit line that says that `reads` such reads have a secondary record on `unit`.
+string outside_link_line(const PoolUnit& unit, size_t reads);
 
 /// Return the audit line of `link` between `units`.
 string pool_link_line(const vector<PoolUnit>& units, const PoolLink& link);
+
+/// Return the share of each unitig's reads, named in `unitig_reads`, that are in `own`: what a unit
+/// with the reads `own` has to account for of an assembly of its reads and other units'. It is 0 for a
+/// unitig with no reads.
+vector<double> own_shares(const vector<vector<string>>& unitig_reads,
+                          const unordered_set<string>& own);
 
 /// The bases a site's alleles take from a contig, and the stretches of the contig as given that
 /// they take.
@@ -638,9 +701,22 @@ bool has_large_change(const Placement& placed);
 /// has one, and whether the allele `differs` from the bases the strand is called as, get their
 /// allele proposed: where either placement has a large indel, each strand whose allele differs;
 /// otherwise neither. Read consensus no longer takes a site that is made again with an assembled
-/// allele, so the other strand needs its own.
+/// allele, so the other strand needs its own. With `any_change` a strand's allele is proposed wherever
+/// it differs: a unit made for its divergent reads is assembled to replace small variants.
 array<bool, 2> strands_to_propose(const array<optional<Placement>, 2>& placed,
-                                  const array<bool, 2>& differs);
+                                  const array<bool, 2>& differs, bool any_change = false);
+
+/// Return how the paths through an assembly are looked for, `directory` being where its reads are written
+/// (`reads.fq`, or `reads.fa` where they have no qualities).
+UnitPathOptions path_options(const AssemblyOptions& options, const string& directory);
+
+/// Return the unit of each selected site, named by the unit's first site. The sites of a run (`run_of`)
+/// are one unit, and so are sites whose windows, the node ids of `ranges`, share a node. A site that
+/// `keeps_ends`, one of a repeat run, is joined to its own run alone. One of a run made for its divergent
+/// reads is joined as any other: what is called there is what an assembly is to replace, and says nothing
+/// of where the unit ends.
+vector<size_t> join_sites(const vector<optional<size_t>>& run_of, const vector<char>& keeps_ends,
+                          const vector<vector<pair<nid_t, nid_t>>>& ranges);
 
 /// Visit the steps that strand `strand` takes after `from`, reading on the way `from` faces:
 /// along the reference path `path`, with the strand's allele of each edit site of `edits_on`
@@ -681,6 +757,24 @@ bool walk_on(const PathPositionHandleGraph& graph, const AlleleSplicer& splicer,
  * No read shows a rearrangement whose breakpoints are in repeats longer than it, at any site. So the
  * run of sites across the copies of a repeat that the reads cannot tell apart is a unit whatever its
  * reads' alignments show (`repeat_runs`).
+ *
+ * ## Units assembled together
+ *
+ * Where a read fits two copies of a repeat, its primary record can be on the copy it is not of. The
+ * unit of that copy then assembles sequence of the other, whose own unit lacks it. No unit can tell,
+ * but the reads' secondary records say where else they fit. So the units that send each other a large
+ * share of their reads as secondary records (`link_units`) are assembled together, wherever in the
+ * genome they are, from the reads of them all. Links one way alone do not say that the units are
+ * copies of one another: many repeats send reads to a few sinks. Each unit keeps its sites, its run
+ * and its flanks, and its alleles are the paths between those through the one graph, found for all the units
+ * at once (`trace_units`): a unitig is left out only where no unit's paths take it. It is charged for
+ * by the share of its reads that reach one of the units themselves (`own_shares`). Reads on their
+ * flanks alone do not count, as what they make can be of beyond the flanks. Where there are no such
+ * paths, or a unit is not one site or run, its paths are found alone, and it is charged for its own
+ * reads; charged for all, they would run through the other units. Where units could exchange
+ * stretches of their paths at no cost, their alleles link no flanks. A call of some
+ * chromosomes alone reads only their units, so it does not pool units with partners on others; it
+ * says where a unit has reads that point to one.
  *
  * ## The alleles of an assembled unit
  *
@@ -810,7 +904,9 @@ public:
                      const vector<RepeatRun>& repeats = {});
 
     /// Find the runs of the chains of `top_level`, the top-level sites with a phase and a call, that
-    /// hold copies of a repeat, to assemble each as one site (`repeat_units`).
+    /// hold copies of a repeat, or many reads that differ from the graph by more than their errors, to
+    /// assemble each as one site (`repeat_units`, `divergent_units`). A run of the second kind that
+    /// shares a stretch with one of the first is not made, since the first has its reads.
     vector<RepeatRun> repeat_runs(const Parts& parts, const AlleleSplicer& splicer,
                                   const vector<StagedSite*>& top_level) const;
 
@@ -839,6 +935,8 @@ private:
     struct Unit;
     /// An assembly of a unit's reads.
     struct Assembly;
+    /// The alleles of units assembled together.
+    struct PoolAlleles;
     /// The run of a unit of several sites, made one site.
     struct Span;
     /// A site or run given to the scaffolder, and what it made of it.
@@ -853,21 +951,39 @@ private:
                                     const Span* span, unordered_set<nid_t>& bounds,
                                     size_t& window_nodes) const;
 
-    /// Return the units to pool, each as the indices in `selected` of its sites' first sites,
-    /// where `root` gives each selected site's unit: those the reads' secondary records link
-    /// (`pool_units`), leaving out the units with a site `in_run` marks. A read links unit A to unit B where it is one of B's reads and has a
-    /// secondary record with `min_window_bases` bases or more on A's nodes. Each pair with links
-    /// gets a report line.
-    vector<vector<size_t>> link_units(const Parts& parts, const vector<StagedSite*>& sites,
-                                      const vector<size_t>& selected,
-                                      const vector<array<optional<Window>, 2>>& windows,
-                                      const function<size_t(size_t)>& root,
-                                      const vector<char>& in_run) const;
+    /// Return the nodes of `unit` itself: those of its sites and of its run, whatever walk is called
+    /// there, and not those of its flanks.
+    unordered_set<nid_t> nodes_between_flanks(const Parts& parts, const vector<StagedSite*>& sites,
+                                              const Unit& unit) const;
 
-    /// Join the units that are to be pooled, with `join`, where `root` gives each selected
-    /// site's unit. These are the units the reads' secondary records link (`link_units`), under
-    /// `AssemblyOptions::auto_pool`, and the units `AssemblyOptions::pools` names. Return the
-    /// sites, as indices in `selected`, whose units were pooled.
+    /// A unit as `link_units` is given it: its sites, their windows, and its run, if it has one.
+    struct LinkedUnit {
+        vector<size_t> members;
+        vector<const array<optional<Window>, 2>*> windows;
+        const Span* span = nullptr;
+    };
+
+    /// Return which of `units` to pool, as indices in it: those the reads' secondary records link
+    /// (`pool_units`), at most `distance` apart on one path where that is given. A read links unit A
+    /// to unit B where it is one of B's reads and has a secondary record with `min_window_bases`
+    /// bases or more on A's nodes. Each pair with links gets a report line, and, with no `distance`,
+    /// each unit with links from reads that no unit of the call has (`links_outside`), as many as
+    /// would do for one way of a pair: a call of one chromosome does not have its partners on
+    /// others.
+    vector<vector<size_t>> link_units(const Parts& parts, const vector<StagedSite*>& sites,
+                                      const vector<LinkedUnit>& units,
+                                      const optional<int64_t>& distance) const;
+
+    /// Find the units of `selected` to assemble together (`Selected::pools`): those the reads'
+    /// secondary records link (`link_units`), under `AssemblyOptions::auto_pool`, and those
+    /// `AssemblyOptions::pools` names. They stay units of their own.
+    void find_pools(const Parts& parts, const vector<StagedSite*>& sites, Selected& selected) const;
+
+    /// Under `AssemblyOptions::pool_near`, make the units that are to be pooled one, with `join`,
+    /// where `root` gives each selected site's unit. These are the units the reads' secondary
+    /// records link (`link_units`), leaving out the units with a site `in_run` marks, and the units
+    /// `AssemblyOptions::pools` names. Return the sites, as indices in `selected`, whose units were
+    /// pooled.
     vector<size_t> pool_together(const Parts& parts, const vector<StagedSite*>& sites,
                                  const vector<size_t>& selected,
                                  const vector<array<optional<Window>, 2>>& windows,
@@ -895,6 +1011,14 @@ private:
                                const array<optional<Window>, 2>& head_windows,
                                const array<optional<Window>, 2>& tail_windows,
                                const vector<const array<optional<Window>, 2>*>& windows) const;
+
+    /// Return the places the bounds of the site or run of the top-level sites `members`, with
+    /// `windows`, may move to (`bound_candidates`), stopping at the bounds of the other sites
+    /// selected, which adds to `stopped`.
+    array<vector<BoundCandidate>, 2> candidates_of(const Parts& parts, const Selected& selected,
+                                                   const vector<size_t>& members,
+                                                   const array<optional<Window>, 2>& windows,
+                                                   size_t& stopped) const;
 
     /// Scaffold `contigs` along the guides of `windows`, those of the site or run `label` of the
     /// top-level sites `members` of `selected`, with the bound pairs `bound_candidates` gives,
@@ -946,7 +1070,7 @@ private:
                                    const RealignRunner& run_tasks,
                                    bool* refused = nullptr, PathCheck* check = nullptr) const;
 
-    /// Where the scaffolder moved a bound of `done`, a site or run of `unit` whose first and last
+    /// Where the scaffolder or `grown_to_assembly` moved a bound of `done`, a site or run of `unit` whose first and last
     /// sites have the windows `head_windows` and `tail_windows` and whose sites have `windows`,
     /// make one site across the run grown to the sites the moved bounds are at (`run_of`,
     /// `make_span`, `file_run`), add its proposals to `proposed` and return its span. Where a
@@ -989,9 +1113,11 @@ private:
     /// span. It changes nothing, so the units' footprints can be found at once.
     WindowFootprint footprint(const Parts& parts, const StagedSite& site, const Unit& unit) const;
 
-    /// Write the reads of `unit` to a directory of its own. It changes nothing but `unit`, so the
-    /// units can be prepared at once.
-    void prepare(const Parts& parts, const vector<StagedSite*>& sites, Unit& unit) const;
+    /// Write the reads of the units `pool`, which are assembled together, to a directory of the
+    /// first's own, which has their assembly. A read of any of them is taken once. It changes
+    /// nothing but those units, so units that are not assembled together can be prepared at once.
+    void prepare(const Parts& parts, const vector<StagedSite*>& sites,
+                 const vector<Unit*>& pool) const;
 
     /// Return the coverage that the genome sizes of the assemblies of a call are computed from:
     /// the one the options give, or else the median read depth measured at the staged sites of
@@ -1012,12 +1138,20 @@ private:
     /// its strands keep an allele, and otherwise each site's proposals one site of its own. Add
     /// those made to `proposed`, what it did to `counts`, and its report lines to `report`.
     /// Units can be finished at once: `build` may be called on several threads at once, and
-    /// nothing else shared is changed.
+    /// nothing else shared is changed. Where `pool` is given, `unit` is one of units assembled
+    /// together, and what no allele uses is counted for them all, with the last.
     void finish(const Parts& parts, const vector<StagedSite*>& sites, Unit& unit,
                 const Selected& selected, vector<SiteProposals>& proposed,
                 const function<void(SiteProposals&)>& build, AssemblyCounts& counts,
                 ostream& report,
-                const RealignRunner& run_tasks) const;
+                const RealignRunner& run_tasks, PoolAlleles* pool = nullptr) const;
+
+    /// Finish each of the units `pool`, which were assembled together, from their one assembly, held
+    /// by the first, one after another, and let go of it. Otherwise as `finish`.
+    void finish_pool(const Parts& parts, const vector<StagedSite*>& sites, const vector<Unit*>& pool,
+                     const Selected& selected, vector<SiteProposals>& proposed,
+                     const function<void(SiteProposals&)>& build, AssemblyCounts& counts,
+                     ostream& report, const RealignRunner& run_tasks) const;
 
     /// Return the bases a strand is called as across `window`, between its bounds, with an N for each
     /// base of a node where the call says nothing of the strand: one of a site with no call, whose
@@ -1028,11 +1162,13 @@ private:
 
     /// Set the long runs of one base of each of `alleles`, of the site or run with `windows`, to the
     /// lengths they are called with (`keep_called_run_lengths`), and return what was done. Nothing is
-    /// where a strand does not cross it. `crossed` is as `surely_called` has it.
+    /// where a strand does not cross it, nor from its bounds to where they moved, `moves`. `crossed`
+    /// is as `surely_called` has it.
     RunLengthCounts keep_run_lengths(const Parts& parts, const Selected& selected,
                                      const unordered_set<size_t>& crossed,
                                      const array<optional<Window>, 2>& windows,
-                                     array<optional<ScaffoldedAllele>, 2>& alleles) const;
+                                     array<optional<ScaffoldedAllele>, 2>& alleles,
+                                     const array<optional<ScaffoldBoundPair>, 2>& moves = {}) const;
 
     /// Return the alleles that the paths through the contig graph of `unit`'s assembly give the site
     /// or run `label` of the top-level sites `members` with `windows` (`trace_unit`), their long runs
@@ -1045,6 +1181,24 @@ private:
                       const vector<size_t>& members, const unordered_set<size_t>& crossed,
                       const array<optional<Window>, 2>& windows, AssemblyCounts& counts,
                       ostream& report) const;
+
+    /// Return what the contig graph's paths need of `windows`, which has both strands'.
+    static array<ScaffoldGuide, 2> guides_of(const array<optional<Window>, 2>& windows);
+
+    /// Find the paths of the units of `pool`, assembled together as `assemblies`, all at once
+    /// (`trace_units`), as `pool_paths` of each that has some, and report on it. A unit is left to
+    /// be traced alone where it is not one site or run called on both strands, or where the search
+    /// gives nothing.
+    void trace_pool(const Parts& parts, const vector<StagedSite*>& sites, const Selected& selected,
+                    const vector<Unit*>& pool, const vector<Assembly>& assemblies,
+                    ostream& report) const;
+
+    /// Return how many bases of `strand`'s flank after (or before) the site or run of `window` come
+    /// before the first node of another of `units` than `own`, each the nodes of one, or nothing
+    /// where the flank reaches none. `outer` is the last (or first) site of the run.
+    optional<size_t> flank_to_unit(const Parts& parts, const Selected& selected, const Window& window,
+                                   const StagedSite& outer, int strand, bool after,
+                                   const vector<unordered_set<nid_t>>& units, size_t own) const;
 
     /// Place each strand's allele of `built` on its called walk in `both`, from `start` to
     /// `end`, keep those `strands_to_propose` keeps, align the reads scored at `scored` to them
@@ -1066,7 +1220,8 @@ private:
                                            const RealignRunner& run_tasks,
                                            string* why_none = nullptr,
                                            array<bool, 2>* refused = nullptr,
-                                           PathCheck* check = nullptr) const;
+                                           PathCheck* check = nullptr,
+                                           bool any_change = false) const;
 
     /// Add to `counts.unused` a mark of `kind` over the sites from `first` to `last`, with `reason`.
     void mark(const Parts& parts, const StagedSite& first, const StagedSite& last, MarkKind kind,
