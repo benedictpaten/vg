@@ -376,6 +376,56 @@ TEST_CASE("A strand with no walk across a site goes on along the other's, and wh
     }
 }
 
+TEST_CASE("A site with no call is crossed by its shortest walk, the same one either way, and all its nodes are given",
+          "[assembly_proposer]") {
+    // 1 to 6 by 2 (8 bases), by 3 (4 bases) or by 4 and 5 (4 bases together).
+    for (const bool turned : {false, true}) {
+        bdsg::HashGraph graph;
+        for (const auto& [id, bases] : vector<pair<nid_t, string>>{
+                 {1, "ACG"}, {2, "ACGTACGT"}, {3, "GGGG"}, {4, "TT"}, {5, "TT"}, {6, "ACG"}, {7, "A"}}) {
+            graph.create_handle(bases, id);
+        }
+        vector<pair<nid_t, nid_t>> edges{{1, 2}, {1, 3}, {1, 4}, {4, 5}, {2, 6}, {3, 6}, {5, 6}, {6, 7}};
+        if (turned) {
+            std::ranges::reverse(edges);
+        }
+        for (const auto& [from, to] : edges) {
+            graph.create_edge(graph.get_handle(from), graph.get_handle(to));
+        }
+        const handle_t start = graph.get_handle(1), end = graph.get_handle(6);
+        optional<UncalledCrossing> crossing = cross_shortest(graph, start, end, 100);
+        REQUIRE(crossing);
+        REQUIRE(crossing->nodes == vector<handle_t>{start, graph.get_handle(3), end});
+        std::ranges::sort(crossing->inside);
+        REQUIRE(crossing->inside == vector<nid_t>{1, 2, 3, 4, 5, 6});
+        // Seven bases come before the end by the shortest walk.
+        REQUIRE(cross_shortest(graph, start, end, 7));
+        REQUIRE(!cross_shortest(graph, start, end, 6));
+
+        // A strand goes on across it, and stops there where nothing crosses it.
+        const CrossUncalled cross = [&](const handle_t& node) -> optional<UncalledCrossing> {
+            return node == start ? cross_shortest(graph, start, end, 100) : std::nullopt;
+        };
+        StagedNestedSites fixture;
+        fixture.index();
+        for (const bool crossed : {true, false}) {
+            vector<nid_t> ids;
+            bool off_walk = false;
+            const WalkEnd ends = walk_on(graph, fixture.splicer, {}, {}, start, 0, nullptr,
+                                         [&](handle_t node, const string&) {
+                                             ids.push_back(graph.get_id(node));
+                                             return true;
+                                         }, &off_walk, crossed ? cross : CrossUncalled());
+            REQUIRE(ends == (crossed ? WalkEnd::sequence : WalkEnd::no_walk));
+            REQUIRE(ids == (crossed ? vector<nid_t>{3, 6, 7} : vector<nid_t>{}));
+            REQUIRE(!off_walk);
+        }
+        // The visitor may stop inside it.
+        REQUIRE(walk_on(graph, fixture.splicer, {}, {}, start, 0, nullptr,
+                        [](handle_t, const string&) { return false; }, nullptr, cross) == WalkEnd::visitor);
+    }
+}
+
 TEST_CASE("A strand's bases on a node carry its edits whichever way the node is reached",
           "[assembly_proposer]") {
     StagedNestedSites fixture;
@@ -555,7 +605,8 @@ TEST_CASE("The selected sites of a unit make one run along their chain, with the
         // Where it can be crossed, it is part of the junction, and is removed with the run.
         const CrossUncalled cross = [&](const handle_t& start) -> optional<UncalledCrossing> {
             REQUIRE(start == handle(4));
-            return UncalledCrossing{.nodes = {handle(4), handle(5), handle(7)}, .record_key = 17};
+            return UncalledCrossing{.nodes = {handle(4), handle(5), handle(7)}, .inside = {4, 5, 6, 7},
+                                    .record_key = 17};
         };
         const optional<SiteRun> run =
             chain_run(graph, ends, starts, uncalled, {0, 2}, window, 1000, why, cross);
@@ -563,6 +614,7 @@ TEST_CASE("The selected sites of a unit make one run along their chain, with the
         REQUIRE(run->members == vector<size_t>{0, 2});
         REQUIRE(run->junctions == vector<vector<handle_t>>{{handle(4), handle(5), handle(7)}});
         REQUIRE(run->crossed == vector<size_t>{17});
+        REQUIRE(run->crossed_nodes == vector<nid_t>{4, 5, 6, 7});
         // A crossing of more bases than a junction may have does not join them, and neither does
         // a site with no crossing.
         REQUIRE(!chain_run(graph, ends, starts, uncalled, {0, 2}, window, 8, why, cross));

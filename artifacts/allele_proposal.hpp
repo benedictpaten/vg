@@ -77,6 +77,8 @@ struct SiteRun {
     /// The record keys of the sites with no call that the junctions cross, which the run takes the
     /// place of as well.
     vector<size_t> crossed;
+    /// The nodes of those sites.
+    vector<nid_t> crossed_nodes;
 };
 
 /// The alleles proposed for one run, and the site the commit makes of them.
