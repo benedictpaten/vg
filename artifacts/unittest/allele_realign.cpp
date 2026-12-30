@@ -197,6 +197,10 @@ TEST_CASE("A read that fits two copies in an allele has one alignment, of the ma
     const Alignment aligned = realigned.by_allele.at(0).begin()->second.unpack();
     REQUIRE(aligned.score() > 0);
     REQUIRE(aligned.mapping_quality() == 60);
+    const Realigned as_recorded = realign_reads({allele}, {ReadRecord(read)},
+                                                RealignParams{.vg = vg, .preset = preset, .by_fit = false});
+    REQUIRE(as_recorded.error.empty());
+    REQUIRE(as_recorded.by_allele.front().begin()->second.unpack().mapping_quality() == 3);
 }
 
 TEST_CASE("Reads aligned in runs of a few, in any order, are aligned as in one run",
@@ -456,11 +460,13 @@ TEST_CASE("Reads speak against a pair of alleles that lacks one strand's", "[all
     // a difference on either side.
     const string apart = second;
     second = second.substr(0, 8'000) + first.substr(8'000, 12'000) + second.substr(20'000);
-    const PairFit alike = [&]() {
+    bool by_fit = true;
+    auto fit_alike = [&]() {
         array<RealignedReads, 2> reads;
         const array<string, 2> alleles{first, second};
         for (int a = 0; a < 2; ++a) {
             reads[a].length = alleles[a].size();
+            reads[a].by_fit = by_fit;
             reads[a].site_from = 5'000;
             reads[a].site_to = 23'000;
             for (size_t k = 0; k < 20; ++k) {
@@ -470,7 +476,12 @@ TEST_CASE("Reads speak against a pair of alleles that lacks one strand's", "[all
             }
         }
         return pair_fit({&reads[0], &reads[1]}, [](const string&) { return true; });
-    }();
+    };
+    const PairFit alike = fit_alike();
+    // Each read is on both alleles.
+    REQUIRE(alike.placed == 20);
+    by_fit = false;
+    REQUIRE(fit_alike().placed == 0);
     REQUIRE(alike.unspanned == 0);
     REQUIRE(alike.unexplained == 0);
     // The last difference before is at 7 kb and the first after at 21 kb.

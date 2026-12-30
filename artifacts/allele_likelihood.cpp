@@ -3148,6 +3148,10 @@ GraphAlignedAlleleLikelihoodCalculator::score_realigned(
     }
     const double best = *std::ranges::max_element(row);
     optional<int32_t> quality;
+    if (!alleles.realigned[used.front().allele]->by_fit) {
+        // Each has its record's.
+        return RealignedPlace{used.front().forward.mapping_quality(), true};
+    }
     for (const Used& one : used) {
         if (row[one.allele] == best) {
             quality = std::max(quality.value_or(0), one.forward.mapping_quality());
@@ -3630,7 +3634,7 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
         }
     };
     visit_reads(ranges, [&](const SiteRead& read) { score_read(read, false); });
-    if (std::ranges::any_of(site.alleles.realigned, [](const auto& reads) { return reads != nullptr; })) {
+    if (std::ranges::any_of(site.alleles.realigned, [](const auto& reads) { return reads != nullptr && reads->by_fit; })) {
         // A record can be too uncertain to count for want of the sequence in the graph that a new
         // allele has. Its read counts where it fits that one best.
         read_source.for_each_read_below_floor(ranges, [&](const SiteRead& read) { score_read(read, true); });

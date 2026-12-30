@@ -207,6 +207,12 @@ TEST_CASE("A read whose record is too uncertain counts at a site where it fits a
         calculator.compute(materialized_of(site.graph, site.snarl, alleles), {}, 2);
     REQUIRE(scored.num_reads() == 2);
     REQUIRE(scored.mismap_prob(1) == scored.mismap_prob(0));
+
+    // Not where the alignments have the mapping quality of the records.
+    RealignedReads as_recorded = *alleles.realigned[1];
+    as_recorded.by_fit = false;
+    alleles.realigned[1] = make_shared<const RealignedReads>(std::move(as_recorded));
+    REQUIRE(calculator.compute(materialized_of(site.graph, site.snarl, alleles), {}, 2).num_reads() == 1);
 }
 
 }

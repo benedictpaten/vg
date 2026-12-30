@@ -253,7 +253,8 @@ Realigned realign_reads(const vector<string>& alleles, const vector<ReadRecord>&
         }
         const ReadRecord& read = reads[order[k]];
         alignment.set_name(read.name);
-        alignment.set_mapping_quality(fit_quality(alignment, alleles[target.allele].size()));
+        alignment.set_mapping_quality(params.by_fit ? fit_quality(alignment, alleles[target.allele].size())
+                                                    : read.mapping_quality);
         target.aligned[k].emplace(std::move(alignment), read.bases);
     };
     StageTimer timed("realignment: indexes", 5.0);
@@ -487,7 +488,7 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
             }
             const Alignment read = packed.unpack();
             const bool placed = on_site && read.mapping_quality() >= UNEXPLAINED_MAPQ;
-            said.placed = placed;
+            said.placed = placed && own.by_fit;
             // A read that fits both alike is counted once.
             said.score = !on_site || (elsewhere == read.score() && strand == 1) ? 0 : read.score();
             size_t aligned = 0;

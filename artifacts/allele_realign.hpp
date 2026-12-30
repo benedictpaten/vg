@@ -58,6 +58,8 @@ struct RealignParams {
     size_t max_chain_predecessors = 0;
     /// giraffe's preset, for the kind of the reads.
     string preset = "r10";
+    /// Whether an alignment has the mapping quality of its fit (`fit_quality`), not its record's.
+    bool by_fit = true;
 };
 
 /// The reads of a region aligned to each of several alleles.
@@ -89,7 +91,7 @@ void write_read(ostream& out, const string& name, const string& sequence, const 
  *
  * A read with more than one record is not aligned. A read has at most one alignment to an allele,
  * also where it fits two places there alike, and the alignment has the mapping quality that
- * `fit_quality` gives it, not that of the read's record or giraffe's. Alleles that are the same are
+ * `fit_quality` gives it, or with `params.by_fit` off its record's, not giraffe's. Alleles that are the same are
  * aligned to once.
  *
  * @return The alignments, or an error, with no alignments, where a program fails.
@@ -133,7 +135,8 @@ struct PairFit {
     size_t unspanned = 0;
     /// The reads placed on either allele, by the mapping quality of their fit. A read of a strand whose
     /// allele the pair lacks is on neither where the strands are far apart. Like one of another locus, it
-    /// then says nothing at any place.
+    /// then says nothing at any place. None are counted where the
+    /// alignments do not have the mapping quality of their fit.
     size_t placed = 0;
     /// The sum over the reads of the score of each one's better alignment, 0 for one with none.
     int64_t score = 0;
