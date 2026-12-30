@@ -439,6 +439,42 @@ static size_t write_reads(const string& directory, const map<string, TakenRead>&
     return bases;
 }
 
+/// Return a source of the reads that `write_reads` wrote to `directory`.
+static ReadSource written_reads(const string& directory) {
+    const string fastq = directory + "/reads.fq";
+    return reads_of_file(std::filesystem::exists(fastq) ? fastq : directory + "/reads.fa");
+}
+
+UnitPathOptions path_options(const AssemblyOptions& options, const string& directory) {
+    return {.telomere = options.telomere,
+            .joining_reads = options.read_joins ? written_reads(directory) : ReadSource()};
+}
+
+/// Return the lines, each after `about`, that say what the reads say of the overlaps `unlinked`: first how
+/// many there are, and then each that they can say something of.
+static string overlap_lines(const vector<UnlinkedOverlap>& unlinked, const string& about) {
+    if (unlinked.empty()) {
+        return "";
+    }
+    std::ostringstream lines;
+    size_t vouched = 0, tested = 0;
+    for (const UnlinkedOverlap& overlap : unlinked) {
+        vouched += overlap.reads.vouched();
+        tested += overlap.reads.tested;
+    }
+    lines << about << ": overlaps of ends without links " << unlinked.size() << ", reads can tell of "
+          << tested << ", taken " << vouched << endl;
+    for (const UnlinkedOverlap& overlap : unlinked) {
+        lines << about << ": overlap " << overlap.from << ' ' << overlap.to << ' ' << overlap.bases
+              << " bases, differences at its ends " << overlap.differences << ", reads across "
+              << overlap.reads.across << ", other ways " << overlap.reads.other_after << " after, "
+              << overlap.reads.other_before << " before: "
+              << (overlap.reads.vouched() ? "taken" : overlap.reads.tested ? "undecided" : "undecided, untested")
+              << endl;
+    }
+    return lines.str();
+}
+
 /// Return the contigs of the contig GFA `file`, each its name there and its bases, in the order of
 /// the file: none where it cannot be read.
 static vector<pair<string, string>> gfa_contigs(const string& file) {
@@ -4207,6 +4243,7 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
             report << "[vg call] assembly unit " << one.unit->name << ": " << error.what() << endl;
         }
     }
+    const UnitPathOptions how = path_options(options, assemblies.front().directory);
     // A unit that has no paths is left out and the rest searched again, so that they are not charged for
     // what it leaves. One whose paths were not found may have some, so its reads still count.
     while (together.size() > 1) {
@@ -4220,7 +4257,9 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
         const auto start = std::chrono::steady_clock::now();
         PoolPaths found;
         try {
-            found = trace_units(graph, named, guides, align, {.telomere = options.telomere});
+            found = trace_units(graph, named, guides, align, how);
+            report << overlap_lines(found.unlinked, "[vg call] assembly: pool of "
+                                                        + together.front().unit->name);
         } catch (const std::runtime_error& error) {
             found.declined = error.what();
         }
@@ -4240,7 +4279,8 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
         line << "; spent " << std::scientific << found.spent << std::fixed << " in " << found.matchings
              << " matchings"
              << "; open unitigs " << found.open_unitigs << ',' << found.open_bases
-             << "; shared unitigs " << found.shared_unitigs << ',' << found.shared_bases << "; "
+             << "; shared unitigs " << found.shared_unitigs << ',' << found.shared_bases
+             << "; joins by reads " << (how.joining_reads ? "on" : "off") << "; "
              << took.count() << " s" << endl;
         report << line.str();
         if (!found.declined.empty() || found.units.size() != together.size()) {
@@ -4322,7 +4362,9 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
                 guides = std::move(grown->guides);
                 moves = grown->moves;
             }
-            paths = trace_unit(graph, named, guides, align, {.telomere = options.telomere});
+            paths = trace_unit(graph, named, guides, align,
+                               path_options(options, unit.assemblies.front().directory));
+            report << overlap_lines(paths.unlinked, "[vg call] assembly unit " + unit.name);
         } catch (const std::runtime_error& error) {
             report << "[vg call] assembly unit " << unit.name << ": " << error.what() << endl;
             paths.declined = "not_aligned";

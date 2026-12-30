@@ -228,6 +228,10 @@ struct AssemblyOptions {
     /// (`UnitPathOptions::telomere`). Paths at the end of a chromosome are taken only where both alleles
     /// end in one. Empty to take them wherever they end.
     string telomere = "TTAGGG";
+    /// Whether an overlap of two unitigs' ends that the assembler links to nothing is a step of the paths
+    /// where the reads go across it (`UnitPathOptions::joining_reads`). Off only for comparing the two; not
+    /// for use.
+    bool read_joins = true;
     /// Whether a unit's reads are only those on its strands' windows: the nodes each strand's
     /// called walk takes across its sites, and the reference path's between and beside them. By
     /// default a unit also takes the reads on every node of its sites (`unit_read_nodes`),
@@ -701,6 +705,10 @@ bool has_large_change(const Placement& placed);
 /// it differs: a unit made for its divergent reads is assembled to replace small variants.
 array<bool, 2> strands_to_propose(const array<optional<Placement>, 2>& placed,
                                   const array<bool, 2>& differs, bool any_change = false);
+
+/// Return how the paths through an assembly are looked for, `directory` being where its reads are written
+/// (`reads.fq`, or `reads.fa` where they have no qualities).
+UnitPathOptions path_options(const AssemblyOptions& options, const string& directory);
 
 /// Return the unit of each selected site, named by the unit's first site. The sites of a run (`run_of`)
 /// are one unit, and so are sites whose windows, the node ids of `ranges`, share a node. A site that

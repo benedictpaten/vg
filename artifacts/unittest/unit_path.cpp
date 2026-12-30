@@ -256,6 +256,74 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
                                        {"c", own.substr(86'000)}});
         REQUIRE((paths.one_path || !paths.declined.empty()));
     }
+    SECTION("Ends that the assembler links to nothing are joined where reads go across their overlap") {
+        // Reads of 15 kb, one every 1 kb, some reversed, of `strand`.
+        auto reads_of = [](const vector<string>& strands) {
+            return ReadSource([strands](const function<void(const string&)>& visit) {
+                for (const string& strand : strands) {
+                    for (size_t at = 0; at + 15'000 <= strand.size(); at += 1'000) {
+                        const string read = strand.substr(at, 15'000);
+                        visit(at % 2'000 == 0 ? read : reverse_complement(read));
+                    }
+                }
+            });
+        };
+        auto trace_with = [&](const vector<NamedBases>& unitigs, const array<ScaffoldGuide, 2>& guides,
+                              const ReadSource& reads) {
+            return trace_unit(UnitigGraph{unitigs, {}, vector<size_t>(unitigs.size(), 20), 5e-4}, {}, guides,
+                              align_by_diagonals, {.joining_reads = reads});
+        };
+        // Two copies of 6 kb, 80 kb apart.
+        const string repeat = sequences.make(6'000), between = sequences.make(80'000);
+        const string own = strands[0].substr(0, 60'000) + repeat + between + repeat + strands[0].substr(60'000);
+        const vector<NamedBases> copies{{"a", strands[1]}, {"b", own.substr(0, 66'000)},
+                                        {"c", own.substr(146'000)}};
+        // What is between them is in no unitig: b and c would be joined over it as well as two ends
+        // that are next to each other, but no read goes from the one to the other.
+        const UnitPaths lost = trace_with(copies, guides, reads_of({own, strands[1]}));
+        REQUIRE((lost.one_path || !lost.declined.empty()));
+        REQUIRE(lost.unlinked.size() == 1);
+        REQUIRE(lost.unlinked[0].reads.tested);
+        REQUIRE(lost.unlinked[0].reads.across == 0);
+        REQUIRE(lost.unlinked[0].reads.other_after >= 2);
+        REQUIRE(lost.unlinked[0].reads.other_before >= 2);
+        // Where it is one, the path goes through it.
+        vector<NamedBases> all = copies;
+        all.emplace_back("m", own.substr(60'000, 92'000));
+        const UnitPaths through = trace_with(all, guides, reads_of({own, strands[1]}));
+        REQUIRE(through.declined.empty());
+        REQUIRE(through.alleles[0]->contigs == vector<string>{"b+", "m+", "c+"});
+        REQUIRE(through.alleles[0]->bases == own.substr(40'000, own.size() - 80'000));
+        REQUIRE(!through.alleles[0]->one_piece);
+        REQUIRE(through.unlinked.size() == 3);
+        REQUIRE(std::ranges::count_if(through.unlinked, [](const UnlinkedOverlap& overlap) {
+            return overlap.reads.vouched();
+        }) == 2);
+        // Ends that are next to each other, whichever way round the unitigs are.
+        for (const bool reversed : {false, true}) {
+            const string c = strands[0].substr(69'000);
+            const vector<NamedBases> next{{"a", strands[1]}, {"b", strands[0].substr(0, 75'000)},
+                                          {"c", reversed ? reverse_complement(c) : c}};
+            const UnitPaths joined = trace_with(next, guides, reads_of({strands[0], strands[1]}));
+            REQUIRE(joined.declined.empty());
+            REQUIRE(right_alleles(joined));
+            REQUIRE(joined.alleles[0]->contigs == vector<string>{"b+", reversed ? "c-" : "c+"});
+            REQUIRE(joined.unlinked.size() == 1);
+            REQUIRE(joined.unlinked[0].bases == 6'000);
+            REQUIRE(joined.unlinked[0].reads.across >= 2);
+            REQUIRE(joined.unlinked[0].reads.other_after == 0);
+            REQUIRE(joined.unlinked[0].reads.other_before == 0);
+            // Reads too short to go across it leave it undecided.
+            const UnitPaths undecided = trace_with(next, guides, [&](const function<void(const string&)>& visit) {
+                for (size_t at = 0; at + 5'000 <= strands[0].size(); at += 500) {
+                    visit(strands[0].substr(at, 5'000));
+                }
+            });
+            REQUIRE((undecided.one_path || !undecided.declined.empty()));
+            REQUIRE(undecided.unlinked.size() == 1);
+            REQUIRE(!undecided.unlinked[0].reads.vouched());
+        }
+    }
     SECTION("A contig gives the bases between two unitigs") {
         const UnitPaths paths = trace({{"a", strands[1]}, {"b", strands[0].substr(0, 70'000)},
                                        {"c", strands[0].substr(80'000)}}, {{"h", strands[0]}});
@@ -674,6 +742,31 @@ TEST_CASE("Units assembled together have the cheapest paths of all of them toget
         REQUIRE((lacking.units[1].declined == "nopath" && lacking.units[1].proved && !lacking.units[1].alleles[0]));
         REQUIRE((right(lacking.units[0], units[0]) && right(lacking.units[2], units[2])
                  && right(lacking.units[3], units[1])));
+    }
+    SECTION("Ends that the assembler links to nothing are joined by the reads of the units together") {
+        const Unit other = unit_of(sequences.make(50'000));
+        const vector<NamedBases> next{{"c0", units[2].strands[0].substr(0, 58'000)}, {"c1", units[2].strands[1]},
+                                      {"c2", units[2].strands[0].substr(52'000)},
+                                      {"d0", other.strands[0]}, {"d1", other.strands[1]}};
+        const vector<array<ScaffoldGuide, 2>> guides{units[2].guides, other.guides};
+        const PoolPaths without = trace_units(graph_of(next, {}), {}, guides, align_by_diagonals);
+        REQUIRE(without.unlinked.empty());
+        REQUIRE(!(without.declined.empty() && right(without.units[0], units[2])));
+        const ReadSource reads = [&](const function<void(const string&)>& visit) {
+            for (const Unit* unit : {&units[2], &other}) {
+                for (const string& strand : unit->strands) {
+                    for (size_t at = 0; at + 15'000 <= strand.size(); at += 1'000) {
+                        visit(strand.substr(at, 15'000));
+                    }
+                }
+            }
+        };
+        const PoolPaths pool = trace_units(graph_of(next, {}), {}, guides, align_by_diagonals,
+                                           {.joining_reads = reads});
+        REQUIRE((pool.proved && pool.declined.empty()));
+        REQUIRE((right(pool.units[0], units[2]) && right(pool.units[1], other)));
+        REQUIRE(pool.unlinked.size() == 1);
+        REQUIRE(pool.unlinked[0].reads.vouched());
     }
     SECTION("A unitig that no path takes costs only the share of it that is the units'") {
         vector<NamedBases> more = unitigs;

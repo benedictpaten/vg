@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "contig_scaffold.hpp"
+#include "join_reads.hpp"
 #include "string_aligner.hpp"
 
 namespace vg::multipass {
@@ -110,10 +111,24 @@ struct UnitPathOptions {
     /// unitigs' own bases (`ends_in_telomere`): the reads say nothing else of whether a unitig's end is
     /// the chromosome's. It is all that is known here of the organism.
     string telomere;
+    /// The reads that the unitigs are assembled from, or empty. Where the ends of two unitigs overlap that
+    /// the assembler links to nothing, only these say whether the two are next to each other or hold copies
+    /// of a repeat: the overlap is a step only where they go across it (`OverlapReads::vouched`).
+    ReadSource joining_reads;
     /// Whether paths may have gaps, two in all, between the ends of any unitigs. These are not
     /// alleles to call: they say how far the graph carries the paths from each flank, where none goes
     /// from flank to flank. Nothing is declined as one path, nor filled in, then.
     bool gaps = false;
+};
+
+/// An overlap of the ends of two unitigs that the assembler links to nothing, and what the reads say of
+/// it. The two are named with the way round they are.
+struct UnlinkedOverlap {
+    string from;
+    string to;
+    size_t bases = 0;
+    size_t differences = 0;
+    OverlapReads reads;
 };
 
 /// The alleles of a unit's two strands, and how good the pair of paths is.
@@ -191,6 +206,9 @@ struct UnitPaths {
         size_t telomeres = 0;
     };
     vector<BareEnd> bare_ends;
+    /// The overlaps of ends without links, with `UnitPathOptions::joining_reads`. Of `trace_unit` only: those
+    /// of units traced together are in `PoolPaths`.
+    vector<UnlinkedOverlap> unlinked;
     /// Whether both strands take the same path, as at a homozygous site.
     bool one_path = false;
     /// Why there are no alleles, or empty where there are: `nopath` where a strand has no path,
@@ -270,6 +288,8 @@ struct PoolPaths {
     double spent = 0.0;
     size_t matchings = 0;
     vector<int> groups;
+    /// The overlaps of ends without links, with `UnitPathOptions::joining_reads`.
+    vector<UnlinkedOverlap> unlinked;
     /// Why no unit has paths here, or empty: `nopath` where no unit has any, `crowded` where units have
     /// paths alone but not together, taking no unitig more than twice, or `undecided` where that is not
     /// certain of some. Units are declined so one by one too, where others that share no unitig with

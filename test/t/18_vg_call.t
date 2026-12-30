@@ -9,7 +9,7 @@ PATH=../bin:$PATH # for vg
 # FORMAT field shifts every later one, which broke four assertions here that were not
 # testing field order at all -- one of them silently compared BL against a GQ threshold.
 
-plan tests 276
+plan tests 277
 
 # Toy example of hand-made pileup (and hand inspected truth) to make sure some
 # obvious (and only obvious) SNPs are detected by vg call
@@ -1627,11 +1627,13 @@ BEGIN {
         --preset hifi --read-consensus --assemble-alleles --progress -s samp -t 4 "$@"
   }
   pool_call > pool.vcf 2> pool.err
-  is "$(grep -c 'assembled together with' pool.err) $(grep -c 'paths of 2 units together, .*: found; .* proved 1; ' pool.err) $(grep -c 'contig graph at >[0-9>]*\.\.>.* result=taken' pool.err)" "1 1 2" \
+  is "$(grep -c 'assembled together with' pool.err) $(grep -c 'paths of 2 units together, .*: found; .* proved 1; .* joins by reads on; ' pool.err) $(grep -c 'contig graph at >[0-9>]*\.\.>.* result=taken' pool.err)" "1 1 2" \
      "call: --assemble-alleles assembles units of two chromosomes that their reads link together, and makes each one site across its run"
   pool_call --assemble-pool-near > pool.near.vcf 2> pool.near.err
   is "$(grep -c 'not pooled, not on one reference path' pool.near.err) $(cksum < pool.vcf)" "1 $(cksum < pool.near.vcf)" \
      "and calls the same alleles as from an assembly of each"
+  pool_call --assemble-no-read-joins 2>&1 > /dev/null | grep -c 'paths of 2 units together, .* joins by reads off; ' > pool.out
+  is "$(cat pool.out)" "1" "and a pool's paths are given its reads for joins unless they are turned off"
   pool_call -p GRCh#0#chr1 2>&1 > /dev/null | grep -c 'partner outside this call: ' > pool.out
   is "$(cat pool.out)" "1" "and a call of one of the chromosomes says that a unit has a partner outside it"
   rm -f pool.gfa pool.reads.fa pool.gbz pool.dist pool.longread.withzip.min pool.longread.zipcodes pool.gaf \
@@ -1680,5 +1682,5 @@ BEGIN {
   rm -f div.gfa div.reads.fq div.gbz div.dist div.longread.withzip.min div.longread.zipcodes div.gam \
       div.vcf div.err div.off.vcf div.off.err
 else
-  for i in 1 2 3 4 5 6 7 8 9; do is 1 1 "call: --assemble-alleles not tested, as hifiasm or minimap2 is not on PATH"; done
+  for i in 1 2 3 4 5 6 7 8 9 10; do is 1 1 "call: --assemble-alleles not tested, as hifiasm or minimap2 is not on PATH"; done
 fi

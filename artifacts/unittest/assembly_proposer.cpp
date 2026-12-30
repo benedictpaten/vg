@@ -1158,6 +1158,25 @@ struct FirstOnPath {
     ~FirstOnPath() { setenv("PATH", path.c_str(), 1); }
 };
 
+TEST_CASE("Paths are looked for with the reads that their assembly was made from", "[assembly_proposer][unit_path]") {
+    const string directory = temp_file::create_directory();
+    {
+        ofstream written(directory + "/reads.fq");
+        written << "@one\nGATTACA\n+\nIIIIIII\n@two\nCAT\n+\nIII\n";
+    }
+    AssemblyOptions options;
+    options.telomere = "TTAGGG";
+    vector<string> visited;
+    const UnitPathOptions given = path_options(options, directory);
+    REQUIRE(given.telomere == "TTAGGG");
+    REQUIRE((bool)given.joining_reads);
+    given.joining_reads([&](const string& bases) { visited.push_back(bases); });
+    REQUIRE(visited == vector<string>{"GATTACA", "CAT"});
+    options.read_joins = false;
+    REQUIRE(!path_options(options, directory).joining_reads);
+    temp_file::remove(directory);
+}
+
 TEST_CASE("hifiasm is given a genome size in kilobases, and none where it is 0", "[assembly_proposer]") {
     // A stand-in hifiasm on PATH writes its arguments, one to a line.
     const string bin = temp_file::create_directory();
