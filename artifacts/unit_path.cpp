@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <memory>
 #include <numeric>
+#include <queue>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -135,6 +137,10 @@ constexpr double SEARCH_BUDGET = 1e11;
 
 /// A unitig is like a flank where it has one difference from it in this many bases or fewer.
 constexpr size_t FLANK_LIKE = 500;
+
+/// How much of a sequence's end is looked at for a telomere, and in windows of how many bases.
+constexpr size_t TELOMERE_WITHIN = 6'000;
+constexpr size_t TELOMERE_WINDOW = 1'000;
 
 /// A cost below which two choices are the same.
 constexpr double EVEN = 1e-6;
@@ -340,6 +346,11 @@ private:
                    && (side == 0 ? guide.before : guide.after).size() < options.min_overlap;
         });
     }
+
+    /// Return the ends of `alleles`, which `paths` spell, that are at the end of a chromosome (`at_end`)
+    /// and in no telomere.
+    vector<UnitPaths::BareEnd> bare_ends(const array<Path, 2>& paths,
+                                         const array<optional<ScaffoldedAllele>, 2>& alleles) const;
 
     /// Take off the end of each allele at the end of a chromosome (`at_end`) the flank there, and
     /// what is past it, where it holds it. The strand has its flank already.
@@ -1282,6 +1293,64 @@ static size_t bases_to_end_of(const string& flank, const string& allele) {
     return repeats ? std::min(bases, flank.size()) : bases;
 }
 
+vector<UnitPaths::BareEnd> UnitTracer::bare_ends(
+        const array<Path, 2>& paths, const array<optional<ScaffoldedAllele>, 2>& alleles) const {
+    vector<UnitPaths::BareEnd> bare;
+    if (options.telomere.empty()) {
+        return bare;
+    }
+    for (int side = 0; side < 2; ++side) {
+        for (int strand = 0; strand < 2 && at_end(side); ++strand) {
+            const string& bases = alleles[strand]->bases;
+            const size_t most = std::min(TELOMERE_WITHIN, bases.size());
+            // Read towards the end of the chromosome, on either side.
+            const string tip = side == 0 ? reverse_complement(bases.substr(0, most))
+                                         : bases.substr(bases.size() - most);
+            if (!ends_in_telomere(tip, options.telomere)) {
+                bare.push_back({.strand = strand, .side = side});
+            }
+        }
+    }
+    if (bare.empty()) {
+        return bare;
+    }
+    vector<char> telomeric;
+    for (const auto& [name, bases] : unitigs) {
+        telomeric.push_back(ends_in_telomere(bases, options.telomere));
+    }
+    // Each link is there one way round (`find_steps`).
+    vector<vector<pair<size_t, size_t>>> from(unitigs.size());
+    for (const Step& step : steps) {
+        if (step.linked) {
+            from[step.from].emplace_back(step.to, step.overlap);
+            from[flip(step.to)].emplace_back(flip(step.from), step.overlap);
+        }
+    }
+    for (UnitPaths::BareEnd& end : bare) {
+        end.telomeres = std::ranges::count(telomeric, 1);
+        const Path& path = paths[end.strand];
+        // The nearest first, by the bases past the allele's end.
+        std::priority_queue<pair<size_t, size_t>, vector<pair<size_t, size_t>>, std::greater<>> next;
+        next.emplace(0, end.side == 0 ? flip(path.start->unitig) : path.stop->unitig);
+        vector<char> seen(unitigs.size(), 0);
+        while (!next.empty() && !end.to_telomere) {
+            const auto [past, x] = next.top();
+            next.pop();
+            if (seen[x]) {
+                continue;
+            }
+            seen[x] = 1;
+            if (telomeric[x]) {
+                end.to_telomere = past;
+            }
+            for (const auto& [y, overlap] : from[x]) {
+                next.emplace(past + unitigs[y].second.size() - overlap, y);
+            }
+        }
+    }
+    return bare;
+}
+
 void UnitTracer::drop_flanks(array<optional<ScaffoldedAllele>, 2>& alleles) const {
     for (int side = 0; side < 2; ++side) {
         for (int strand = 0; strand < 2 && at_end(side); ++strand) {
@@ -1496,6 +1565,12 @@ UnitPaths UnitTracer::alleles_of(const PathAnswer& answer, const vector<int>& ta
         if ((at_end(0) || at_end(1))
             && best.alleles[strand]->bases.size() + options.max_bridge < guide.called.size()) {
             best.declined = "short-arm";
+        }
+    }
+    if (best.declined.empty()) {
+        best.bare_ends = bare_ends(paths, best.alleles);
+        if (!best.bare_ends.empty()) {
+            best.declined = "no-telomere";
         }
     }
     if (!best.declined.empty()) {
@@ -1731,6 +1806,25 @@ PoolPaths UnitTracer::run_all(vector<UnitTracer>& units) {
     return pool;
 }
 
+}
+
+bool ends_in_telomere(const string& bases, const string& motif) {
+    if (motif.empty()) {
+        return false;
+    }
+    const size_t from = bases.size() - std::min(TELOMERE_WITHIN, bases.size());
+    // Where the copies start that the window ending at the last one holds.
+    std::deque<size_t> copies;
+    for (size_t at = bases.find(motif, from); at != string::npos; at = bases.find(motif, at + motif.size())) {
+        copies.push_back(at);
+        while (copies.front() + TELOMERE_WINDOW <= at) {
+            copies.pop_front();
+        }
+        if (2 * copies.size() * motif.size() >= TELOMERE_WINDOW) {
+            return true;
+        }
+    }
+    return false;
 }
 
 UnitPaths trace_unit(const UnitigGraph& graph, const vector<NamedBases>& contigs,

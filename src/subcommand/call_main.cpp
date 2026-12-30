@@ -481,6 +481,13 @@ void help_call(char** argv) {
          << "                            the contigs, from flank to flank, and the" << endl
          << "                            scaffolder where there are none, or 'scaffold'" << endl
          << "                            for the scaffolder alone [graph]" << endl
+         << "      --assemble-telomere S the telomere repeat, 5' to 3' towards the end of the" << endl
+         << "                            chromosome. At the end of a reference path, the" << endl
+         << "                            graph's two paths are used only where both alleles" << endl
+         << "                            end in this repeat, and the scaffolder elsewhere." << endl
+         << "                            It is the only setting specific to an organism;" << endl
+         << "                            '' to use the paths wherever they end ["
+         << multipass::AssemblyOptions().telomere << "]" << endl
          << "      --assemble-no-realign" << endl
          << "                            do not align reads to assembled alleles (no" << endl
          << "                            giraffe runs): each strand of an assembled site" << endl
@@ -855,6 +862,7 @@ constexpr int OPT_BASE_COVERAGE = 1142;
 constexpr int OPT_ASSEMBLE_CHAIN_PREDECESSORS = 1143;
 constexpr int OPT_ASSEMBLE_NO_REALIGN = 1144;
 constexpr int OPT_ASSEMBLE_BUILDER = 1162;
+constexpr int OPT_ASSEMBLE_TELOMERE = 1165;
 constexpr int OPT_PHASE_PANEL_JOIN = 1163;
 constexpr int OPT_NO_PHASE_PANEL_JOIN = 1164;
 // Not in the help: for comparing read selection only.
@@ -1059,6 +1067,7 @@ static map<string, OptionGroup> call_option_groups() {
             {"assemble-per-strand", no_argument, nullptr, OPT_ASSEMBLE_PER_STRAND},
             {"assemble-chain-predecessors", required_argument, nullptr, OPT_ASSEMBLE_CHAIN_PREDECESSORS},
             {"assemble-builder", required_argument, nullptr, OPT_ASSEMBLE_BUILDER},
+            {"assemble-telomere", required_argument, nullptr, OPT_ASSEMBLE_TELOMERE},
             {"assemble-no-realign", no_argument, nullptr, OPT_ASSEMBLE_NO_REALIGN},
             {"assemble-walk-reads", no_argument, nullptr, OPT_ASSEMBLE_WALK_READS},
             {"assemble-no-partition", no_argument, nullptr, OPT_ASSEMBLE_NO_PARTITION},
@@ -1350,6 +1359,13 @@ static void apply_call_option(CallOptions& opts, int c, const char* optarg,
             opts.assembly.builder = multipass::AlleleBuilder::scaffold;
         } else {
             logger.error() << "--assemble-builder must be graph or scaffold, not " << optarg << endl;
+        }
+        break;
+    case OPT_ASSEMBLE_TELOMERE:
+        opts.assembly.telomere = optarg;
+        if (opts.assembly.telomere.find_first_not_of("ACGT") != string::npos) {
+            logger.error() << "--assemble-telomere must be bases, A, C, G and T, or empty, not "
+                           << optarg << endl;
         }
         break;
     case OPT_ASSEMBLE_NO_REALIGN:

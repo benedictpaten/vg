@@ -105,6 +105,11 @@ struct UnitPathOptions {
     /// what is called of it by more than `max_bridge`, as the unassembled short arms of the
     /// acrocentric chromosomes do. What is called there is mostly fill.
     bool short_arms = true;
+    /// The repeat of the telomeres, read towards the end of the chromosome, or empty. Where a unit is at
+    /// the end of a chromosome, its paths are taken only where both alleles end in a telomere, of the
+    /// unitigs' own bases (`ends_in_telomere`): the reads say nothing else of whether a unitig's end is
+    /// the chromosome's. It is all that is known here of the organism.
+    string telomere;
     /// Whether paths may have gaps, two in all, between the ends of any unitigs. These are not
     /// alleles to call: they say how far the graph carries the paths from each flank, where none goes
     /// from flank to flank. Nothing is declined as one path, nor filled in, then.
@@ -174,6 +179,18 @@ struct UnitPaths {
     /// that holds a flank. It may be of the unit, past a stretch without reads, or of elsewhere in the
     /// genome.
     vector<pair<string, size_t>> apart;
+    /// An allele's end at the end of a chromosome that is in no telomere (`UnitPathOptions::telomere`).
+    struct BareEnd {
+        int strand = 0;
+        /// 0 for the start of the chromosome and 1 for its end.
+        int side = 0;
+        /// How many bases there are from the allele's end to the end of the nearest unitig that ends in a
+        /// telomere, over the assembler's overlaps, or none where they lead to no such unitig.
+        optional<size_t> to_telomere;
+        /// How many ends of unitigs are in a telomere.
+        size_t telomeres = 0;
+    };
+    vector<BareEnd> bare_ends;
     /// Whether both strands take the same path, as at a homozygous site.
     bool one_path = false;
     /// Why there are no alleles, or empty where there are: `nopath` where a strand has no path,
@@ -181,9 +198,14 @@ struct UnitPaths {
     /// without it being certain that there are none,
     /// or `one-path` where the strands have only one between them, so that nothing says whether the
     /// site is homozygous or the graph lacks the other strand's, or `short-arm` where
-    /// `UnitPathOptions::short_arms` is not set.
+    /// `UnitPathOptions::short_arms` is not set, or `no-telomere` where there are `bare_ends`.
     string declined;
 };
+
+/// Return whether `bases` end in a telomere of the repeat `motif`: some 1,000 bases of them, of which the
+/// first is among the last 5,000 or so, are copies of `motif` for half or more. What comes after may be the
+/// bases that an assembler adds to a chromosome's end.
+bool ends_in_telomere(const string& bases, const string& motif);
 
 /**
  * Return the paths of the two strands of a unit through `graph`.
@@ -215,7 +237,8 @@ struct UnitPaths {
  * - Flanks of both strands under `UnitPathOptions::min_overlap` long, as at the end of a chromosome,
  *   place no unitig. A path then ends with any unitig, and costs the reads that go on past it, as many as its
  *   longest overlap there holds. Where it stops short of what is called of the strand by
- *   `UnitPathOptions::max_bridge` or less, that is filled in as called, and marked as fill.
+ *   `UnitPathOptions::max_bridge` or less, that is filled in as called, and marked as fill. With
+ *   `UnitPathOptions::telomere`, the paths are declined where an allele does not end in one there.
  *
  * Where both paths take a unitig, the tails after it go to the strands so that a path takes as
  * little as can be twice, and then so that each strand's flank after the unit fits best.

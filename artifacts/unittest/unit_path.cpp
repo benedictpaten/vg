@@ -384,6 +384,58 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         for (int strand = 0; strand < 2; ++strand) {
             REQUIRE(ends.alleles[strand]->bases.size() == alleles[strand].size() + telomere.size() - 1'200);
         }
+        // A path has to end in the telomere, where that is known, and what the call fills in is not one.
+        const UnitPathOptions known{.telomere = "TTAGGG"};
+        const string inwards = side == 0 ? string("CCCTAA") : string("TTAGGG");
+        REQUIRE(ends_in_telomere(side == 0 ? reverse_complement(telomere) : telomere, "TTAGGG") == (side == 0));
+        auto ending = [&](int strand, const string& end) {
+            const string& whole_one = strands[strand];
+            return side == 0 ? end + whole_one.substr(2'000) : whole_one.substr(0, whole_one.size() - 2'000) + end;
+        };
+        string right, wrong_way;
+        while (right.size() < 3'000) {
+            right += inwards;
+            wrong_way += side == 0 ? "TTAGGG" : "CCCTAA";
+        }
+        auto with_ends = [&](const string& first, const string& second, const UnitPathOptions& options) {
+            return trace_unit(UnitigGraph{{{"0", ending(0, first)}, {"1", ending(1, second)}}, {}, {20, 20}, 5e-4},
+                              {}, repeated, align_by_diagonals, options);
+        };
+        REQUIRE(with_ends(right, right, known).declined.empty());
+        // Up to 5 kb of other bases may follow it.
+        const string after = sequences.make(4'000), long_after = sequences.make(7'000);
+        const string followed = side == 0 ? after + right : right + after;
+        REQUIRE(with_ends(right, followed, known).declined.empty());
+        const string too_far = side == 0 ? long_after + right : right + long_after;
+        for (const string& bare : {string(), wrong_way, right.substr(0, 480), too_far}) {
+            const UnitPaths refused = with_ends(right, bare, known);
+            REQUIRE(refused.declined == "no-telomere");
+            REQUIRE((!refused.alleles[0] && !refused.alleles[1]));
+            REQUIRE(refused.bare_ends.size() == 1);
+            REQUIRE(refused.bare_ends[0].strand == 1);
+            REQUIRE(refused.bare_ends[0].side == side);
+            REQUIRE(!refused.bare_ends[0].to_telomere);
+            REQUIRE(refused.bare_ends[0].telomeres >= 1);
+            // With the rule off it is taken.
+            REQUIRE(with_ends(right, bare, {}).declined.empty());
+        }
+        // How far on the nearest unitig is that ends in one: t, which the path of strand 1 does not go on
+        // to, since the overlap is short for t and t's other end is linked on to u, and round again.
+        const string end = ending(0, right);
+        const string tail = side == 0 ? end.substr(0, 30'000) : end.substr(end.size() - 30'000);
+        vector<UnitigLink> onwards{{"1", false, "t", false, 5'000}, {"t", false, "u", false, 20'000},
+                                   {"u", false, "t", false, 25'000}};
+        if (side == 0) {
+            for (UnitigLink& link : onwards) {
+                std::swap(link.from, link.to);
+            }
+        }
+        const UnitPaths short_of = trace_unit(
+            UnitigGraph{{{"0", end}, {"1", ending(1, "")}, {"t", tail}, {"u", tail}}, onwards, {20, 20, 0, 0}, 5e-4},
+            {}, repeated, align_by_diagonals, known);
+        REQUIRE(short_of.declined == "no-telomere");
+        REQUIRE(short_of.bare_ends.size() == 1);
+        REQUIRE(short_of.bare_ends[0].to_telomere == 25'000);
         // Short flanks alone, as where a site has no call, are not the end of a chromosome.
         array<ScaffoldGuide, 2> broken = guides;
         for (ScaffoldGuide& guide : broken) {
