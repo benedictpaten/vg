@@ -528,6 +528,99 @@ TEST_CASE("Reads speak against a pair of alleles that lacks one strand's", "[all
     REQUIRE((apart_again.breaks[0].cut[0] > 8'000 && apart_again.breaks[0].cut[0] < 20'000));
 }
 
+TEST_CASE("Reads with errors do not link a pair of alleles across a wrong join", "[allele_realign]") {
+    // Two strands of 60 kb with a difference every 100 bases, and 60 reads of 15 kb of each, with 2% of
+    // their bases wrong. A read across a wrong join has one of the other strand's bases there by its errors
+    // about one time in four, so several do.
+    constexpr size_t length = 60'000, read_length = 15'000;
+    std::mt19937 generator(23);
+    auto other_base = [&](char base) {
+        char other = base;
+        while (other == base) {
+            other = "ACGT"[generator() % 4];
+        }
+        return other;
+    };
+    array<string, 2> strands;
+    for (size_t i = 0; i < length; ++i) {
+        strands[0] += "ACGT"[generator() % 4];
+    }
+    strands[1] = strands[0];
+    for (size_t at = 50; at < length; at += 100) {
+        strands[1][at] = other_base(strands[1][at]);
+    }
+    vector<pair<size_t, string>> reads;
+    for (size_t k = 0; k < 120; ++k) {
+        const size_t from = (k / 2) * (length - read_length) / 59;
+        string read = strands[k % 2].substr(from, read_length);
+        for (char& base : read) {
+            base = generator() % 50 == 0 ? other_base(base) : base;
+        }
+        reads.emplace_back(from, read);
+    }
+    // The site is from 5 kb to 55 kb.
+    auto fit = [&](const array<string, 2>& alleles, const vector<PhaseBreak>* shared) {
+        array<RealignedReads, 2> realigned;
+        for (int a = 0; a < 2; ++a) {
+            realigned[a].length = length;
+            realigned[a].site_from = 5'000;
+            realigned[a].site_to = 55'000;
+            for (size_t k = 0; k < reads.size(); ++k) {
+                const auto& [from, bases] = reads[k];
+                Alignment alignment;
+                alignment.set_sequence(bases);
+                alignment.set_mapping_quality(60);
+                int score = 0;
+                for (size_t at = from; at < from + bases.size();) {
+                    const size_t node = at / RealignedReads::node_length;
+                    const size_t to = std::min({(node + 1) * RealignedReads::node_length, length, from + bases.size()});
+                    Mapping* mapping = alignment.mutable_path()->add_mapping();
+                    mapping->mutable_position()->set_node_id((nid_t)node + 1);
+                    mapping->mutable_position()->set_offset((int64_t)(at - node * RealignedReads::node_length));
+                    for (; at < to; ++at) {
+                        Edit* edit = mapping->add_edit();
+                        edit->set_from_length(1);
+                        edit->set_to_length(1);
+                        const bool matches = bases[at - from] == alleles[a][at];
+                        if (!matches) {
+                            edit->set_sequence(string(1, bases[at - from]));
+                        }
+                        score += matches ? 1 : -4;
+                    }
+                }
+                alignment.set_score(score);
+                realigned[a].by_read.emplace(std::to_string(k), alignment);
+            }
+        }
+        return pair_fit({&realigned[0], &realigned[1]}, [](const string&) { return true; }, shared);
+    };
+    auto crossed_at = [&](size_t at) {
+        return array<string, 2>{strands[0].substr(0, at) + strands[1].substr(at),
+                                strands[1].substr(0, at) + strands[0].substr(at)};
+    };
+    REQUIRE(fit(strands, nullptr).breaks.empty());
+    const PairFit crossed = fit(crossed_at(30'000), nullptr);
+    REQUIRE(!crossed.breaks.empty());
+    for (const PhaseBreak& at : crossed.breaks) {
+        REQUIRE((at.stretch[0].first >= 28'000 && at.stretch[0].second <= 32'000));
+    }
+    // Of paths, what both take is a break and no other place within, whatever the reads say of it.
+    const vector<PhaseBreak> shared{PhaseBreak{{{{20'000, 21'000}, {20'000, 21'000}}}, {0, 0}}};
+    PairFit paths = fit(crossed_at(30'000), &shared);
+    REQUIRE(paths.breaks == vector<PhaseBreak>{PhaseBreak{{{{20'000, 21'000}, {20'000, 21'000}}}, {20'500, 20'500}}});
+    REQUIRE(paths.unlinked_ends == array<bool, 2>{false, false});
+    const vector<PhaseBreak> none;
+    REQUIRE(fit(strands, &none).breaks.empty());
+    // A flank of the other strand is not linked to the site: at its start, and at its end.
+    paths = fit(crossed_at(5'000), &none);
+    REQUIRE(paths.unlinked_ends == array<bool, 2>{true, false});
+    REQUIRE(paths.breaks.size() == 1);
+    REQUIRE(paths.breaks[0].stretch[0].second < 7'000);
+    paths = fit(crossed_at(55'000), &none);
+    REQUIRE(paths.unlinked_ends == array<bool, 2>{false, true});
+    REQUIRE(paths.breaks.size() == 1);
+}
+
 TEST_CASE("A pair of alleles is replaced only where the reads find it at fault and another less so",
           "[allele_realign]") {
     // The places that neither allele explains, the bases no read runs through, and the score.

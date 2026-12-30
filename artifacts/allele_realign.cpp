@@ -409,14 +409,15 @@ bool better_pair(const PairFit& other, const PairFit& pair) {
            && (double)(pair.score - other.score) <= margin;
 }
 
-/// Return the bases of an allele of `length` bases from the first to the last of those of `read`
-/// that `own`, its alignment to it, matches and `other`, that to the other allele, does not: that
-/// one has no base there, or another, or lacks the allele's next. Return nothing where there are
-/// none. Add to `alike`, for some of the read's bases that both match, the place on each allele, that
-/// of `own` at index `strand`.
-static optional<pair<size_t, size_t>> told_apart(const Alignment& own, const Alignment& other,
-                                                 size_t length, size_t other_length, int strand,
-                                                 AllelePlaces& alike) {
+/// Return the stretches of an allele of `length` bases that a read links, in order: `own` is its
+/// alignment to the allele and `other` that to the other one. A base of the read tells them apart where
+/// one alignment matches it and the other does not: that allele has no base there, or another, or lacks
+/// the next. A read links a place where more of these are this allele's than the other's among those
+/// before it, and among those after it. Add to `alike`, for some of the read's bases that both match,
+/// the place on each allele, that of `own` at index `strand`.
+static vector<pair<size_t, size_t>> linked_by(const Alignment& own, const Alignment& other,
+                                              size_t length, size_t other_length, int strand,
+                                              AllelePlaces& alike) {
     // One base in so many is enough to line up stretches of thousands.
     constexpr size_t EACH = 64;
     constexpr size_t nowhere = std::numeric_limits<size_t>::max();
@@ -440,23 +441,51 @@ static optional<pair<size_t, size_t>> told_apart(const Alignment& own, const Ali
     };
     const auto [place, passes] = matches(own, length);
     const auto [elsewhere, passes_there] = matches(other, other_length);
-    optional<pair<size_t, size_t>> span;
+    // Those bases in the read's order: where on the allele, or the last place before that where it has
+    // no base for it, and whether the base is this allele's.
+    vector<pair<size_t, bool>> telling;
+    size_t last = nowhere;
+    // How many more of those after the place that is looked at are this allele's, and of those before.
+    int64_t after = 0, before = 0;
     for (size_t i = 0; i < place.size(); ++i) {
         if (i % EACH == 0 && place[i] != nowhere && elsewhere[i] != nowhere) {
             array<size_t, 2>& both = alike.emplace_back();
             both[strand] = place[i];
             both[1 - strand] = elsewhere[i];
         }
-        if (place[i] != nowhere && (elsewhere[i] == nowhere || (passes_there[i] && !passes[i]))) {
-            span = span ? pair(std::min(span->first, place[i]), std::max(span->second, place[i] + 1))
-                        : pair(place[i], place[i] + 1);
+        last = place[i] != nowhere ? place[i] : last;
+        const bool here = place[i] != nowhere && (elsewhere[i] == nowhere || (passes_there[i] && !passes[i]));
+        const bool there = elsewhere[i] != nowhere && (place[i] == nowhere || (passes[i] && !passes_there[i]));
+        if (here || there) {
+            telling.emplace_back(last, here);
+            after += here ? 1 : -1;
         }
     }
-    return span;
+    vector<pair<size_t, size_t>> linked;
+    for (size_t k = 0; k + 1 < telling.size(); ++k) {
+        const int step = telling[k].second ? 1 : -1;
+        before += step;
+        after -= step;
+        const auto [from, to] = std::minmax(telling[k].first, telling[k + 1].first);
+        if (before > 0 && after > 0 && to != nowhere) {
+            linked.emplace_back(from, to + 1);
+        }
+    }
+    // A read counts once at a place, wherever its bases are on the allele.
+    std::ranges::sort(linked);
+    vector<pair<size_t, size_t>> joined;
+    for (const auto& [from, to] : linked) {
+        if (!joined.empty() && from <= joined.back().second) {
+            joined.back().second = std::max(joined.back().second, to);
+        } else {
+            joined.emplace_back(from, to);
+        }
+    }
+    return joined;
 }
 
 PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
-                 const function<bool(const string&)>& counted) {
+                 const function<bool(const string&)>& counted, const vector<PhaseBreak>* shared) {
     PairFit fit;
     array<vector<pair<size_t, size_t>>, 2> unlinked;
     AllelePlaces alike;
@@ -470,14 +499,14 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
         unordered_map<size_t, uint32_t> unlike;
         // The reads that run through each base, in the same way.
         vector<int32_t> through(own.length + 1, 0);
-        // Those with it between two of their bases that only this allele has.
+        // Those that link it (`linked_by`).
         vector<int32_t> linking(own.length + 1, 0);
         // What one read says: its score, and the places it says something of, as they are counted
         // below.
         struct Said {
             int64_t score = 0;
             bool placed = false;
-            optional<pair<size_t, size_t>> linking;
+            vector<pair<size_t, size_t>> linking;
             AllelePlaces alike;
             vector<size_t> unlike;
             optional<pair<size_t, size_t>> across;
@@ -511,8 +540,8 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
                 return said;
             }
             if (elsewhere < read.score()) {
-                said.linking = told_apart(read, elsewhere > 0 ? there->second.unpack() : Alignment(),
-                                          own.length, other.length, strand, said.alike);
+                said.linking = linked_by(read, elsewhere > 0 ? there->second.unpack() : Alignment(),
+                                         own.length, other.length, strand, said.alike);
             }
             size_t first = own.length, last = 0;
             for (const Mapping& mapping : read.path().mapping()) {
@@ -576,7 +605,9 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
                 if (one.placed) {
                     placed_reads.insert(all[begin + k]->first);
                 }
-                count(linking, one.linking);
+                for (const auto& stretch : one.linking) {
+                    count(linking, stretch);
+                }
                 count(across, one.across);
                 count(through, one.through);
                 for (const size_t place : one.unlike) {
@@ -596,6 +627,16 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
                 unlinked[strand].emplace_back(at, at);
             }
             unlinked[strand].back().second = at + 1;
+        }
+        if (shared != nullptr) {
+            // Only what is at an end that has a flank to go on to.
+            std::erase_if(unlinked[strand], [&](const pair<size_t, size_t>& stretch) {
+                const bool start = stretch.first == own.site_from && own.site_from > 0;
+                const bool end = stretch.second == own.site_to && own.site_to < own.length;
+                fit.unlinked_ends[0] = fit.unlinked_ends[0] || start;
+                fit.unlinked_ends[1] = fit.unlinked_ends[1] || end;
+                return !start && !end;
+            });
         }
         for (size_t at = std::max(own.site_from, THROUGH_MARGIN);
              at < own.site_to && at + THROUGH_MARGIN < own.length; ++at) {
@@ -617,7 +658,8 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
             fit.unexplained = std::max(fit.unexplained, past - first);
         }
     }
-    fit.breaks = join_breaks(unlinked, std::move(alike), {by_allele[0]->length, by_allele[1]->length});
+    fit.breaks = join_breaks(unlinked, std::move(alike), {by_allele[0]->length, by_allele[1]->length},
+                             shared != nullptr ? *shared : vector<PhaseBreak>());
     fit.placed = placed_reads.size();
     return fit;
 }

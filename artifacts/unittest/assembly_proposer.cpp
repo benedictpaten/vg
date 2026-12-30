@@ -1708,6 +1708,25 @@ TEST_CASE("A unit accounts for the share of each unitig that its own reads are",
             == vector<double>{1.0, 0.25, 0.0, 0.0});
 }
 
+TEST_CASE("What both paths of a pair take is found on each allele, whichever way round", "[assembly_proposer]") {
+    auto taken = [](size_t from, size_t to, const string& source, int64_t source_from) {
+        return ScaffoldInterval{.from = from, .to = to, .from_contig = true, .source = source,
+                                .source_from = source_from, .source_to = source_from + (int64_t)(to - from)};
+    };
+    const ScaffoldInterval called{.from = 900, .to = 950, .source = "called"};
+    const vector<ScaffoldInterval> first{taken(0, 100, "a+", 0), taken(100, 300, "s+", 0), taken(300, 400, "t+", 0),
+                                         taken(400, 900, "b+", 0), called, taken(950, 990, "h+", 0)};
+    REQUIRE(shared_stretches({first, {taken(0, 500, "c+", 0), taken(500, 700, "d-", 0), called}}).empty());
+    // Two of them one after the other on both are one stretch. Of a contig, other parts are not the same.
+    vector<PhaseBreak> shared = shared_stretches({first, {taken(0, 50, "c+", 0), taken(50, 250, "s+", 0),
+                                                          taken(250, 350, "t+", 0), taken(350, 390, "h+", 1'000)}});
+    REQUIRE(shared.size() == 1);
+    REQUIRE((shared[0].stretch[0] == pair<size_t, size_t>(100, 400) && shared[0].stretch[1] == pair<size_t, size_t>(50, 350)));
+    shared = shared_stretches({first, {taken(0, 50, "c+", 0), taken(50, 250, "s-", 0)}});
+    REQUIRE(shared.size() == 1);
+    REQUIRE((shared[0].stretch[0] == pair<size_t, size_t>(100, 300) && shared[0].stretch[1] == pair<size_t, size_t>(50, 250)));
+}
+
 TEST_CASE("Reads that no unit of the call has are links to a partner outside it",
           "[assembly_proposer][pool_links]") {
     // "in" is a read of the second unit, and "own" of the first itself.

@@ -84,6 +84,9 @@ struct ScaffoldedAllele {
     /// Of a path through the contig graph, whether reads link its two ends along it, as
     /// `AlleleProposal::links_flanks` says.
     bool one_piece = false;
+    /// Whether the allele is a path through the contig graph, whose contigs in `provenance` are unitigs
+    /// and what bridges them.
+    bool is_path = false;
 };
 
 /// A site bound moved: the pair it moved to, and the strand that asked for the move.
