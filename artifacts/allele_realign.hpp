@@ -58,6 +58,8 @@ struct RealignParams {
     size_t max_chain_predecessors = 0;
     /// giraffe's preset, for the kind of the reads.
     string preset = "r10";
+    /// Whether an alignment has the mapping quality of its fit (`fit_quality`), not its record's.
+    bool by_fit = true;
 };
 
 /// The reads of a region aligned to each of several alleles.
@@ -88,13 +90,39 @@ void write_read(ostream& out, const string& name, const string& sequence, const 
  * number of threads, so the alignments do not depend on the runs.
  *
  * A read with more than one record is not aligned. A read has at most one alignment to an allele,
- * also where it fits two places there alike, and the alignment has the mapping quality of the
- * read's record, not giraffe's, which would depend on what else the allele holds. Alleles that are the same are aligned to once.
+ * also where it fits two places there alike, and the alignment has the mapping quality that
+ * `fit_quality` gives it, or with `params.by_fit` off its record's, not giraffe's. Alleles that are the same are
+ * aligned to once.
  *
  * @return The alignments, or an error, with no alignments, where a program fails.
  */
 Realigned realign_reads(const vector<string>& alleles, const vector<ReadRecord>& reads,
                         const RealignParams& params);
+
+/**
+ * Return the mapping quality of a read aligned to an allele, by how well it fits: that of the chance
+ * that a read of the allele has so many substitutions or more, in `aligned` bases of which its
+ * qualities have `expected_errors` wrong. That is a Poisson count of errors and an exponential share
+ * of differences, of mean `ALLELE_DIVERGENCE`, between the read's sequence and the allele. giraffe
+ * limits its mapping qualities in the same way.
+ *
+ * It says whether the read is of the allele, and not which copy in it a read that fits two is of.
+ */
+double fit_quality(size_t substitutions, double expected_errors, size_t aligned);
+
+/// Return the same of `read`, an alignment to a graph of an allele of `length` bases like that of
+/// `RealignedReads`: 0 where it aligns less than `LEAST_PLACED` of its bases, but for those past either
+/// end of the allele. Of a read without qualities nothing can be said but that.
+int32_t fit_quality(const Alignment& read, size_t length);
+
+/// The mean share of bases at which an allele differs from the sample. Assembled alleles of PAW70337 and
+/// E821 have 1e-5 to 1e-4 against HG002. From half to twice as much changes little.
+constexpr double ALLELE_DIVERGENCE = 1e-4;
+/// How many reads are of sequence that no allele has.
+constexpr double FOREIGN_READ = 1e-7;
+constexpr double MOST_FIT_QUALITY = 60.0;
+/// The least share of a read's bases that is to be aligned for the read to be placed.
+constexpr double LEAST_PLACED = 0.5;
 
 /// What the reads of a site say of a pair of alleles, one for each strand (`pair_fit`).
 struct PairFit {
@@ -105,6 +133,11 @@ struct PairFit {
     /// side. Whoever has the alleles adds those that were filled in as called: reads run through them
     /// and say no more than they did of the call.
     size_t unspanned = 0;
+    /// The reads placed on either allele, by the mapping quality of their fit. A read of a strand whose
+    /// allele the pair lacks is on neither where the strands are far apart. Like one of another locus, it
+    /// then says nothing at any place. None are counted where the
+    /// alignments do not have the mapping quality of their fit.
+    size_t placed = 0;
     /// The sum over the reads of the score of each one's better alignment, 0 for one with none.
     int64_t score = 0;
     /// Where reads do not link what is before to what is after along each allele, as offsets in the
@@ -121,7 +154,8 @@ struct PairFit {
 /// Return whether `other` is to be taken in place of `pair`, as the reads of both have it. A pair
 /// that the reads find no fault with is never replaced. One that they do is where the other has no
 /// more of either fault and half as much or less of one, and the reads do not fit it worse by
-/// `FIT_MARGIN`; or where they fit it better by that.
+/// `FIT_MARGIN`; or where they fit it better by that. One that places fewer of the same reads by
+/// `PLACED_MARGIN` is never better.
 bool better_pair(const PairFit& other, const PairFit& pair);
 
 /**
@@ -151,6 +185,10 @@ constexpr size_t MOST_UNEXPLAINED = 10;
 /// The share of the score by which reads fit one pair better than another that says so. Pairs that
 /// are alike but for a stretch differ by up to 0.03.
 constexpr double FIT_MARGIN = 0.1;
+/// The share of the reads placed on one pair that another may lack. Pairs of PAW70337, E821 and Revio units
+/// that have one parent's allele twice lack 7 to 40% where the parents are far apart, and 0 to 5% where
+/// they are near, which `unexplained` shows.
+constexpr double PLACED_MARGIN = 0.05;
 /// The least reads that link one place to another, as one may be chimeric.
 constexpr size_t LINKING_READS = 2;
 constexpr size_t UNEXPLAINED_READS = 4;

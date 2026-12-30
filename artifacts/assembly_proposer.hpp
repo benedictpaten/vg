@@ -232,6 +232,11 @@ struct AssemblyOptions {
     /// where the reads go across it (`UnitPathOptions::joining_reads`). Off only for comparing the two; not
     /// for use.
     bool read_joins = true;
+    /// Whether a read aligned to new alleles has the mapping quality of its fit to them, and a pair of
+    /// alleles that places fewer of the reads is no better than another (`fit_quality`, `better_pair`).
+    /// Otherwise it has its record's, and the pairs are compared without that. Off only for testing: to be
+    /// removed before the code is merged.
+    bool fit_quality = true;
     /// Whether a unit's reads are only those on its strands' windows: the nodes each strand's
     /// called walk takes across its sites, and the reference path's between and beside them. By
     /// default a unit also takes the reads on every node of its sites (`unit_read_nodes`),

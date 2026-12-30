@@ -35,12 +35,14 @@ struct OverlapReads {
     /// Whether they can say anything: whether either sequence has 31-mers of its own beside the
     /// overlap, enough of them to tell that a read is not on it.
     bool tested = false;
-    /// How many reads go from the one sequence's own bases to the other's, as far apart as they are
-    /// along the two joined.
+    /// How many reads go from the one sequence to the other, as far apart as they are along the two
+    /// joined. A read is on a sequence where it has two 31-mers of its own over 31 bases apart, as far
+    /// from each other on the read as there. One will do where the read ends before it is past several
+    /// more; where it does not, that one is an error in a read of another copy.
     size_t across = 0;
     /// How many reads go on from the end of the first, and how many come to the start of the second,
     /// by the way that most of them take of those that are not this one: another sequence, or none
-    /// that is known.
+    /// that is known. A read that is on both, but not as far apart, is one of the latter at either end.
     size_t other_after = 0;
     size_t other_before = 0;
 

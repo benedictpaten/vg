@@ -7,10 +7,13 @@
 #include <mutex>
 #include <numeric>
 #include <thread>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <vg/io/stream.hpp>
 
+#include "../src/statistics.hpp"
 #include "../src/utility.hpp"
 #include "external_program.hpp"
 #include "stage_timer.hpp"
@@ -45,6 +48,82 @@ static bool write_reads(const string& path, const vector<ReadRecord>& reads,
     }
     out.close();
     return !out.fail();
+}
+
+/// Call `each` with each stretch of a read that its alignment puts on an allele, in the order of the
+/// alignment: where the stretch starts on the read and, forwards, on the allele of `length` bases,
+/// its bases on each, and the edit.
+static void for_each_edit(const Alignment& read, size_t length,
+                          const function<void(size_t, size_t, bool, const Edit&)>& each) {
+    size_t on_read = 0;
+    for (const Mapping& mapping : read.path().mapping()) {
+        const Position& position = mapping.position();
+        const size_t begins = (size_t)(position.node_id() - 1) * RealignedReads::node_length;
+        const size_t ends = std::min(begins + RealignedReads::node_length, length);
+        size_t offset = position.offset();
+        for (const Edit& edit : mapping.edit()) {
+            const size_t from = edit.from_length();
+            each(on_read, position.is_reverse() ? ends - offset - from : begins + offset,
+                 position.is_reverse(), edit);
+            offset += from;
+            on_read += edit.to_length();
+        }
+    }
+}
+
+double fit_quality(size_t substitutions, double expected_errors, size_t aligned) {
+    // Poisson counts whose mean is exponential are geometric: this is the chance of each further
+    // substitution that is a difference of the sequence.
+    const double differences = ALLELE_DIVERGENCE * (double)aligned;
+    const double next = differences / (1.0 + differences);
+    // Go through the numbers of errors that leave some to be differences.
+    double fewer = 0.0, rest = 0.0;
+    for (size_t errors = 0; errors < substitutions; ++errors) {
+        const double probability = expected_errors > 0.0
+                                       ? std::exp(poisson_prob_ln((int)errors, expected_errors))
+                                       : errors == 0 ? 1.0 : 0.0;
+        fewer += probability;
+        rest = (rest + probability) * next;
+    }
+    const double as_many = std::max(0.0, 1.0 - fewer) + rest;
+    return std::min(MOST_FIT_QUALITY, 10.0 * std::log10(1.0 + as_many / FOREIGN_READ));
+}
+
+int32_t fit_quality(const Alignment& read, size_t length) {
+    const string& bases = read.sequence();
+    const string& quality = read.quality();
+    size_t substitutions = 0, aligned = 0, first = bases.size(), last = 0;
+    double expected_errors = 0.0;
+    // Where the first and the last aligned base are on the allele, as the read goes along it.
+    size_t from = 0, to = 0;
+    for_each_edit(read, length, [&](size_t on_read, size_t at, bool reverse, const Edit& edit) {
+        if (edit.from_length() == 0 || edit.from_length() != edit.to_length()) {
+            return;
+        }
+        const auto count = (size_t)edit.to_length();
+        const size_t start = reverse ? length - at - count : at;
+        from = aligned == 0 ? start : from;
+        to = start + count;
+        first = std::min(first, on_read);
+        last = on_read + count;
+        aligned += count;
+        substitutions += edit.sequence().size();
+        for (size_t i = on_read; i < on_read + count && i < quality.size(); ++i) {
+            expected_errors += phred_to_prob((uint8_t)quality[i]);
+        }
+    });
+    if (aligned == 0) {
+        return 0;
+    }
+    // What it has past either end of the allele has nothing to align to.
+    const size_t beyond = first - std::min(first, from)
+                          + (bases.size() - last) - std::min(bases.size() - last, length - to);
+    if ((double)aligned < LEAST_PLACED * (double)(bases.size() - beyond)) {
+        return 0;
+    }
+    return quality.size() != bases.size()
+               ? (int32_t)MOST_FIT_QUALITY
+               : (int32_t)std::lround(fit_quality(substitutions, expected_errors, aligned));
 }
 
 /// How many runs of giraffe an allele's reads are split into, for each run that can go at once.
@@ -164,17 +243,19 @@ Realigned realign_reads(const vector<string>& alleles, const vector<ReadRecord>&
             target.aligned.resize(order.size());
         }
     }
-    // An alignment is packed as it is read, under the read's name and the record's mapping
-    // quality, as the alignments of all of a large site's reads to each allele take many times the
-    // reads. giraffe's mapping quality is low where the allele holds the read's sequence twice,
-    // which says nothing of whether the read is from another locus.
+    // An alignment is packed as it is read, under the read's name, as the alignments of all of a
+    // large site's reads to each allele take many times the reads. Its mapping quality is that of
+    // its fit. The record's is about the graph, which may lack what the allele has, and giraffe's is
+    // low where the allele holds the read's sequence twice. Neither says whether the read is from
+    // another locus.
     auto keep = [&](Target& target, size_t k, Alignment& alignment) {
         if (target.aligned[k]) {
             return;
         }
         const ReadRecord& read = reads[order[k]];
         alignment.set_name(read.name);
-        alignment.set_mapping_quality(read.mapping_quality);
+        alignment.set_mapping_quality(params.by_fit ? fit_quality(alignment, alleles[target.allele].size())
+                                                    : read.mapping_quality);
         target.aligned[k].emplace(std::move(alignment), read.bases);
     };
     StageTimer timed("realignment: indexes", 5.0);
@@ -314,6 +395,9 @@ bool better_pair(const PairFit& other, const PairFit& pair) {
     if (!pair.flawed()) {
         return false;
     }
+    if ((double)other.placed < (1.0 - PLACED_MARGIN) * (double)pair.placed) {
+        return false;
+    }
     const double margin = FIT_MARGIN * (double)std::max(other.score, pair.score);
     if ((double)(other.score - pair.score) > margin) {
         return true;
@@ -323,27 +407,6 @@ bool better_pair(const PairFit& other, const PairFit& pair) {
            && ((pair.unexplained > MOST_UNEXPLAINED && 2 * other.unexplained <= pair.unexplained)
                || (pair.unspanned > 0 && 2 * other.unspanned <= pair.unspanned))
            && (double)(pair.score - other.score) <= margin;
-}
-
-/// Call `each` with each stretch of a read that its alignment puts on an allele, in the order of the
-/// alignment: where the stretch starts on the read and, forwards, on the allele of `length` bases,
-/// its bases on each, and the edit.
-static void for_each_edit(const Alignment& read, size_t length,
-                          const function<void(size_t, size_t, bool, const Edit&)>& each) {
-    size_t on_read = 0;
-    for (const Mapping& mapping : read.path().mapping()) {
-        const Position& position = mapping.position();
-        const size_t begins = (size_t)(position.node_id() - 1) * RealignedReads::node_length;
-        const size_t ends = std::min(begins + RealignedReads::node_length, length);
-        size_t offset = position.offset();
-        for (const Edit& edit : mapping.edit()) {
-            const size_t from = edit.from_length();
-            each(on_read, position.is_reverse() ? ends - offset - from : begins + offset,
-                 position.is_reverse(), edit);
-            offset += from;
-            on_read += edit.to_length();
-        }
-    }
 }
 
 /// Return the bases of an allele of `length` bases from the first to the last of those of `read`
@@ -397,6 +460,7 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
     PairFit fit;
     array<vector<pair<size_t, size_t>>, 2> unlinked;
     AllelePlaces alike;
+    unordered_set<string_view> placed_reads;
     for (int strand = 0; strand < 2; ++strand) {
         const RealignedReads& own = *by_allele[strand];
         const RealignedReads& other = *by_allele[1 - strand];
@@ -412,6 +476,7 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
         // below.
         struct Said {
             int64_t score = 0;
+            bool placed = false;
             optional<pair<size_t, size_t>> linking;
             AllelePlaces alike;
             vector<size_t> unlike;
@@ -432,6 +497,8 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
                 return said;
             }
             const Alignment read = packed.unpack();
+            const bool placed = on_site && read.mapping_quality() >= UNEXPLAINED_MAPQ;
+            said.placed = placed && own.by_fit;
             // A read that fits both alike is counted once.
             said.score = !on_site || (elsewhere == read.score() && strand == 1) ? 0 : read.score();
             size_t aligned = 0;
@@ -443,7 +510,6 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
             if ((double)aligned < UNEXPLAINED_ALIGNED * (double)read.sequence().size()) {
                 return said;
             }
-            const bool placed = on_site && read.mapping_quality() >= UNEXPLAINED_MAPQ;
             if (elsewhere < read.score()) {
                 said.linking = told_apart(read, elsewhere > 0 ? there->second.unpack() : Alignment(),
                                           own.length, other.length, strand, said.alike);
@@ -504,8 +570,12 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
                 failed.run([&]() { said[k] = say(all[begin + k]->first, all[begin + k]->second); });
             }
             failed.rethrow();
-            for (const Said& one : said) {
+            for (size_t k = 0; k < said.size(); ++k) {
+                const Said& one = said[k];
                 fit.score += one.score;
+                if (one.placed) {
+                    placed_reads.insert(all[begin + k]->first);
+                }
                 count(linking, one.linking);
                 count(across, one.across);
                 count(through, one.through);
@@ -548,6 +618,7 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
         }
     }
     fit.breaks = join_breaks(unlinked, std::move(alike), {by_allele[0]->length, by_allele[1]->length});
+    fit.placed = placed_reads.size();
     return fit;
 }
 

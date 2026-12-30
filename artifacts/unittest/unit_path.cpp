@@ -324,6 +324,44 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
             REQUIRE(!undecided.unlinked[0].reads.vouched());
         }
     }
+    SECTION("A read goes across an overlap only where it is on both sequences, and as far apart") {
+        const string before = sequences.make(40'000), repeat = sequences.make(6'000);
+        const string after = sequences.make(40'000), elsewhere = sequences.make(40'000);
+        vector<pair<string, string>> ends;
+        for (const string& bases : {before + repeat, repeat + after}) {
+            ends.emplace_back("+", bases);
+            ends.emplace_back("-", reverse_complement(bases));
+        }
+        auto ask = [&](const vector<string>& reads) {
+            return reads_across(ends, {{0, 2, repeat.size()}}, [&](const function<void(const string&)>& visit) {
+                std::ranges::for_each(reads, visit);
+            }).front();
+        };
+        // Reads of 30 kb with the overlap, or what is there instead of it, 10 kb in.
+        auto read_of = [](const string& sequence, size_t at) { return sequence.substr(at, 30'000); };
+        const string joined = before + repeat + after, longer = before + repeat + repeat + repeat + after;
+        const vector<string> agreeing{read_of(joined, 30'000), reverse_complement(read_of(joined, 31'000))};
+        const OverlapReads two = ask(agreeing);
+        REQUIRE(two.across == 2);
+        REQUIRE(two.vouched());
+        // The sample has the repeat three times over, and most reads say so.
+        vector<string> reads = agreeing;
+        for (size_t at = 32'000; at < 37'000; at += 1'000) {
+            reads.push_back(at % 2'000 == 0 ? read_of(longer, at) : reverse_complement(read_of(longer, at)));
+        }
+        const OverlapReads tandem = ask(reads);
+        REQUIRE(tandem.across == 2);
+        REQUIRE(tandem.other_after == 5);
+        REQUIRE(tandem.other_before == 5);
+        REQUIRE(!tandem.vouched());
+        // Reads of another copy that by an error have one 31-mer of what is after this one.
+        string other = before + repeat + elsewhere;
+        other.replace(before.size() + repeat.size() + 3'000, 31, after, 3'000, 31);
+        const OverlapReads stray = ask({read_of(other, 30'000), read_of(other, 31'000)});
+        REQUIRE(stray.across == 0);
+        REQUIRE(stray.other_after == 2);
+        REQUIRE(!stray.vouched());
+    }
     SECTION("A contig gives the bases between two unitigs") {
         const UnitPaths paths = trace({{"a", strands[1]}, {"b", strands[0].substr(0, 70'000)},
                                        {"c", strands[0].substr(80'000)}}, {{"h", strands[0]}});

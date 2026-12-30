@@ -43,6 +43,92 @@ TEST_CASE("A failing program is reported", "[allele_realign]") {
     REQUIRE(realigned.by_allele.empty());
 }
 
+TEST_CASE("A read aligned to an allele has the mapping quality of how well it fits", "[allele_realign]") {
+    constexpr size_t node = RealignedReads::node_length;
+    std::mt19937 generator(3);
+    // An allele of 60 kb and a read of 20 kb, aligned from `at` of either strand of the allele on, with
+    // `skipped` bases of its own before what is aligned and `rest` after it, and a substitution at every
+    // `apart` bases, or none for 0. All its qualities are 20: it has 1 error in 100 bases.
+    constexpr size_t length = 60'000;
+    auto read_at = [&](size_t at, bool reverse, size_t skipped, size_t rest, size_t apart, size_t bases = 20'000) {
+        Alignment read;
+        string sequence;
+        for (size_t i = 0; i < bases; ++i) {
+            sequence += "ACGT"[generator() % 4];
+        }
+        read.set_sequence(sequence);
+        read.set_quality(string(bases, (char)20));
+        auto add = [&](Mapping* mapping, size_t from, size_t to, const string& other) {
+            Edit* edit = mapping->add_edit();
+            edit->set_from_length((int)from);
+            edit->set_to_length((int)to);
+            edit->set_sequence(other);
+        };
+        size_t on_read = 0;
+        const size_t end = bases - rest;
+        for (size_t place = at; on_read < end;) {
+            // The node that has the place, along the strand that the read is of, and how much of it is left.
+            const size_t forwards = reverse ? length - 1 - place : place;
+            const size_t id = forwards / node, begins = id * node, ends = std::min(begins + node, length);
+            Mapping* mapping = read.mutable_path()->add_mapping();
+            mapping->mutable_position()->set_node_id((nid_t)id + 1);
+            mapping->mutable_position()->set_is_reverse(reverse);
+            mapping->mutable_position()->set_offset(reverse ? ends - 1 - forwards : forwards - begins);
+            if (on_read == 0 && skipped > 0) {
+                add(mapping, 0, skipped, sequence.substr(0, skipped));
+                on_read = skipped;
+            }
+            size_t left = std::min(reverse ? forwards - begins + 1 : ends - forwards, end - on_read);
+            place += left;
+            while (left > 0) {
+                const size_t same = apart == 0 ? left : std::min(left, apart - 1 - on_read % apart);
+                if (same > 0) {
+                    add(mapping, same, same, "");
+                } else {
+                    add(mapping, 1, 1, sequence.substr(on_read, 1));
+                }
+                on_read += std::max<size_t>(same, 1);
+                left -= std::max<size_t>(same, 1);
+            }
+        }
+        if (rest > 0) {
+            Mapping* mapping = read.mutable_path()->mutable_mapping(read.path().mapping_size() - 1);
+            add(mapping, 0, rest, sequence.substr(end));
+        }
+        return read;
+    };
+    for (const bool reverse : {false, true}) {
+        // As its qualities say, or better.
+        REQUIRE(fit_quality(read_at(10'000, reverse, 0, 0, 0), length) == 60);
+        REQUIRE(fit_quality(read_at(10'000, reverse, 0, 0, 100), length) == 60);
+        // 2% apart where 1% are errors: of another copy.
+        REQUIRE(fit_quality(read_at(10'000, reverse, 0, 0, 50), length) < 5);
+        // It runs off either end of the allele, and is judged by what is on it.
+        REQUIRE(fit_quality(read_at(0, reverse, 15'000, 0, 100), length) == 60);
+        REQUIRE(fit_quality(read_at(length - 5'000, reverse, 0, 15'000, 100), length) == 60);
+        REQUIRE(fit_quality(read_at(0, reverse, 15'000, 0, 20), length) < 5);
+        // As much is left over where the allele goes on.
+        REQUIRE(fit_quality(read_at(20'000, reverse, 13'500, 0, 100), length) == 0);
+        REQUIRE(fit_quality(read_at(20'000, reverse, 0, 13'500, 100), length) == 0);
+        REQUIRE(fit_quality(read_at(20'000, reverse, 0, 6'500, 100), length) == 60);
+    }
+    // Of a read without qualities only how much of it is aligned is known.
+    Alignment bare = read_at(10'000, false, 0, 0, 50);
+    bare.clear_quality();
+    REQUIRE(fit_quality(bare, length) == 60);
+    bare.clear_path();
+    REQUIRE(fit_quality(bare, length) == 0);
+    // More substitutions never make for a higher one, and a long read's few beyond its errors are allowed.
+    double last = 61.0;
+    for (size_t substitutions = 0; substitutions < 200; ++substitutions) {
+        const double quality = fit_quality(substitutions, 50.0, 20'000);
+        REQUIRE(quality <= last);
+        last = quality;
+    }
+    REQUIRE(last < 1.0);
+    REQUIRE(fit_quality(520, 500.0, 100'000) > 50.0);
+}
+
 TEST_CASE("A read with more than one record is not aligned", "[.][allele_realign_vg]") {
     const char* vg = std::getenv("VG_REALIGN_VG");
     if (vg == nullptr) {
@@ -77,10 +163,11 @@ TEST_CASE("A read with more than one record is not aligned", "[.][allele_realign
     }
     REQUIRE(aligned.size() == 1);
     REQUIRE(aligned.at("low").name() == "low");
-    REQUIRE(aligned.at("low").mapping_quality() == 5);
+    // It fits, whatever its record says of the graph.
+    REQUIRE(aligned.at("low").mapping_quality() == 60);
 }
 
-TEST_CASE("A read that fits two copies in an allele has one alignment, of its record's mapping quality",
+TEST_CASE("A read that fits two copies in an allele has one alignment, of the mapping quality of its fit",
           "[.][allele_realign_vg]") {
     const char* vg = std::getenv("VG_REALIGN_VG");
     if (vg == nullptr) {
@@ -100,7 +187,8 @@ TEST_CASE("A read that fits two copies in an allele has one alignment, of its re
     Alignment read;
     read.set_name("inside");
     read.set_sequence(copy.substr(2000, 4000));
-    read.set_mapping_quality(60);
+    read.set_quality(string(4000, (char)20));
+    read.set_mapping_quality(3);
     const string preset = GENERATE("r10", "hifi");
     const Realigned realigned =
         realign_reads({allele}, {ReadRecord(read)}, RealignParams{.vg = vg, .preset = preset});
@@ -109,6 +197,10 @@ TEST_CASE("A read that fits two copies in an allele has one alignment, of its re
     const Alignment aligned = realigned.by_allele.at(0).begin()->second.unpack();
     REQUIRE(aligned.score() > 0);
     REQUIRE(aligned.mapping_quality() == 60);
+    const Realigned as_recorded = realign_reads({allele}, {ReadRecord(read)},
+                                                RealignParams{.vg = vg, .preset = preset, .by_fit = false});
+    REQUIRE(as_recorded.error.empty());
+    REQUIRE(as_recorded.by_allele.front().begin()->second.unpack().mapping_quality() == 3);
 }
 
 TEST_CASE("Reads aligned in runs of a few, in any order, are aligned as in one run",
@@ -386,11 +478,13 @@ TEST_CASE("Reads speak against a pair of alleles that lacks one strand's", "[all
     // a difference on either side.
     const string apart = second;
     second = second.substr(0, 8'000) + first.substr(8'000, 12'000) + second.substr(20'000);
-    const PairFit alike = [&]() {
+    bool by_fit = true;
+    auto fit_alike = [&]() {
         array<RealignedReads, 2> reads;
         const array<string, 2> alleles{first, second};
         for (int a = 0; a < 2; ++a) {
             reads[a].length = alleles[a].size();
+            reads[a].by_fit = by_fit;
             reads[a].site_from = 5'000;
             reads[a].site_to = 23'000;
             for (size_t k = 0; k < 20; ++k) {
@@ -400,7 +494,12 @@ TEST_CASE("Reads speak against a pair of alleles that lacks one strand's", "[all
             }
         }
         return pair_fit({&reads[0], &reads[1]}, [](const string&) { return true; });
-    }();
+    };
+    const PairFit alike = fit_alike();
+    // Each read is on both alleles.
+    REQUIRE(alike.placed == 20);
+    by_fit = false;
+    REQUIRE(fit_alike().placed == 0);
     REQUIRE(alike.unspanned == 0);
     REQUIRE(alike.unexplained == 0);
     // The last difference before is at 7 kb and the first after at 21 kb.
@@ -449,6 +548,13 @@ TEST_CASE("A pair of alleles is replaced only where the reads find it at fault a
     REQUIRE(!better_pair(pair(14, 10'044, 1'020), pair(146, 0, 1'000)));
     REQUIRE(!better_pair(pair(0, 12'382, 1'001), pair(0, 12'382, 1'000)));
     REQUIRE(better_pair(pair(1'009, 9'112'604, 3'000), pair(2'313, 32'497, 1'000)));
+    // Nor is one with few such places for want of the reads that would say so.
+    PairFit doubled = pair(80, 0, 995), both = pair(447, 0, 1'000);
+    both.placed = 1'000;
+    doubled.placed = 970;
+    REQUIRE(better_pair(doubled, both));
+    doubled.placed = 900;
+    REQUIRE(!better_pair(doubled, both));
 }
 
 }

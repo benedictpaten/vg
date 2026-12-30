@@ -159,6 +159,60 @@ TEST_CASE("A realigned read's mapping quality is its alignment's",
     const AlleleReadLikelihoods low =
         score(site, {record("r")}, realigned_reads({exact_alignment("r", READ, false, 10)}));
     REQUIRE(low.mismap_prob(0) > high.mismap_prob(0));
+
+    // Where the read fits another allele by its record better, how badly it fits this one says nothing.
+    Alignment unlike = exact_alignment("r", READ, false, 0);
+    Mapping* mapping = unlike.mutable_path()->mutable_mapping(0);
+    mapping->clear_edit();
+    for (const auto& [length, other] : vector<pair<int, string>>{{4, ""}, {4, "GAGA"}, {(int)READ.size() - 8, ""}}) {
+        Edit* edit = mapping->add_edit();
+        edit->set_from_length(length);
+        edit->set_to_length(length);
+        edit->set_sequence(other);
+    }
+    const AlleleReadLikelihoods other = score(site, {record("r")}, realigned_reads({unlike}));
+    REQUIRE(other.rel(0, 1) < 0.5);
+    REQUIRE(other.mismap_prob(0) == high.mismap_prob(0));
+}
+
+TEST_CASE("A read whose record is too uncertain counts at a site where it fits a new allele best",
+          "[allele_likelihood][realigned]") {
+    SnpSite site;
+    /// Reads of which those named in `below` are given only as below the floor.
+    struct Source : InMemorySiteReadSource {
+        vector<Alignment> below;
+        void for_each_read_below_floor(const vector<pair<nid_t, nid_t>>&,
+                                       const function<void(const SiteRead&)>& iteratee) const override {
+            for (const Alignment& aln : below) {
+                SiteRead read;
+                read.aln = &aln;
+                iteratee(read);
+            }
+        }
+    };
+    Source source;
+    source.add(record("r"));
+    for (const string name : {"fits", "elsewhere"}) {
+        source.below.push_back(record(name));
+        source.below.back().set_mapping_quality(1);
+    }
+    QualAdjAlignmentScorer qual_scorer;
+    MatrixAlignmentScorer plain_scorer;
+    const AlleleLikelihoodParams params;
+    GraphAlignedAlleleLikelihoodCalculator calculator(site.graph, source, qual_scorer, plain_scorer, params);
+    CandidateAlleles alleles{walks_of(site.graph, site.traversals), 0};
+    REQUIRE(calculator.compute(materialized_of(site.graph, site.snarl, alleles), {}, 2).num_reads() == 1);
+    alleles.realigned = {nullptr, realigned_reads({exact_alignment("fits", READ, false, 60)})};
+    const AlleleReadLikelihoods scored =
+        calculator.compute(materialized_of(site.graph, site.snarl, alleles), {}, 2);
+    REQUIRE(scored.num_reads() == 2);
+    REQUIRE(scored.mismap_prob(1) == scored.mismap_prob(0));
+
+    // Not where the alignments have the mapping quality of the records.
+    RealignedReads as_recorded = *alleles.realigned[1];
+    as_recorded.by_fit = false;
+    alleles.realigned[1] = make_shared<const RealignedReads>(std::move(as_recorded));
+    REQUIRE(calculator.compute(materialized_of(site.graph, site.snarl, alleles), {}, 2).num_reads() == 1);
 }
 
 }

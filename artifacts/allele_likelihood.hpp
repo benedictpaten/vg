@@ -1126,6 +1126,13 @@ protected:
     /// Return the mismapping probability e_r of a read, before clamping.
     double mismap_probability(const Alignment& aln) const;
 
+    /// Where a read of a site with reads aligned to its alleles fits best: the mapping quality there,
+    /// and whether that is on such an alignment rather than on the read's record.
+    struct RealignedPlace {
+        int32_t mapping_quality = 0;
+        bool on_alignment = false;
+    };
+
     /**
      * Score the read whose record is `aln` against each allele of `alleles` that the read is
      * aligned to (`CandidateAlleles::realigned`), by that alignment, in place of its entry of
@@ -1140,9 +1147,10 @@ protected:
      *
      * @param held If not null, its entry for each allele scored by an alignment is set to the
      * read's bases that the alignment puts on the bases of the allele at the site.
-     * @return The lowest mapping quality of the alignments used, or nothing where none was.
+     * @return Where the read fits best. A read of one strand need not fit the other's allele.
+     * Nothing where no alignment was used.
      */
-    optional<int32_t> score_realigned(const Alignment& aln, const unordered_set<nid_t>& site_nodes,
+    optional<RealignedPlace> score_realigned(const Alignment& aln, const unordered_set<nid_t>& site_nodes,
                                       const CandidateAlleles& alleles,
                                       const EditAlignmentScorer& read_scorer,
                                       vector<double>& row,

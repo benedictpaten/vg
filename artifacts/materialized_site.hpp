@@ -90,6 +90,8 @@ struct RealignedReads {
     size_t site_to = 0;
     /// The bases of the allele with flanks.
     size_t length = 0;
+    /// Whether the alignments have the mapping quality of their fit (`fit_quality`), not their record's.
+    bool by_fit = true;
     /// The most bases a node of the graph has.
     static constexpr size_t node_length = 1024;
 };

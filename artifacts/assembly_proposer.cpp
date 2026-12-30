@@ -5036,7 +5036,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                      << " agree on what neither path's allele has at " << fit.unexplained
                      << " places in " << UNEXPLAINED_WINDOW << " bases, " << fit.unspanned
                      << " bases no read runs through or filled in, " << breaks->breaks.size()
-                     << " places no read links across";
+                     << " places no read links across, " << fit.placed << " reads placed";
                 if (fit.flawed() && check != nullptr) {
                     timed.next("unit " + unit_name + ": the scaffolder's alleles");
                     const array<optional<ScaffoldedAllele>, 2> others = check->scaffolded();
@@ -5058,7 +5058,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                         check->worse = better_pair(other, fit);
                         line << "; score " << fit.score << " against the scaffolder's " << other.score
                              << ", which has " << other.unexplained << " places and "
-                             << other.unspanned << " bases, so "
+                             << other.unspanned << " bases and " << other.placed << " reads placed, so "
                              << (check->worse ? "left to it" : "taken");
                     }
                 }
@@ -5111,6 +5111,7 @@ vector<shared_ptr<RealignedReads>> AssemblyProposer::realigned_to(
         reads->site_to = window.before.size() + allele.size() + window.end_bound;
         targets.push_back(window.before + allele + window.after);
         reads->length = targets.back().size();
+        reads->by_fit = options.fit_quality;
         realigned.push_back(std::move(reads));
     }
     // The runs of giraffe are handed to `run_tasks`, which gives each its threads.
@@ -5120,7 +5121,8 @@ vector<shared_ptr<RealignedReads>> AssemblyProposer::realigned_to(
                          .runs_at_once = run_tasks.at_once,
                          .run_tasks = run_tasks.run,
                          .max_chain_predecessors = options.chain_predecessors,
-                         .preset = options.hifi ? "hifi" : "r10"};
+                         .preset = options.hifi ? "hifi" : "r10",
+                         .by_fit = options.fit_quality};
     Realigned aligned = realign_reads(targets, region, params);
     if (!aligned.error.empty()) {
         report << about << ": its reads could not be aligned to its alleles: " << aligned.error << endl;
