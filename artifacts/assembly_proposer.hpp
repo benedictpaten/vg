@@ -520,12 +520,12 @@ struct GrownGuides {
  * move.
  *
  * A path starts and ends where unitigs hold the flanks (`trace_unit`), which they do only as far as
- * what is called there is right. Where the bases of a flank next to the unit align to no unitig and
- * no contig, by what `trace_unit` asks of a flank, there is no path. Where the flank does align
- * further out, what is called up to there is as wrong as the unit, and so is part of it. The bound
- * moves to the first of its side's `candidates`, nearest first, that is no nearer than that on
- * either strand, and again until the flanks align. A unit whose flanks all align next to it, as those
- * of any unit with paths do, is left as it is.
+ * what is called there is right. Where a flank is like the unitig that has it only from further out
+ * (`PathHit::alike`), what is called up to there is as wrong as the unit, and so is part of it. It may
+ * align nearer to the unit, but not as well, or to the unitig of another copy or of the other strand,
+ * and then there are no two paths. The bound moves to the first of its side's `candidates`, nearest
+ * first, that is no nearer than that on either strand, and again until the flanks are alike next to it.
+ * This is for a unit that has no paths where it is.
  */
 optional<GrownGuides> grown_to_assembly(const UnitigGraph& graph, const vector<NamedBases>& contigs,
                                         const array<ScaffoldGuide, 2>& guides,

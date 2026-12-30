@@ -83,6 +83,20 @@ vector<PathHit> align_by_diagonals(const vector<NamedBases>& queries, const vect
 
 }
 
+TEST_CASE("The stretch of a sequence that is like another has few differences for its length",
+          "[assembly_proposer][unit_path]") {
+    PathHit hit{.query_from = 1'000, .query_to = 21'000};
+    REQUIRE(hit.alike() == pair<size_t, size_t>(1'000, 21'000));
+    // One in 100 up to 5,000 costs more than its bases.
+    for (size_t at = 1'050; at < 5'000; at += 100) {
+        hit.differences_at.push_back(at);
+    }
+    REQUIRE(hit.alike() == pair<size_t, size_t>(4'951, 21'000));
+    // One in 5,000 does not, and one near the end does.
+    hit.differences_at.insert(hit.differences_at.end(), {10'000, 15'000, 20'900});
+    REQUIRE(hit.alike() == pair<size_t, size_t>(4'951, 20'900));
+}
+
 TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitigs",
           "[assembly_proposer][unit_path]") {
     Sequences sequences;

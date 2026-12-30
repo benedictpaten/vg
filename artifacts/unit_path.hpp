@@ -74,7 +74,18 @@ struct PathHit {
     size_t target_to = 0;
     /// The mismatches, and the insertions and deletions of 5 bases or more, each one difference.
     size_t differences = 0;
+    /// Where on the query each of them is, in order.
+    vector<size_t> differences_at;
+
+    /// The stretch of the query, from its first base to one past its last, that is like the target: the
+    /// one with the most bases less `FLANK_LIKE` for each difference in it.
+    pair<size_t, size_t> alike() const;
 };
+
+/// Two sequences are alike where they have one difference in this many bases or fewer: a flank and the
+/// unitig that has it. What is called of a strand has one in 100 where it is wrong, and one in thousands
+/// where it is right.
+constexpr size_t FLANK_LIKE = 500;
 
 /// Aligns queries to targets, forward strands only, and gives the hits of each query in turn, each
 /// target it has several in too. Throws `std::runtime_error` where it cannot.

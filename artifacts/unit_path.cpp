@@ -68,6 +68,29 @@ vector<pair<size_t, uint64_t>> sampled_kmers(const string& bases) {
 
 }
 
+pair<size_t, size_t> PathHit::alike() const {
+    pair<size_t, size_t> best(query_from, query_from);
+    int64_t most = -1, now = 0;
+    size_t start = query_from, at = query_from;
+    // Up to each difference, and then on from it unless it costs all that is before it.
+    for (size_t i = 0; i <= differences_at.size(); ++i) {
+        const size_t next = i < differences_at.size() ? differences_at[i] : query_to;
+        now += (int64_t)(next - at);
+        at = next;
+        if (now > most) {
+            most = now;
+            best = {start, next};
+        }
+        now -= (int64_t)FLANK_LIKE;
+        if (now < 0) {
+            now = 0;
+            start = std::min(next + 1, query_to);
+            at = start;
+        }
+    }
+    return best;
+}
+
 PathAligner minimap2_aligner(const string& directory, int threads) {
     return [directory, threads](const vector<NamedBases>& queries,
                                 const vector<NamedBases>& targets) {
@@ -103,20 +126,24 @@ PathAligner minimap2_aligner(const string& directory, int threads) {
                 if (!field.starts_with("cg:Z:")) {
                     continue;
                 }
-                size_t length = 0;
+                size_t length = 0, at = hit.query_from;
                 for (const char c : std::string_view(field).substr(5)) {
                     if (c >= '0' && c <= '9') {
                         length = length * 10 + (size_t)(c - '0');
                         continue;
                     }
                     if (c == 'X') {
-                        hit.differences += length;
+                        for (size_t i = 0; i < length; ++i) {
+                            hit.differences_at.push_back(at + i);
+                        }
                     } else if ((c == 'I' || c == 'D') && length >= 5) {
-                        ++hit.differences;
+                        hit.differences_at.push_back(at);
                     }
+                    at += c == 'D' ? 0 : length;
                     length = 0;
                 }
             }
+            hit.differences = hit.differences_at.size();
             hits.push_back(std::move(hit));
         }
         for (const char* name : {"path_queries.fa", "path_targets.fa", "path_hits.paf"}) {
@@ -135,9 +162,6 @@ constexpr double OPEN_MARGIN = 1.001;
 /// How long the search for the paths goes on, in nodes times edges of the graphs it matches. A unit of
 /// 900 unitigs and 150,000 steps takes a third of it, and all of it is a minute or two.
 constexpr double SEARCH_BUDGET = 1e11;
-
-/// A unitig is like a flank where it has one difference from it in this many bases or fewer.
-constexpr size_t FLANK_LIKE = 500;
 
 /// How much of a sequence's end is looked at for a telomere, and in windows of how many bases.
 constexpr size_t TELOMERE_WITHIN = 6'000;
