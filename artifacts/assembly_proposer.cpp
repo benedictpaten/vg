@@ -414,6 +414,37 @@ static size_t write_reads(const string& directory, const map<string, TakenRead>&
     return bases;
 }
 
+/// Return a source of the reads that `write_reads` wrote to `directory`.
+static ReadSource written_reads(const string& directory) {
+    const string fastq = directory + "/reads.fq";
+    return reads_of_file(std::filesystem::exists(fastq) ? fastq : directory + "/reads.fa");
+}
+
+/// Return the lines, each after `about`, that say what the reads say of the overlaps `unlinked`: first how
+/// many there are, and then each that they can say something of.
+static string overlap_lines(const vector<UnlinkedOverlap>& unlinked, const string& about) {
+    if (unlinked.empty()) {
+        return "";
+    }
+    std::ostringstream lines;
+    size_t vouched = 0, tested = 0;
+    for (const UnlinkedOverlap& overlap : unlinked) {
+        vouched += overlap.reads.vouched();
+        tested += overlap.reads.tested;
+    }
+    lines << about << ": overlaps of ends without links " << unlinked.size() << ", reads can tell of "
+          << tested << ", taken " << vouched << endl;
+    for (const UnlinkedOverlap& overlap : unlinked) {
+        lines << about << ": overlap " << overlap.from << ' ' << overlap.to << ' ' << overlap.bases
+              << " bases, differences at its ends " << overlap.differences << ", reads across "
+              << overlap.reads.across << ", other ways " << overlap.reads.other_after << " after, "
+              << overlap.reads.other_before << " before: "
+              << (overlap.reads.vouched() ? "taken" : overlap.reads.tested ? "undecided" : "undecided, untested")
+              << endl;
+    }
+    return lines.str();
+}
+
 /// Return the contigs of the contig GFA `file`, each its name there and its bases, in the order of
 /// the file: none where it cannot be read.
 static vector<pair<string, string>> gfa_contigs(const string& file) {
@@ -3610,9 +3641,13 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
             named.emplace_back(contig.name, contig.bases);
         }
         try {
-            paths = trace_unit(unit.assemblies.front().result.unitigs, named, guides,
+            const Assembly& assembly = unit.assemblies.front();
+            paths = trace_unit(assembly.result.unitigs, named, guides,
                                minimap2_aligner(unit.directory, omp_get_max_threads()),
-                               {.telomere = options.telomere});
+                               {.telomere = options.telomere,
+                                .joining_reads = options.read_joins ? written_reads(assembly.directory)
+                                                                    : ReadSource()});
+            report << overlap_lines(paths.unlinked, "[vg call] assembly unit " + unit.name);
         } catch (const std::runtime_error& error) {
             report << "[vg call] assembly unit " << unit.name << ": " << error.what() << endl;
             paths.declined = "not_aligned";

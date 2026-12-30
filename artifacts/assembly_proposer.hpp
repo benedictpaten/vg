@@ -225,6 +225,10 @@ struct AssemblyOptions {
     /// (`UnitPathOptions::telomere`). Paths at the end of a chromosome are taken only where both alleles
     /// end in one. Empty to take them wherever they end.
     string telomere = "TTAGGG";
+    /// Whether an overlap of two unitigs' ends that the assembler links to nothing is a step of the paths
+    /// where the reads go across it (`UnitPathOptions::joining_reads`). Off only for comparing the two; not
+    /// for use.
+    bool read_joins = true;
     /// Whether a unit's reads are only those on its strands' windows: the nodes each strand's
     /// called walk takes across its sites, and the reference path's between and beside them. By
     /// default a unit also takes the reads on every node of its sites (`unit_read_nodes`),

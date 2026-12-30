@@ -232,6 +232,8 @@ struct Assembled {
     vector<array<vector<tuple<size_t, size_t, size_t, size_t>>, 2>> on_contigs;
     /// The gap's number among `unitigs`, one way round, where there is one.
     optional<size_t> gap;
+    /// The overlaps of ends without links, where there are reads to ask.
+    vector<UnlinkedOverlap> unlinked;
 };
 
 /// The work of `trace_unit`, and for one of its units that of `trace_units`. An oriented unitig, or contig, is twice its place, and one more where
@@ -548,6 +550,8 @@ void UnitTracer::find_steps() {
             }
         }
     }
+    // Those of two ends without links are steps only where the reads say so.
+    vector<Step> to_ask;
     for (const auto& [ends, overlaps] : ends_on) {
         // Overlaps that the assembler gives no link for, not so long that the two ends' alignments
         // leave some of one out, nor shorter than any that it does give for either end. Where it gives
@@ -558,7 +562,7 @@ void UnitTracer::find_steps() {
             continue;
         }
         const size_t least = std::max(shortest[x], shortest[flip(y)]);
-        if (least == 0) {
+        if (least == 0 && (!options.joining_reads || pair(x, y) > pair(flip(y), flip(x)))) {
             continue;
         }
         const size_t most = std::min(unitigs[x].second.size(), unitigs[y].second.size()) - 1;
@@ -568,10 +572,41 @@ void UnitTracer::find_steps() {
                     || std::max(overlap, other) - std::min(overlap, other) > options.end_slack) {
                     continue;
                 }
-                bridge(Step{.from = x, .to = y,
-                            .cost = 1.0 + passed_over(x, y, (double)overlap)
-                                    + (double)std::max(differences, other_differences),
-                            .overlap = overlap});
+                const Step step{.from = x, .to = y,
+                                .cost = 1.0 + passed_over(x, y, (double)overlap)
+                                        + (double)std::max(differences, other_differences),
+                                .overlap = overlap};
+                if (least > 0) {
+                    bridge(step);
+                } else {
+                    to_ask.push_back(step);
+                }
+            }
+        }
+    }
+    if (!to_ask.empty()) {
+        std::ranges::sort(to_ask, {}, [](const Step& step) {
+            return tuple(step.from, step.to, step.overlap, step.cost);
+        });
+        const auto same = std::ranges::unique(to_ask, {}, [](const Step& step) {
+            return tuple(step.from, step.to, step.overlap);
+        });
+        to_ask.erase(same.begin(), same.end());
+        vector<EndOverlap> asked;
+        for (const Step& step : to_ask) {
+            asked.push_back({step.from, step.to, step.overlap});
+        }
+        const vector<OverlapReads> said = reads_across(unitigs, asked, options.joining_reads);
+        for (size_t i = 0; i < to_ask.size(); ++i) {
+            const Step& step = to_ask[i];
+            assembled->unlinked.push_back({unitigs[step.from].first, unitigs[step.to].first, step.overlap,
+                                           (size_t)(step.cost - 1.0), said[i]});
+            if (said[i].vouched()) {
+                Step back = step;
+                back.from = flip(step.to);
+                back.to = flip(step.from);
+                bridge(step);
+                bridge(back);
             }
         }
     }
@@ -1488,9 +1523,11 @@ UnitPaths UnitTracer::run() {
     best.proved = answer.proved;
     if (!answer.best) {
         best.declined = answer.proved ? "nopath" : "undecided";
-        return best;
+    } else {
+        best = alleles_of(answer, as_flow(*answer.best).unitigs);
     }
-    return alleles_of(answer, as_flow(*answer.best).unitigs);
+    best.unlinked = assembled->unlinked;
+    return best;
 }
 
 array<Path, 2> UnitTracer::paths_of(const Flow& flow) const {
@@ -1690,6 +1727,7 @@ PoolPaths UnitTracer::run_all(vector<UnitTracer>& units) {
     PoolPaths pool;
     pool.units.resize(units.size());
     units.front().find_steps();
+    pool.unlinked = units.front().assembled->unlinked;
     vector<const UnitTracer*> tracing;
     for (UnitTracer& unit : units) {
         unit.find_flanks();

@@ -488,6 +488,10 @@ void help_call(char** argv) {
          << "                            It is the only setting specific to an organism;" << endl
          << "                            '' to use the paths wherever they end ["
          << multipass::AssemblyOptions().telomere << "]" << endl
+         << "      --assemble-no-read-joins" << endl
+         << "                            do not join unitigs by an overlap that the" << endl
+         << "                            assembler gives neither end any link for, though" << endl
+         << "                            reads go across it (for comparison)" << endl
          << "      --assemble-no-realign" << endl
          << "                            do not align reads to assembled alleles (no" << endl
          << "                            giraffe runs): each strand of an assembled site" << endl
@@ -863,6 +867,7 @@ constexpr int OPT_ASSEMBLE_CHAIN_PREDECESSORS = 1143;
 constexpr int OPT_ASSEMBLE_NO_REALIGN = 1144;
 constexpr int OPT_ASSEMBLE_BUILDER = 1162;
 constexpr int OPT_ASSEMBLE_TELOMERE = 1165;
+constexpr int OPT_ASSEMBLE_NO_READ_JOINS = 1166;
 constexpr int OPT_PHASE_PANEL_JOIN = 1163;
 constexpr int OPT_NO_PHASE_PANEL_JOIN = 1164;
 // Not in the help: for comparing read selection only.
@@ -1068,6 +1073,7 @@ static map<string, OptionGroup> call_option_groups() {
             {"assemble-chain-predecessors", required_argument, nullptr, OPT_ASSEMBLE_CHAIN_PREDECESSORS},
             {"assemble-builder", required_argument, nullptr, OPT_ASSEMBLE_BUILDER},
             {"assemble-telomere", required_argument, nullptr, OPT_ASSEMBLE_TELOMERE},
+            {"assemble-no-read-joins", no_argument, nullptr, OPT_ASSEMBLE_NO_READ_JOINS},
             {"assemble-no-realign", no_argument, nullptr, OPT_ASSEMBLE_NO_REALIGN},
             {"assemble-walk-reads", no_argument, nullptr, OPT_ASSEMBLE_WALK_READS},
             {"assemble-no-partition", no_argument, nullptr, OPT_ASSEMBLE_NO_PARTITION},
@@ -1367,6 +1373,9 @@ static void apply_call_option(CallOptions& opts, int c, const char* optarg,
             logger.error() << "--assemble-telomere must be bases, A, C, G and T, or empty, not "
                            << optarg << endl;
         }
+        break;
+    case OPT_ASSEMBLE_NO_READ_JOINS:
+        opts.assembly.read_joins = false;
         break;
     case OPT_ASSEMBLE_NO_REALIGN:
         opts.assembly.no_realign = true;
