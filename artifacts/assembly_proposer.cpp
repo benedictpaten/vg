@@ -1519,7 +1519,7 @@ AssemblyProposer::Selection AssemblyProposer::select(const Parts& parts,
 }
 
 /// Return the crossing of `site`, a top-level site with no call, that the strands are written
-/// with: the reference path's, which `walk_on` follows where a strand has no walk. Return nothing
+/// with: the reference path's, as no strand has a walk of it. Return nothing
 /// where the path does not cross the site the way its chain reads it, or takes more than
 /// `max_bases` bases to.
 static optional<UncalledCrossing> cross_uncalled(const PathPositionHandleGraph& graph,
@@ -4166,10 +4166,23 @@ optional<size_t> AssemblyProposer::flank_to_unit(const Parts& parts, const Selec
     return reached ? std::optional<size_t>(clear) : std::nullopt;
 }
 
+bool better_paths(const PoolPaths& moved, const PoolPaths& paths) {
+    auto rank = [](const PoolPaths& of) {
+        const auto lacking = std::ranges::count_if(of.units, [](const UnitPaths& unit) {
+            return !unit.declined.empty();
+        });
+        return tuple(!of.declined.empty(), lacking, of.cost);
+    };
+    const auto [none, lacking, cost] = rank(moved);
+    const auto [was_none, was_lacking, was_cost] = rank(paths);
+    return !none && lacking < (long)moved.units.size()
+           && (was_none || lacking < was_lacking || (lacking == was_lacking && cost + 1e-6 < was_cost));
+}
+
 /// Return how many bases of each strand's flank, before the unit (first) and after it, come before the
-/// first that a unitig or contig aligns with, or nothing for a flank none does: 0 where the one that
-/// aligns is near enough to the unit for a path to end there (`trace_unit`), or where the chromosome
-/// ends.
+/// stretch of it that is most like a unitig or contig (`PathHit::alike`), or nothing for a flank that is
+/// like none: 0 where that is near enough to the unit for a path to end there (`trace_unit`), or where the
+/// chromosome ends. Another copy's unitig can align nearer to the unit, but is not as much like the flank.
 static array<array<optional<size_t>, 2>, 2> flanks_unlike(const vector<NamedBases>& assembled,
                                                           const array<ScaffoldGuide, 2>& guides,
                                                           const PathAligner& align,
@@ -4195,14 +4208,21 @@ static array<array<optional<size_t>, 2>, 2> flanks_unlike(const vector<NamedBase
     if (flanks.empty()) {
         return unlike;
     }
+    array<array<size_t, 2>, 2> most{};
     for (const PathHit& hit : align(flanks, assembled)) {
-        if (hit.target_to - hit.target_from < options.min_overlap) {
+        const auto [from, to] = hit.alike();
+        if (to - from < options.min_overlap) {
             continue;
         }
-        const int side = hit.query[0] - '0';
-        optional<size_t>& least = unlike[side][hit.query[1] - '0'];
-        const size_t beyond = side == 0 ? hit.query_length - hit.query_to : hit.query_from;
-        least = std::min(least.value_or(beyond), beyond <= options.end_slack ? 0 : beyond);
+        const int side = hit.query[0] - '0', strand = hit.query[1] - '0';
+        const auto within = std::ranges::count_if(hit.differences_at, [&](size_t at) { return at >= from && at < to; });
+        const size_t alike = to - from - std::min(to - from, FLANK_LIKE * (size_t)within);
+        const size_t beyond = side == 0 ? hit.query_length - to : from;
+        const size_t out = beyond <= options.end_slack ? 0 : beyond;
+        if (alike > most[side][strand] || (alike == most[side][strand] && out < unlike[side][strand].value_or(out))) {
+            most[side][strand] = alike;
+            unlike[side][strand] = out;
+        }
     }
     return unlike;
 }
@@ -4282,6 +4302,16 @@ static string moves_text(const array<optional<ScaffoldBoundPair>, 2>& moves,
     return text.str();
 }
 
+/// Return what a report says of a unit that was looked at grown to `moves`, and whether it stays so.
+static string growth_text(const array<optional<ScaffoldBoundPair>, 2>& moves, const array<ScaffoldGuide, 2>& guides,
+                          bool better, double cost, double was) {
+    std::ostringstream text;
+    text << std::fixed << std::setprecision(1) << ": its assembly does not have what is called next to it, so it "
+         << (better ? "grows," : "was looked at grown but does not grow,") << moves_text(moves, guides)
+         << "; cost " << cost << " against " << was;
+    return text.str();
+}
+
 void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>& sites,
                                   const Selected& selected, const vector<Unit*>& pool, const vector<Assembly>& assemblies,
                                   ostream& report) const {
@@ -4296,6 +4326,8 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
         array<ScaffoldGuide, 2> guides;
         // The bases taken off the start of each strand's flank before it.
         array<size_t, 2> cut{0, 0};
+        // Where its bounds moved, on its strands' whole flanks.
+        array<optional<ScaffoldBoundPair>, 2> moves;
     };
     vector<Traced> together;
     vector<unordered_set<nid_t>> itself;
@@ -4354,7 +4386,8 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
     }
     UnitigGraph graph = assembled.unitigs;
     const PathAligner align = minimap2_aligner(pool.front()->directory, omp_get_max_threads());
-    for (Traced& one : together) {
+    // Grow a unit to where the assembly has what is called next to it, and return whether it did.
+    auto grow = [&](Traced& one) {
         // The candidates' places are on the whole flanks.
         const vector<size_t> members = one.unit->span ? one.unit->span->run.members
                                                       : vector<size_t>{one.unit->top_members.front()};
@@ -4372,26 +4405,27 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
         try {
             if (optional<GrownGuides> grown = grown_to_assembly(graph, named, one.guides, candidates, align)) {
                 report << "[vg call] assembly unit " << one.unit->name << ": its assembly does not have what is"
-                       << " called next to it, so it grows," << moves_text(grown->moves, one.guides) << endl;
+                       << " called next to it, so it is also looked at grown," << moves_text(grown->moves, one.guides)
+                       << endl;
                 one.guides = std::move(grown->guides);
-                one.unit->pool_moves = grown->moves;
-                for (optional<ScaffoldBoundPair>& move : one.unit->pool_moves) {
+                one.moves = grown->moves;
+                for (optional<ScaffoldBoundPair>& move : one.moves) {
                     if (move) {
                         *move = {(*move)[0] + one.cut[0], (*move)[1] + one.cut[1]};
                     }
                 }
+                return true;
             }
         } catch (const std::exception& error) {
             report << "[vg call] assembly unit " << one.unit->name << ": " << reason_of(error) << endl;
         }
-    }
+        return false;
+    };
     const UnitPathOptions how = path_options(options, assemblies.front().directory);
-    // A unit that has no paths is left out and the rest searched again, so that they are not charged for
-    // what it leaves. One whose paths were not found may have some, so its reads still count.
-    while (together.size() > 1) {
+    auto search = [&](const vector<Traced>& units) {
         unordered_set<string> own;
         vector<array<ScaffoldGuide, 2>> guides;
-        for (const Traced& one : together) {
+        for (const Traced& one : units) {
             own.insert(one.unit->own_reads.begin(), one.unit->own_reads.end());
             guides.push_back(one.guides);
         }
@@ -4401,14 +4435,14 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
         try {
             found = trace_units(graph, named, guides, align, how);
             report << overlap_lines(found.unlinked, "[vg call] assembly: pool of "
-                                                        + together.front().unit->name);
+                                                        + units.front().unit->name);
         } catch (const std::exception& error) {
             found.declined = reason_of(error);
         }
         const std::chrono::duration<double> took = std::chrono::steady_clock::now() - start;
         std::ostringstream line;
         line << std::fixed << std::setprecision(1) << "[vg call] assembly: paths of "
-             << together.size() << " units together, " << together.front().unit->name << " first: "
+             << units.size() << " units together, " << units.front().unit->name << " first: "
              << (found.declined.empty() ? "found" : found.declined) << "; unitigs "
              << graph.unitigs.size() << "; cost " << found.cost << "; proved " << found.proved
              << (found.proved || !found.declined.empty() ? ""
@@ -4425,6 +4459,31 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
              << "; joins by reads " << (how.joining_reads ? "on" : "off") << "; "
              << took.count() << " s" << endl;
         report << line.str();
+        return found;
+    };
+    // A unit that has no paths is left out and the rest searched again, so that they are not charged for
+    // what it leaves. One whose paths were not found may have some, so its reads still count.
+    bool looked = false;
+    while (together.size() > 1) {
+        PoolPaths found = search(together);
+        if (!looked) {
+            looked = true;
+            vector<Traced> grown = together;
+            bool any = false;
+            for (Traced& one : grown) {
+                any = grow(one) || any;
+            }
+            if (any) {
+                PoolPaths moved = search(grown);
+                const bool better = better_paths(moved, found);
+                report << "[vg call] assembly: pool of " << together.front().unit->name << ": the units are "
+                       << (better ? "grown" : "left as they are") << endl;
+                if (better) {
+                    together = std::move(grown);
+                    found = std::move(moved);
+                }
+            }
+        }
         if (!found.declined.empty() || found.units.size() != together.size()) {
             break;
         }
@@ -4449,6 +4508,7 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
                         allele->end += rest[u].cut[strand];
                     }
                 }
+                rest[u].unit->pool_moves = rest[u].moves;
                 rest[u].unit->pool_paths = std::move(paths);
             }
             break;
@@ -4497,15 +4557,25 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
         const UnitigGraph& graph = unit.assemblies.front().result.unitigs;
         const PathAligner align = minimap2_aligner(unit.directory, omp_get_max_threads());
         try {
-            if (optional<GrownGuides> grown = grown_to_assembly(graph, named, guides, candidates, align)) {
-                report << "[vg call] assembly unit " << unit.name << " site " << label
-                       << ": its assembly does not have what is called next to it, so it grows,"
-                       << moves_text(grown->moves, guides) << endl;
-                guides = std::move(grown->guides);
-                moves = grown->moves;
+            const UnitPathOptions how = path_options(options, unit.assemblies.front().directory);
+            paths = trace_unit(graph, named, guides, align, how);
+            try {
+                if (optional<GrownGuides> grown = grown_to_assembly(graph, named, guides, candidates, align)) {
+                    UnitPaths moved = trace_unit(graph, named, grown->guides, align, how);
+                    const bool better = better_paths(PoolPaths{.units = {moved}, .cost = moved.cost},
+                                                     PoolPaths{.units = {paths}, .cost = paths.cost});
+                    report << "[vg call] assembly unit " << unit.name << " site " << label
+                           << growth_text(grown->moves, guides, better, moved.cost, paths.cost) << endl;
+                    if (better) {
+                        moves = grown->moves;
+                        paths = std::move(moved);
+                    }
+                }
+            } catch (const std::exception& error) {
+                // The paths of the unit as it stands are still good.
+                report << "[vg call] assembly unit " << unit.name << ": not looked at grown: "
+                       << reason_of(error) << endl;
             }
-            paths = trace_unit(graph, named, guides, align,
-                               path_options(options, unit.assemblies.front().directory));
             report << overlap_lines(paths.unlinked, "[vg call] assembly unit " + unit.name);
         } catch (const std::exception& error) {
             report << "[vg call] assembly unit " << unit.name << ": " << reason_of(error) << endl;

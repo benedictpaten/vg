@@ -531,17 +531,23 @@ struct GrownGuides {
  * move.
  *
  * A path starts and ends where unitigs hold the flanks (`trace_unit`), which they do only as far as
- * what is called there is right. Where the bases of a flank next to the unit align to no unitig and
- * no contig, by what `trace_unit` asks of a flank, there is no path. Where the flank does align
- * further out, what is called up to there is as wrong as the unit, and so is part of it. The bound
- * moves to the first of its side's `candidates`, nearest first, that is no nearer than that on
- * either strand, and again until the flanks align. A unit whose flanks all align next to it, as those
- * of any unit with paths do, is left as it is.
+ * what is called there is right. Where a flank is like the unitig that has it only from further out
+ * (`PathHit::alike`), what is called up to there is as wrong as the unit, and so is part of it. It may
+ * align nearer to the unit, but not as well, or to the unitig of another copy or of the other strand,
+ * and then there are no two paths. The bound moves to the first of its side's `candidates`, nearest
+ * first, that is no nearer than that on either strand, and again until the flanks are alike next to it.
+ * The unit's paths are looked for with its bounds as they were too, and the better taken.
  */
 optional<GrownGuides> grown_to_assembly(const UnitigGraph& graph, const vector<NamedBases>& contigs,
                                         const array<ScaffoldGuide, 2>& guides,
                                         const array<vector<BoundCandidate>, 2>& candidates,
                                         const PathAligner& align, const UnitPathOptions& options = {});
+
+/// Return whether the paths of units with their bounds moved (`grown_to_assembly`) are better than those
+/// without: more of the units have a pair, or as many and what all cost is less. Where what is called next
+/// to a unit is wrong, a strand's flank may fit no unitig there, or only the other strand's, which both
+/// paths then take as far as they can.
+bool better_paths(const PoolPaths& moved, const PoolPaths& paths);
 
 /// The visits of one read to the steps of a walk, by step index, the steps at which it has a
 /// large indel, and those at which it departs from both of the site's called walks

@@ -83,6 +83,20 @@ vector<PathHit> align_by_diagonals(const vector<NamedBases>& queries, const vect
 
 }
 
+TEST_CASE("The stretch of a sequence that is like another has few differences for its length",
+          "[assembly_proposer][unit_path]") {
+    PathHit hit{.query_from = 1'000, .query_to = 21'000};
+    REQUIRE(hit.alike() == pair<size_t, size_t>(1'000, 21'000));
+    // One in 100 up to 5,000 costs more than its bases.
+    for (size_t at = 1'050; at < 5'000; at += 100) {
+        hit.differences_at.push_back(at);
+    }
+    REQUIRE(hit.alike() == pair<size_t, size_t>(4'951, 21'000));
+    // One in 5,000 does not, and one near the end does.
+    hit.differences_at.insert(hit.differences_at.end(), {10'000, 15'000, 20'900});
+    REQUIRE(hit.alike() == pair<size_t, size_t>(4'951, 20'900));
+}
+
 TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitigs",
           "[assembly_proposer][unit_path]") {
     Sequences sequences;
@@ -653,6 +667,42 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         REQUIRE(right_alleles(paths));
         REQUIRE(paths.worst > 50.0);
     }
+}
+
+TEST_CASE("Paths cost the same wherever in good flanks the unit's bounds are", "[assembly_proposer][unit_path]") {
+    Sequences sequences;
+    // At its longest the unit still has the 100 kb of flank after it that a fit is over.
+    const string base = sequences.make(470'000);
+    const array<string, 2> strands{base, sequences.changed(base, 500)};
+    // A copy of 30 kb that no path takes, from 60 to 90 kb after the first unit.
+    const string copy = sequences.changed(strands[0].substr(290'000, 30'000), 200);
+    // The unit is what is from 200 kb to 230 kb, and as much more after it.
+    auto cost = [&](size_t more, bool with_copy) {
+        array<ScaffoldGuide, 2> guides;
+        for (int strand = 0; strand < 2; ++strand) {
+            guides[strand] = ScaffoldGuide{strands[strand].substr(0, 200'000), sequences.make(1'000),
+                                           strands[strand].substr(230'000 + more)};
+        }
+        vector<NamedBases> unitigs{{"a", strands[0]}, {"b", strands[1]}};
+        vector<size_t> reads{400, 400};
+        if (with_copy) {
+            unitigs.push_back({"c", copy});
+            reads.push_back(30);
+        }
+        const UnitPaths paths = trace_unit(UnitigGraph{unitigs, {}, reads, 5e-4}, {}, guides, align_by_diagonals);
+        REQUIRE(paths.declined.empty());
+        for (int strand = 0; strand < 2; ++strand) {
+            REQUIRE(paths.alleles[strand]->bases == strands[strand].substr(200'000, 30'000 + more));
+        }
+        return paths.cost;
+    };
+    for (const size_t more : {10'000, 60'000, 120'000}) {
+        INFO("more " << more << ": " << cost(more, false) << " from " << cost(0, false));
+        REQUIRE(std::abs(cost(more, false) - cost(0, false)) < 0.01);
+    }
+    // What the longer unit leaves out is only ever charged to it.
+    INFO("with the copy " << cost(0, true) << ", " << cost(120'000, true));
+    REQUIRE(cost(120'000, true) >= cost(0, true) - 0.01);
 }
 
 TEST_CASE("Units assembled together have the cheapest paths of all of them together",

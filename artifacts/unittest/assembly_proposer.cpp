@@ -1490,7 +1490,7 @@ TEST_CASE("A unit grows to where its assembly has what is called next to it", "[
         return made;
     };
     // Each query's longest stretches that a target has too, of those that a 50-mer of it at every
-    // 50th base finds.
+    // 50th base finds, made one where 200 bases or fewer are between them in both.
     const PathAligner align = [](const vector<NamedBases>& queries, const vector<NamedBases>& targets) {
         vector<PathHit> hits;
         for (const auto& [query, q] : queries) {
@@ -1507,6 +1507,21 @@ TEST_CASE("A unit grows to where its assembly has what is called next to it", "[
                     }
                     while (from + after < q.size() && at + after < t.size() && q[from + after] == t[at + after]) {
                         ++after;
+                    }
+                    PathHit* last = hits.empty() ? nullptr : &hits.back();
+                    if (last != nullptr && last->query == query && last->target == target
+                        && last->target_from + from == last->query_from + at
+                        && from - before <= last->query_to + 200) {
+                        for (size_t i = last->query_to; i < from - before; ++i) {
+                            if (q[i] != t[i - from + at]) {
+                                last->differences_at.push_back(i);
+                            }
+                        }
+                        last->differences = last->differences_at.size();
+                        last->query_to = from + after;
+                        last->target_to = at + after;
+                        from += after;
+                        continue;
                     }
                     hits.push_back(PathHit{.query = query, .query_length = q.size(), .query_from = from - before,
                                            .query_to = from + after, .target = target, .target_length = t.size(),
@@ -1568,17 +1583,28 @@ TEST_CASE("A unit grows to where its assembly has what is called next to it", "[
         REQUIRE(made->guides[1].before == guides[1].before.substr(0, 18'500));
         REQUIRE(made->guides[1].called.size() == 1'500 + 400 + 9'000);
     }
-    SECTION("It moves on where the assembly parts from what is called again") {
-        // A repeat of 6,000 bases next to 3,000 that the assembly has not.
+    SECTION("It moves to where a flank is most like the assembly") {
+        // A repeat of 5,600 bases next to 1,400 and before 1,500 that the assembly has not. There are more
+        // bases alike beyond.
         guides[0].after.replace(0, 1'400, bases(1'400));
         guides[0].after.replace(7'000, 1'500, bases(1'500));
+        REQUIRE(grown()->moves[1] == ScaffoldBoundPair{29'300, 29'400});
+        // There are fewer where the assembly ends sooner.
+        graph.unitigs[0].second = reverse_complement(left + bases(350) + right.substr(0, 13'000));
+        REQUIRE(grown()->moves[1] == ScaffoldBoundPair{21'800, 21'900});
+    }
+    SECTION("It is not held by the unitig of the other strand") {
+        // The second strand's flank is like the first's but for one base in 100 of 3,500 and one in 1,000
+        // from there on. Its own unitig has none of these, and is unlike what is called next to the unit.
+        string own = right;
+        for (size_t at = 50; at < own.size(); at += at < 3'500 ? 100 : 1'000) {
+            own[at] = own[at] == 'A' ? 'C' : 'A';
+        }
+        guides[1].after = own;
+        graph.unitigs.emplace_back("utg2", left + bases(350) + bases(3'500) + own.substr(3'500));
         const auto made = grown();
         REQUIRE(made);
-        // From 1,500 there are 5,500 bases alike, which are enough.
-        REQUIRE(made->moves[1] == ScaffoldBoundPair{21'800, 21'900});
-        guides[0].after.replace(6'000, 1'000, bases(1'000));
-        // From 1,500 there are but 4,500 now, so it goes on from 8,500.
-        REQUIRE(grown()->moves[1] == ScaffoldBoundPair{29'300, 29'400});
+        REQUIRE(made->moves[1] == ScaffoldBoundPair{24'500, 24'600});
     }
     SECTION("It cannot where the assembly has nothing of a flank, or no place is far enough") {
         guides[0].after = bases(20'000);
@@ -1596,6 +1622,26 @@ TEST_CASE("A unit grows to where its assembly has what is called next to it", "[
         guides[1].before.replace(20'000 - 1'200, 1'200, bases(1'200));
         REQUIRE(grown()->moves[0] == ScaffoldBoundPair{18'500, 18'500});
     }
+}
+
+TEST_CASE("Units are grown where more of them have paths then, or cheaper ones", "[assembly_proposer][grown_units]") {
+    auto paths = [](const vector<string>& declined, double cost, const string& all = "") {
+        PoolPaths made{.cost = cost, .declined = all};
+        for (const string& why : declined) {
+            made.units.push_back(UnitPaths{.declined = why});
+        }
+        return made;
+    };
+    REQUIRE(better_paths(paths({""}, 1'400.0), paths({""}, 1'900.0)));
+    REQUIRE(!better_paths(paths({""}, 1'900.0), paths({""}, 1'900.0)));
+    REQUIRE(!better_paths(paths({""}, 1'900.1), paths({""}, 1'900.0)));
+    REQUIRE(better_paths(paths({""}, 20.0), paths({"nopath"}, 0.0)));
+    REQUIRE(better_paths(paths({"", ""}, 90.0), paths({"", "one-path"}, 40.0)));
+    // A pair is not given up, and none is no better than none.
+    REQUIRE(!better_paths(paths({"nopath"}, 0.0), paths({""}, 1'900.0)));
+    REQUIRE(!better_paths(paths({"nopath"}, 0.0), paths({"one-path"}, 1'900.0)));
+    REQUIRE(better_paths(paths({"", ""}, 90.0), paths({}, 0.0, "undecided")));
+    REQUIRE(!better_paths(paths({}, 0.0, "undecided"), paths({"", ""}, 90.0)));
 }
 
 TEST_CASE("Groups that share a unit are one pool", "[assembly_proposer][pool_links]") {
