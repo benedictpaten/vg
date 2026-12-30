@@ -143,6 +143,8 @@ struct AssemblyProposer::Unit {
     vector<array<optional<Window>, 2>> windows;
     /// The directory of the unit's reads, empty where it has no reads.
     string directory;
+    /// Whether units assembled with it are made of what is there, and it is removed after them all.
+    bool directory_shared = false;
     /// The unit's assemblies: one of all its reads, in `directory`, or, where each strand's reads
     /// are assembled apart, one for each strand with reads, in `strand0` or `strand1` under it.
     vector<Assembly> assemblies;
@@ -3237,7 +3239,10 @@ void AssemblyProposer::finish_pool(const Parts& parts, const vector<StagedSite*>
     vector<Assembly> assemblies = std::move(first.assemblies);
     trace_pool(parts, sites, selected, pool, assemblies, report);
     PoolAlleles together{.name = first.name, .left = pool.size()};
-    const bool has_reads = !first.directory.empty();
+    // Its reads are in the first unit's directory, and any unit may be traced with them.
+    const string shared = first.directory;
+    const bool has_reads = !shared.empty();
+    first.directory_shared = has_reads;
     for (size_t p = 0; p < pool.size(); ++p) {
         Unit& unit = *pool[p];
         if (p + 1 < pool.size()) {
@@ -3254,6 +3259,9 @@ void AssemblyProposer::finish_pool(const Parts& parts, const vector<StagedSite*>
         std::ranges::move(own, std::back_inserter(proposed));
         // The unit's windows and contigs are let go once its alleles are made.
         unit = Unit();
+    }
+    if (has_reads) {
+        temp_file::remove(shared);
     }
 }
 
@@ -4762,8 +4770,10 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
                    << ": " << error.message() << endl;
         }
     }
-    // The assembler's work is let go once the unit is proposed.
-    temp_file::remove(unit.directory);
+    // The assembler's work is let go once the unit is proposed, or the last that is made of it.
+    if (!unit.directory_shared) {
+        temp_file::remove(unit.directory);
+    }
 }
 
 vector<AlleleProposal> AssemblyProposer::propose_strands(
