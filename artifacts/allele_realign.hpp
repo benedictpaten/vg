@@ -131,6 +131,10 @@ struct PairFit {
     /// side. Whoever has the alleles adds those that were filled in as called: reads run through them
     /// and say no more than they did of the call.
     size_t unspanned = 0;
+    /// The reads placed on either allele, by the mapping quality of their fit. A read of a strand whose
+    /// allele the pair lacks is on neither where the strands are far apart. Like one of another locus, it
+    /// then says nothing at any place.
+    size_t placed = 0;
     /// The sum over the reads of the score of each one's better alignment, 0 for one with none.
     int64_t score = 0;
     /// Where reads do not link what is before to what is after along each allele, as offsets in the
@@ -147,7 +151,8 @@ struct PairFit {
 /// Return whether `other` is to be taken in place of `pair`, as the reads of both have it. A pair
 /// that the reads find no fault with is never replaced. One that they do is where the other has no
 /// more of either fault and half as much or less of one, and the reads do not fit it worse by
-/// `FIT_MARGIN`; or where they fit it better by that.
+/// `FIT_MARGIN`; or where they fit it better by that. One that places fewer of the same reads by
+/// `PLACED_MARGIN` is never better.
 bool better_pair(const PairFit& other, const PairFit& pair);
 
 /**
@@ -177,6 +182,10 @@ constexpr size_t MOST_UNEXPLAINED = 10;
 /// The share of the score by which reads fit one pair better than another that says so. Pairs that
 /// are alike but for a stretch differ by up to 0.03.
 constexpr double FIT_MARGIN = 0.1;
+/// The share of the reads placed on one pair that another may lack. Pairs of PAW70337, E821 and Revio units
+/// that have one parent's allele twice lack 7 to 40% where the parents are far apart, and 0 to 5% where
+/// they are near, which `unexplained` shows.
+constexpr double PLACED_MARGIN = 0.05;
 /// The least reads that link one place to another, as one may be chimeric.
 constexpr size_t LINKING_READS = 2;
 constexpr size_t UNEXPLAINED_READS = 4;

@@ -519,6 +519,13 @@ TEST_CASE("A pair of alleles is replaced only where the reads find it at fault a
     REQUIRE(!better_pair(pair(14, 10'044, 1'020), pair(146, 0, 1'000)));
     REQUIRE(!better_pair(pair(0, 12'382, 1'001), pair(0, 12'382, 1'000)));
     REQUIRE(better_pair(pair(1'009, 9'112'604, 3'000), pair(2'313, 32'497, 1'000)));
+    // Nor is one with few such places for want of the reads that would say so.
+    PairFit doubled = pair(80, 0, 995), both = pair(447, 0, 1'000);
+    both.placed = 1'000;
+    doubled.placed = 970;
+    REQUIRE(better_pair(doubled, both));
+    doubled.placed = 900;
+    REQUIRE(!better_pair(doubled, both));
 }
 
 }

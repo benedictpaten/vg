@@ -4152,7 +4152,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                      << " agree on what neither path's allele has at " << fit.unexplained
                      << " places in " << UNEXPLAINED_WINDOW << " bases, " << fit.unspanned
                      << " bases no read runs through or filled in, " << breaks->breaks.size()
-                     << " places no read links across";
+                     << " places no read links across, " << fit.placed << " reads placed";
                 if (fit.flawed() && check != nullptr) {
                     const array<optional<ScaffoldedAllele>, 2> others = check->scaffolded();
                     vector<pair<int, string>> alleles;
@@ -4173,7 +4173,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                         check->worse = better_pair(other, fit);
                         line << "; score " << fit.score << " against the scaffolder's " << other.score
                              << ", which has " << other.unexplained << " places and "
-                             << other.unspanned << " bases, so "
+                             << other.unspanned << " bases and " << other.placed << " reads placed, so "
                              << (check->worse ? "left to it" : "taken");
                     }
                 }

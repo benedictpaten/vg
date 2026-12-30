@@ -7,7 +7,9 @@
 #include <mutex>
 #include <numeric>
 #include <thread>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <vg/io/stream.hpp>
 
@@ -379,6 +381,9 @@ bool better_pair(const PairFit& other, const PairFit& pair) {
     if (!pair.flawed()) {
         return false;
     }
+    if ((double)other.placed < (1.0 - PLACED_MARGIN) * (double)pair.placed) {
+        return false;
+    }
     const double margin = FIT_MARGIN * (double)std::max(other.score, pair.score);
     if ((double)(other.score - pair.score) > margin) {
         return true;
@@ -441,6 +446,7 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
     PairFit fit;
     array<vector<pair<size_t, size_t>>, 2> unlinked;
     AllelePlaces alike;
+    unordered_set<string_view> placed_reads;
     for (int strand = 0; strand < 2; ++strand) {
         const RealignedReads& own = *by_allele[strand];
         const RealignedReads& other = *by_allele[1 - strand];
@@ -465,6 +471,9 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
                 continue;
             }
             const Alignment read = packed.unpack();
+            if (on_site && read.mapping_quality() >= UNEXPLAINED_MAPQ) {
+                placed_reads.insert(name);
+            }
             // A read that fits both alike is counted once.
             fit.score += !on_site || (elsewhere == read.score() && strand == 1) ? 0 : read.score();
             size_t aligned = 0;
@@ -554,6 +563,7 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
         }
     }
     fit.breaks = join_breaks(unlinked, std::move(alike), {by_allele[0]->length, by_allele[1]->length});
+    fit.placed = placed_reads.size();
     return fit;
 }
 
