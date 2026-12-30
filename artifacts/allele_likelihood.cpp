@@ -3046,7 +3046,8 @@ static size_t bases_aligned_on(const Alignment& forward, size_t from, size_t to,
     return aligned;
 }
 
-optional<int32_t> GraphAlignedAlleleLikelihoodCalculator::score_realigned(
+optional<GraphAlignedAlleleLikelihoodCalculator::RealignedPlace>
+GraphAlignedAlleleLikelihoodCalculator::score_realigned(
     const Alignment& aln, const unordered_set<nid_t>& site_nodes, const CandidateAlleles& alleles,
     const EditAlignmentScorer& read_scorer, vector<double>& row,
     vector<double>* held) const {
@@ -3076,7 +3077,6 @@ optional<int32_t> GraphAlignedAlleleLikelihoodCalculator::score_realigned(
     };
     vector<Used> used;
     pair<size_t, size_t> covered = *own;
-    optional<int32_t> lowest;
     const string backwards_bases = reverse_complement(aln.sequence());
     for (size_t a = 0; a < alleles.realigned.size() && a < row.size(); ++a) {
         const shared_ptr<const RealignedReads>& reads = alleles.realigned[a];
@@ -3116,7 +3116,6 @@ optional<int32_t> GraphAlignedAlleleLikelihoodCalculator::score_realigned(
                                                                 length - on->first)
                                                     : *on;
         covered = {std::min(covered.first, mine.first), std::max(covered.second, mine.second)};
-        lowest = std::min(lowest.value_or(record.mapping_quality()), record.mapping_quality());
         used.push_back(Used{a, std::move(forward), backwards});
     }
     if (used.empty()) {
@@ -3147,7 +3146,14 @@ optional<int32_t> GraphAlignedAlleleLikelihoodCalculator::score_realigned(
             row[a] += beyond;
         }
     }
-    return lowest;
+    const double best = *std::ranges::max_element(row);
+    optional<int32_t> quality;
+    for (const Used& one : used) {
+        if (row[one.allele] == best) {
+            quality = std::max(quality.value_or(0), one.forward.mapping_quality());
+        }
+    }
+    return RealignedPlace{quality.value_or(aln.mapping_quality()), quality.has_value()};
 }
 
 double GraphAlignedAlleleLikelihoodCalculator::mismap_probability(const Alignment& aln) const {
@@ -3455,7 +3461,7 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
     const bool defer = sequences.aligned && anchor_evidence == nullptr;
     vector<Pending> pending;
 
-    visit_reads(ranges, [&](const SiteRead& read) {
+    auto score_read = [&](const SiteRead& read, bool below_floor) {
         Alignment flipped;
         const Alignment* scored_aln = orient_read(read, site_nodes, boundary_nodes, alleles,
                                                   read_steps, flipped, &own_steps);
@@ -3560,11 +3566,14 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
         if (bases_held) {
             bases_held->count(read_steps, held);
         }
-        const optional<int32_t> realigned_mapq =
+        const optional<RealignedPlace> realigned =
             site.alleles.realigned.empty()
                 ? std::nullopt
                 : score_realigned(*read.aln, site_nodes, site.alleles, read_scorer, row,
                                   bases_held ? &held : nullptr);
+        if (below_floor && !(realigned && realigned->on_alignment)) {
+            return;
+        }
         if (spans && params.span_loss_cap > 0.0) {
             // The read loses what its best allele's score between the bounds is below the score
             // of a read that an allele spells base for base there, up to the cap.
@@ -3584,18 +3593,17 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
         // A read scored by its alignments to new alleles keeps its row: its entries for alleles
         // with changes are its own record's, as for any other allele, not those of the sequence
         // alleles.
-        const bool final_row = realigned_mapq.has_value();
+        const bool final_row = realigned.has_value();
         optional<SpannedBases> spanned;
         if (!final_row && sequences.aligned && sequences.spanned_by(read_steps)) {
             spanned = spanned_bases(*scored_aln, read_steps, read_scorer);
         }
         const Alignment& aln = *read.aln;
         double mismap = mismap_probability(aln);
-        if (realigned_mapq) {
-            // The mapping quality is that of its alignments, which is the record's.
-            Alignment lower;
-            lower.set_mapping_quality(*realigned_mapq);
-            mismap = mismap_probability(lower);
+        if (realigned) {
+            Alignment placed;
+            placed.set_mapping_quality(realigned->mapping_quality);
+            mismap = mismap_probability(placed);
         }
         const Position* start =
             aln.path().mapping_size() > 0 ? &aln.path().mapping(0).position() : nullptr;
@@ -3620,7 +3628,13 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
             anchor_evidence->reads.push_back(
                 pins.anchor_read(read, graph, mismap, anchor_pin_counters));
         }
-    });
+    };
+    visit_reads(ranges, [&](const SiteRead& read) { score_read(read, false); });
+    if (std::ranges::any_of(site.alleles.realigned, [](const auto& reads) { return reads != nullptr; })) {
+        // A record can be too uncertain to count for want of the sequence in the graph that a new
+        // allele has. Its read counts where it fits that one best.
+        read_source.for_each_read_below_floor(ranges, [&](const SiteRead& read) { score_read(read, true); });
+    }
 
     // Align the pending reads, as tasks of the threads that are free, and add their rows.
     auto score_pending = [&](size_t i) {

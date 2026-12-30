@@ -88,13 +88,39 @@ void write_read(ostream& out, const string& name, const string& sequence, const 
  * number of threads, so the alignments do not depend on the runs.
  *
  * A read with more than one record is not aligned. A read has at most one alignment to an allele,
- * also where it fits two places there alike, and the alignment has the mapping quality of the
- * read's record, not giraffe's, which would depend on what else the allele holds. Alleles that are the same are aligned to once.
+ * also where it fits two places there alike, and the alignment has the mapping quality that
+ * `fit_quality` gives it, not that of the read's record or giraffe's. Alleles that are the same are
+ * aligned to once.
  *
  * @return The alignments, or an error, with no alignments, where a program fails.
  */
 Realigned realign_reads(const vector<string>& alleles, const vector<ReadRecord>& reads,
                         const RealignParams& params);
+
+/**
+ * Return the mapping quality of a read aligned to an allele, by how well it fits: that of the chance
+ * that a read of the allele has so many substitutions or more, in `aligned` bases of which its
+ * qualities have `expected_errors` wrong. That is a Poisson count of errors and an exponential share
+ * of differences, of mean `ALLELE_DIVERGENCE`, between the read's sequence and the allele. giraffe
+ * limits its mapping qualities in the same way.
+ *
+ * It says whether the read is of the allele, and not which copy in it a read that fits two is of.
+ */
+double fit_quality(size_t substitutions, double expected_errors, size_t aligned);
+
+/// Return the same of `read`, an alignment to a graph of an allele of `length` bases like that of
+/// `RealignedReads`: 0 where it aligns less than `LEAST_PLACED` of its bases, but for those past either
+/// end of the allele. Of a read without qualities nothing can be said but that.
+int32_t fit_quality(const Alignment& read, size_t length);
+
+/// The mean share of bases at which an allele differs from the sample. Assembled alleles of PAW70337 and
+/// E821 have 1e-5 to 1e-4 against HG002. From half to twice as much changes little.
+constexpr double ALLELE_DIVERGENCE = 1e-4;
+/// How many reads are of sequence that no allele has.
+constexpr double FOREIGN_READ = 1e-7;
+constexpr double MOST_FIT_QUALITY = 60.0;
+/// The least share of a read's bases that is to be aligned for the read to be placed.
+constexpr double LEAST_PLACED = 0.5;
 
 /// What the reads of a site say of a pair of alleles, one for each strand (`pair_fit`).
 struct PairFit {

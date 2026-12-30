@@ -11,6 +11,7 @@
 
 #include <vg/io/stream.hpp>
 
+#include "../src/statistics.hpp"
 #include "../src/utility.hpp"
 #include "external_program.hpp"
 
@@ -43,6 +44,82 @@ static bool write_reads(const string& path, const vector<ReadRecord>& reads,
     }
     out.close();
     return !out.fail();
+}
+
+/// Call `each` with each stretch of a read that its alignment puts on an allele, in the order of the
+/// alignment: where the stretch starts on the read and, forwards, on the allele of `length` bases,
+/// its bases on each, and the edit.
+static void for_each_edit(const Alignment& read, size_t length,
+                          const function<void(size_t, size_t, bool, const Edit&)>& each) {
+    size_t on_read = 0;
+    for (const Mapping& mapping : read.path().mapping()) {
+        const Position& position = mapping.position();
+        const size_t begins = (size_t)(position.node_id() - 1) * RealignedReads::node_length;
+        const size_t ends = std::min(begins + RealignedReads::node_length, length);
+        size_t offset = position.offset();
+        for (const Edit& edit : mapping.edit()) {
+            const size_t from = edit.from_length();
+            each(on_read, position.is_reverse() ? ends - offset - from : begins + offset,
+                 position.is_reverse(), edit);
+            offset += from;
+            on_read += edit.to_length();
+        }
+    }
+}
+
+double fit_quality(size_t substitutions, double expected_errors, size_t aligned) {
+    // Poisson counts whose mean is exponential are geometric: this is the chance of each further
+    // substitution that is a difference of the sequence.
+    const double differences = ALLELE_DIVERGENCE * (double)aligned;
+    const double next = differences / (1.0 + differences);
+    // Go through the numbers of errors that leave some to be differences.
+    double fewer = 0.0, rest = 0.0;
+    for (size_t errors = 0; errors < substitutions; ++errors) {
+        const double probability = expected_errors > 0.0
+                                       ? std::exp(poisson_prob_ln((int)errors, expected_errors))
+                                       : errors == 0 ? 1.0 : 0.0;
+        fewer += probability;
+        rest = (rest + probability) * next;
+    }
+    const double as_many = std::max(0.0, 1.0 - fewer) + rest;
+    return std::min(MOST_FIT_QUALITY, 10.0 * std::log10(1.0 + as_many / FOREIGN_READ));
+}
+
+int32_t fit_quality(const Alignment& read, size_t length) {
+    const string& bases = read.sequence();
+    const string& quality = read.quality();
+    size_t substitutions = 0, aligned = 0, first = bases.size(), last = 0;
+    double expected_errors = 0.0;
+    // Where the first and the last aligned base are on the allele, as the read goes along it.
+    size_t from = 0, to = 0;
+    for_each_edit(read, length, [&](size_t on_read, size_t at, bool reverse, const Edit& edit) {
+        if (edit.from_length() == 0 || edit.from_length() != edit.to_length()) {
+            return;
+        }
+        const auto count = (size_t)edit.to_length();
+        const size_t start = reverse ? length - at - count : at;
+        from = aligned == 0 ? start : from;
+        to = start + count;
+        first = std::min(first, on_read);
+        last = on_read + count;
+        aligned += count;
+        substitutions += edit.sequence().size();
+        for (size_t i = on_read; i < on_read + count && i < quality.size(); ++i) {
+            expected_errors += phred_to_prob((uint8_t)quality[i]);
+        }
+    });
+    if (aligned == 0) {
+        return 0;
+    }
+    // What it has past either end of the allele has nothing to align to.
+    const size_t beyond = first - std::min(first, from)
+                          + (bases.size() - last) - std::min(bases.size() - last, length - to);
+    if ((double)aligned < LEAST_PLACED * (double)(bases.size() - beyond)) {
+        return 0;
+    }
+    return quality.size() != bases.size()
+               ? (int32_t)MOST_FIT_QUALITY
+               : (int32_t)std::lround(fit_quality(substitutions, expected_errors, aligned));
 }
 
 /// How many runs of giraffe an allele's reads are split into, for each run that can go at once.
@@ -162,17 +239,18 @@ Realigned realign_reads(const vector<string>& alleles, const vector<ReadRecord>&
             target.aligned.resize(order.size());
         }
     }
-    // An alignment is packed as it is read, under the read's name and the record's mapping
-    // quality, as the alignments of all of a large site's reads to each allele take many times the
-    // reads. giraffe's mapping quality is low where the allele holds the read's sequence twice,
-    // which says nothing of whether the read is from another locus.
+    // An alignment is packed as it is read, under the read's name, as the alignments of all of a
+    // large site's reads to each allele take many times the reads. Its mapping quality is that of
+    // its fit. The record's is about the graph, which may lack what the allele has, and giraffe's is
+    // low where the allele holds the read's sequence twice. Neither says whether the read is from
+    // another locus.
     auto keep = [&](Target& target, size_t k, Alignment& alignment) {
         if (target.aligned[k]) {
             return;
         }
         const ReadRecord& read = reads[order[k]];
         alignment.set_name(read.name);
-        alignment.set_mapping_quality(read.mapping_quality);
+        alignment.set_mapping_quality(fit_quality(alignment, alleles[target.allele].size()));
         target.aligned[k].emplace(std::move(alignment), read.bases);
     };
     // Each allele's graph and indexes are built at once, each on threads of its own: an allele of
@@ -310,27 +388,6 @@ bool better_pair(const PairFit& other, const PairFit& pair) {
            && ((pair.unexplained > MOST_UNEXPLAINED && 2 * other.unexplained <= pair.unexplained)
                || (pair.unspanned > 0 && 2 * other.unspanned <= pair.unspanned))
            && (double)(pair.score - other.score) <= margin;
-}
-
-/// Call `each` with each stretch of a read that its alignment puts on an allele, in the order of the
-/// alignment: where the stretch starts on the read and, forwards, on the allele of `length` bases,
-/// its bases on each, and the edit.
-static void for_each_edit(const Alignment& read, size_t length,
-                          const function<void(size_t, size_t, bool, const Edit&)>& each) {
-    size_t on_read = 0;
-    for (const Mapping& mapping : read.path().mapping()) {
-        const Position& position = mapping.position();
-        const size_t begins = (size_t)(position.node_id() - 1) * RealignedReads::node_length;
-        const size_t ends = std::min(begins + RealignedReads::node_length, length);
-        size_t offset = position.offset();
-        for (const Edit& edit : mapping.edit()) {
-            const size_t from = edit.from_length();
-            each(on_read, position.is_reverse() ? ends - offset - from : begins + offset,
-                 position.is_reverse(), edit);
-            offset += from;
-            on_read += edit.to_length();
-        }
-    }
 }
 
 /// Return the bases of an allele of `length` bases from the first to the last of those of `read`

@@ -2985,7 +2985,7 @@ vector<ReadRecord> records_near(const SiteReadSource& source, const unordered_se
     near.insert(on_site.begin(), on_site.end());
     vector<ReadRecord> records;
     unordered_set<string> on_site_reads;
-    source.for_each_read_uncounted(id_ranges(near), [&](const SiteRead& read) {
+    auto take = [&](const SiteRead& read) {
         const Alignment& aln = *read.aln;
         for (const Mapping& mapping : aln.path().mapping()) {
             if (on_site.contains(mapping.position().node_id())) {
@@ -2994,7 +2994,10 @@ vector<ReadRecord> records_near(const SiteReadSource& source, const unordered_se
             }
         }
         records.emplace_back(aln);
-    });
+    };
+    source.for_each_read_uncounted(id_ranges(near), take);
+    // How well a read fits an allele says whether it counts there, whatever its record says.
+    source.for_each_read_below_floor(id_ranges(near), take);
     std::erase_if(records, [&](const ReadRecord& read) {
         return !on_site_reads.contains(read.name);
     });
