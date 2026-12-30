@@ -3088,10 +3088,9 @@ void AssemblyProposer::prepare(const Parts& parts, const vector<StagedSite*>& si
         kept->second.sequence = aln.sequence();
         kept->second.quality = aln.quality();
     };
-    parts.read_source->for_each_read_uncounted(
-        ranges, [&](const SiteRead& read) { take(read, taken, true); });
-    parts.read_source->for_each_read_below_floor(
-        ranges, [&](const SiteRead& read) { take(read, below_floor, false); });
+    for_each_unit_read(*parts.read_source, ranges, [&](const SiteRead& read, bool passes) {
+        take(read, passes ? taken : below_floor, passes);
+    });
     // A read below the floor is taken where no record of it passes.
     size_t added = 0;
     for (auto& [read_name, read] : below_floor) {
@@ -3304,25 +3303,49 @@ ReadAssembler::Contigs AssemblyProposer::assemble(const Assembly& assembly, cons
         assembly_genome_size(assembly.bases, coverage, assembly.copies), stop);
 }
 
+void for_each_unit_read(const SiteReadSource& source, const vector<pair<nid_t, nid_t>>& ranges,
+                        const function<void(const SiteRead&, bool)>& visit) {
+    source.for_each_read_uncounted(ranges, [&](const SiteRead& read) { visit(read, true); });
+    source.for_each_read_below_floor(ranges, [&](const SiteRead& read) { visit(read, false); });
+}
+
 vector<ReadRecord> records_near(const SiteReadSource& source, const unordered_set<nid_t>& on_site,
                                unordered_set<nid_t> near) {
     // A read can lie on nodes of the site that no strand's walk takes: it is scored there too.
     near.insert(on_site.begin(), on_site.end());
-    vector<ReadRecord> records;
-    unordered_set<string> on_site_reads;
-    source.for_each_read_uncounted(id_ranges(near), [&](const SiteRead& read) {
-        const Alignment& aln = *read.aln;
-        for (const Mapping& mapping : aln.path().mapping()) {
-            if (on_site.contains(mapping.position().node_id())) {
-                on_site_reads.insert(aln.name());
-                break;
+    const vector<pair<nid_t, nid_t>> ranges = id_ranges(near);
+    auto of_site = [&](const function<void(const function<void(const SiteRead&)>&)>& fetch) {
+        vector<ReadRecord> records;
+        unordered_set<string> on_site_reads;
+        fetch([&](const SiteRead& read) {
+            const Alignment& aln = *read.aln;
+            for (const Mapping& mapping : aln.path().mapping()) {
+                if (on_site.contains(mapping.position().node_id())) {
+                    on_site_reads.insert(aln.name());
+                    break;
+                }
             }
+            records.emplace_back(aln);
+        });
+        std::erase_if(records, [&](const ReadRecord& read) {
+            return !on_site_reads.contains(read.name);
+        });
+        return records;
+    };
+    vector<ReadRecord> records = of_site([&](const function<void(const SiteRead&)>& visit) {
+        source.for_each_read_uncounted(ranges, visit);
+    });
+    unordered_set<string> passing;
+    for (const ReadRecord& read : records) {
+        passing.insert(read.name);
+    }
+    for (ReadRecord& read : of_site([&](const function<void(const SiteRead&)>& visit) {
+             source.for_each_read_below_floor(ranges, visit);
+         })) {
+        if (!passing.contains(read.name)) {
+            records.push_back(std::move(read));
         }
-        records.emplace_back(aln);
-    });
-    std::erase_if(records, [&](const ReadRecord& read) {
-        return !on_site_reads.contains(read.name);
-    });
+    }
     return records;
 }
 

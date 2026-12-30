@@ -688,8 +688,16 @@ map<string, ContigUse> contig_uses(const ScaffoldResult& result,
 /// that takes fewer of its bases, the later one on a tie.
 vector<vector<string>> contigs_given_elsewhere(const vector<map<string, ContigUse>>& uses);
 
+/// Visit each read that a unit with nodes in `ranges` is assembled from, with whether it passes the
+/// mapping quality floor: those that do, and then those that do not. A unit's own reads are of both.
+void for_each_unit_read(const SiteReadSource& source, const vector<pair<nid_t, nid_t>>& ranges,
+                        const function<void(const SiteRead&, bool)>& visit);
+
 /// Return the records of `source` on the nodes `on_site` or `near` of each read that has a record
-/// on the nodes `on_site`, those of a site the reads are scored at.
+/// on the nodes `on_site`, those of a site the reads are scored at. Then the records that the mapping
+/// quality floor drops, of each read that has one on the nodes `on_site` and none that passes there: a
+/// unit is assembled from these too. They say whether its alleles are right, and are not scored for the
+/// genotype, for which the reads are those that the source gives.
 vector<ReadRecord> records_near(const SiteReadSource& source, const unordered_set<nid_t>& on_site,
                                unordered_set<nid_t> near);
 

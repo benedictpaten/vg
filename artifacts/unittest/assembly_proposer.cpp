@@ -1271,12 +1271,18 @@ TEST_CASE("By the flank partition each stretch of a contig serves the one site o
 TEST_CASE("The reads realigned at a site are all those with a record on its nodes",
           "[assembly_proposer]") {
     // The site has the nodes 2 and 3, of which the strands' walks take 2 only. Node 1 is near it.
-    InMemorySiteReadSource source;
-    auto add = [&](const string& name, const vector<nid_t>& nodes) {
+    struct WithFloor : InMemorySiteReadSource {
+        InMemorySiteReadSource below;
+        void for_each_read_below_floor(const vector<pair<nid_t, nid_t>>& ranges,
+                                       const function<void(const SiteRead&)>& iteratee) const override {
+            below.for_each_read(ranges, iteratee);
+        }
+    } source;
+    auto add = [&](const string& name, const vector<nid_t>& nodes, bool below = false) {
         Alignment aln;
         aln.set_name(name);
         aln.set_sequence(string(nodes.size() * 10, 'A'));
-        aln.set_mapping_quality(60);
+        aln.set_mapping_quality(below ? 0 : 60);
         for (const nid_t node : nodes) {
             Mapping* mapping = aln.mutable_path()->add_mapping();
             mapping->mutable_position()->set_node_id(node);
@@ -1284,7 +1290,7 @@ TEST_CASE("The reads realigned at a site are all those with a record on its node
             edit->set_from_length(10);
             edit->set_to_length(10);
         }
-        source.add(aln);
+        (below ? source.below : source).add(aln);
     };
     add("on_walk", {1, 2});
     add("off_walk", {3});
@@ -1297,6 +1303,26 @@ TEST_CASE("The reads realigned at a site are all those with a record on its node
         names.insert(record.name);
     }
     REQUIRE(names == multiset<string>{"off_walk", "on_walk", "split", "split"});
+    // The reads below the floor are too, but where the read has a record there that passes.
+    add("low", {2}, true);
+    add("low_near_only", {1}, true);
+    add("on_walk", {3}, true);
+    add("near_only", {2}, true);
+    multiset<pair<string, int32_t>> all;
+    for (const ReadRecord& record : records_near(source, {2, 3}, {1, 2})) {
+        all.emplace(record.name, record.mapping_quality);
+    }
+    REQUIRE(all == multiset<pair<string, int32_t>>{{"low", 0}, {"near_only", 0}, {"off_walk", 60}, {"on_walk", 60},
+                                                   {"split", 60}, {"split", 60}});
+    // A unit's own reads are of both, so that a unitig that only reads below the floor make is its own.
+    unordered_set<string> own;
+    map<string, bool> passes;
+    for_each_unit_read(source, {{2, 2}}, [&](const SiteRead& read, bool passing) {
+        own.insert(read.aln->name());
+        passes[read.aln->name()] = passing;
+    });
+    REQUIRE(passes == map<string, bool>{{"low", false}, {"near_only", false}, {"on_walk", true}});
+    REQUIRE(own_shares({{"low", "near_only"}, {"low", "elsewhere"}, {"on_walk"}}, own) == vector<double>{1.0, 0.5, 1.0});
 }
 
 TEST_CASE("Units are pooled where their reads' secondary records link them both ways, near each other",

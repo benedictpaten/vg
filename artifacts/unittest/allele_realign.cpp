@@ -358,6 +358,24 @@ TEST_CASE("Reads speak against a pair of alleles that lacks one strand's", "[all
     REQUIRE(fit(strands, 2'000, 26'000, "").unspanned == 0);
     REQUIRE(fit(strands, 2'000, 27'000, "").unspanned == 2 * 1'000);
     REQUIRE(fit(strands, 2'000, 40'000, "").unspanned == 2 * 12'000);
+    // A read of no mapping quality runs through bases, where no other does, as well as one of any.
+    for (const bool low : {false, true}) {
+        array<RealignedReads, 2> reads;
+        for (int a = 0; a < 2; ++a) {
+            reads[a].length = strands[a].size();
+            reads[a].site_from = 2'000;
+            reads[a].site_to = 27'000;
+            for (size_t k = 0; k < (low ? 22 : 20); ++k) {
+                const size_t at = (k / 2) * 2'000;
+                Alignment read = aligned(strands[a], strands[k % 2].substr(at, 10'000), at, k % 4 < 2);
+                read.set_mapping_quality(k < 20 ? 60 : 0);
+                reads[a].by_read.emplace(std::to_string(k), read);
+            }
+        }
+        const PairFit covered = pair_fit({&reads[0], &reads[1]}, [](const string&) { return true; });
+        REQUIRE(covered.unspanned == (low ? 0 : 2 * 1'000));
+        REQUIRE(covered.flawed() == !low);
+    }
     // A read runs through bases whether its record is mostly on the site or not.
     REQUIRE(fit(strands, 12'000, 13'000, "0.").unspanned == 0);
     // Reads link the site's ends where differences are never further apart than a read is long.
