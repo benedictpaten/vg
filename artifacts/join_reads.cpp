@@ -22,8 +22,9 @@ constexpr size_t K = 31;
 constexpr size_t BESIDE = 200'000;
 
 /// A read is on a sequence where it has two of its own places over 31 bases apart, as far from each other
-/// on the read as there. It is then known not to be on the next one where it passes this many of that
-/// one's own places, over 31 bases apart, without any of them.
+/// on the read as there, or one, where it does not go on past this many of them. It is then known not to
+/// be on the next one where it passes this many of that one's own places, over 31 bases apart, without
+/// being on it.
 constexpr size_t PLACES_PASSED = 5;
 
 /// The bases of reads that are looked through at once.
@@ -176,6 +177,22 @@ vector<OverlapReads> reads_across(const vector<pair<string, string>>& sequences,
             int64_t at;
         };
         map<pair<size_t, bool>, array<vector<Hit>, 2>> hits;
+        // The one nearest to the overlap of the places on one side of it that have another as far from
+        // them on the read as there, which says that the read is on that sequence. One 31-mer alone may
+        // be of an error in a read of another copy, or of the other strand.
+        auto nearest = [](vector<Hit>& on_side, int side) {
+            std::ranges::sort(on_side, {}, [&](const Hit& hit) {
+                return side == 0 ? pair(-hit.on_read, -hit.at) : pair(hit.on_read, hit.at);
+            });
+            const auto found = std::ranges::find_if(on_side, [&](const Hit& hit) {
+                return std::ranges::any_of(on_side, [&](const Hit& other) {
+                    const int64_t apart = side == 0 ? hit.at - other.at : other.at - hit.at;
+                    return apart > (int64_t)K
+                           && as_far(side == 0 ? hit.on_read - other.on_read : other.on_read - hit.on_read, apart);
+                });
+            });
+            return found == on_side.end() ? optional<Hit>() : optional<Hit>(*found);
+        };
         const auto length = (int64_t)read.size();
         for_each_code(read, [&](size_t at, uint64_t code, bool forward) {
             const auto entry = places.find(code);
@@ -198,28 +215,38 @@ vector<OverlapReads> reads_across(const vector<pair<string, string>>& sequences,
             vector<Leaving> away;
             for (; entry != hits.end() && entry->first.first == i; ++entry) {
                 const bool along = entry->first.second;
-                auto& [before, after] = entry->second;
-                auto on_read = [](const Hit& hit) { return pair(hit.on_read, hit.at); };
-                std::ranges::sort(before, {}, on_read);
-                std::ranges::sort(after, {}, on_read);
-                if (!before.empty() && !after.empty()) {
-                    goes_across = goes_across || as_far(after.front().on_read - before.back().on_read,
-                                                        after.front().at - before.back().at);
+                // Whether the read goes on past enough of a side's own places to know that it is not on
+                // it, where it has at most one of them.
+                auto passes = [&](int side, const Hit& from) {
+                    const int64_t need = std::abs(*end.passed[side] - from.at);
+                    return (side == 0 ? from.on_read : length - from.on_read) >= need + need / 20 + 100 + 500;
+                };
+                array<optional<Hit>, 2> on;
+                array<bool, 2> sure{false, false};
+                for (int side = 0; side < 2; ++side) {
+                    vector<Hit>& all = entry->second[side];
+                    on[side] = nearest(all, side);
+                    sure[side] = on[side].has_value();
+                    if (!sure[side] && !all.empty() && !passes(side, all.front())) {
+                        on[side] = all.front();
+                    }
+                }
+                if (on[0] && on[1] && as_far(on[1]->on_read - on[0]->on_read, on[1]->at - on[0]->at)) {
+                    goes_across = true;
                     continue;
                 }
-                const int side = before.empty() ? 1 : 0;
-                const Hit& last = side == 0 ? before.back() : after.front();
-                // One 31-mer alone may be of an error in a read of another copy, or of the other strand.
-                if (std::ranges::none_of(side == 0 ? before : after, [&](const Hit& hit) {
-                        const int64_t apart = side == 0 ? last.at - hit.at : hit.at - last.at;
-                        return apart > (int64_t)K
-                               && as_far(side == 0 ? last.on_read - hit.on_read : hit.on_read - last.on_read, apart);
-                    })) {
+                if (sure[0] && sure[1]) {
+                    // It is on both, and what is between them is not the overlap.
+                    away.push_back({.overlap = i, .side = 0});
+                    away.push_back({.overlap = i, .side = 1});
                     continue;
                 }
-                const int64_t need = std::abs(*end.passed[1 - side] - last.at);
-                const int64_t rest = side == 0 ? length - last.on_read : last.on_read;
-                if (rest < need + need / 20 + 100 + 500) {
+                if (!sure[0] && !sure[1]) {
+                    continue;
+                }
+                const int side = sure[0] ? 0 : 1;
+                const Hit& last = *on[side];
+                if (!passes(1 - side, last)) {
                     continue;
                 }
                 // What it has beyond where the sequence it is on ends.
