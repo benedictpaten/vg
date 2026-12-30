@@ -4976,6 +4976,7 @@ vector<shared_ptr<RealignedReads>> AssemblyProposer::realigned_to(
         reads->site_to = window.before.size() + allele.size() + window.end_bound;
         targets.push_back(window.before + allele + window.after);
         reads->length = targets.back().size();
+        reads->by_fit = options.fit_quality;
         realigned.push_back(std::move(reads));
     }
     // The runs of giraffe are handed to `run_tasks`, which gives each its threads.
@@ -4985,7 +4986,8 @@ vector<shared_ptr<RealignedReads>> AssemblyProposer::realigned_to(
                          .runs_at_once = run_tasks.at_once,
                          .run_tasks = run_tasks.run,
                          .max_chain_predecessors = options.chain_predecessors,
-                         .preset = options.hifi ? "hifi" : "r10"};
+                         .preset = options.hifi ? "hifi" : "r10",
+                         .by_fit = options.fit_quality};
     Realigned aligned = realign_reads(targets, region, params);
     if (!aligned.error.empty()) {
         return {};
