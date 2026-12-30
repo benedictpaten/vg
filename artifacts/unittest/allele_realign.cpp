@@ -80,6 +80,37 @@ TEST_CASE("A read with more than one record is not aligned", "[.][allele_realign
     REQUIRE(aligned.at("low").mapping_quality() == 5);
 }
 
+TEST_CASE("A read that fits two copies in an allele has one alignment, of its record's mapping quality",
+          "[.][allele_realign_vg]") {
+    const char* vg = std::getenv("VG_REALIGN_VG");
+    if (vg == nullptr) {
+        SUCCEED("VG_REALIGN_VG is not set");
+        return;
+    }
+    std::mt19937 generator(13);
+    auto random_bases = [&](size_t length) {
+        string bases;
+        for (size_t i = 0; i < length; ++i) {
+            bases += "ACGT"[generator() % 4];
+        }
+        return bases;
+    };
+    const string copy = random_bases(8000);
+    const string allele = random_bases(5000) + copy + random_bases(5000) + copy + random_bases(5000);
+    Alignment read;
+    read.set_name("inside");
+    read.set_sequence(copy.substr(2000, 4000));
+    read.set_mapping_quality(60);
+    const string preset = GENERATE("r10", "hifi");
+    const Realigned realigned =
+        realign_reads({allele}, {ReadRecord(read)}, RealignParams{.vg = vg, .preset = preset});
+    REQUIRE(realigned.error.empty());
+    REQUIRE(realigned.by_allele.at(0).size() == 1);
+    const Alignment aligned = realigned.by_allele.at(0).begin()->second.unpack();
+    REQUIRE(aligned.score() > 0);
+    REQUIRE(aligned.mapping_quality() == 60);
+}
+
 TEST_CASE("Reads aligned in runs of a few, in any order, are aligned as in one run",
           "[.][allele_realign_vg]") {
     const char* vg = std::getenv("VG_REALIGN_VG");

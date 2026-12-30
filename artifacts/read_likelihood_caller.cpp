@@ -457,6 +457,7 @@ vector<int> ReadLikelihoodSnarlCaller::call_at_ploidy(const AlleleReadLikelihood
         return vector<int>();
     }
     for (const auto& [genotype, ll] : scored) {
+        crash_unless(is_ln_likelihood(ll));
         info.genotype_lls[genotype] = ll;
     }
     const GenotypeRanking ranking =

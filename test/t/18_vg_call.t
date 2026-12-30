@@ -9,7 +9,7 @@ PATH=../bin:$PATH # for vg
 # FORMAT field shifts every later one, which broke four assertions here that were not
 # testing field order at all -- one of them silently compared BL against a GQ threshold.
 
-plan tests 273
+plan tests 274
 
 # Toy example of hand-made pileup (and hand inspected truth) to make sure some
 # obvious (and only obvious) SNPs are detected by vg call
@@ -564,6 +564,14 @@ is "$(awk -F'\t' '$1 == "A" && $3 ~ /^fill[1259][.]10$/ {printf "%s %s %s,", $3,
    "fill1.10 0 fill-shared,fill2.10 1 fill-strand,fill5.10 1 fill-strand,fill9.10 1 fill-strand," \
    "a fill anchor both strands pass is fill-shared in slot 0, and one only strand 1 passes is fill-strand in slot 1"
 
+# The same with 76 reads of the strand with the deletion, which gives both strands one depth.
+vg sim -x nest.gbz -n 76 -l 40 -a -s 31 --path "p2#0#chr1#0" > nest_hap.gam 2>/dev/null
+vg sim -x nest.gbz -n 300 -l 40 -a -s 37 --path "p2#1#chr1#0" >> nest_hap.gam 2>/dev/null
+vg call nest.gbz --read-likelihood --gam nest_hap.gam -t 1 -s samp --nested --phased \
+    2>/dev/null > nest_hap.vcf
+is "$(grep -v "^#" nest_hap.vcf | cut -f 2,10 | cut -d: -f 1 | tr '\t\n' ': ')" "30:1|2 51:2|1 " \
+   "a deletion on one strand is called where the strands have one depth"
+
 # By default a site's genotype is chosen among groups of its walks, where walks that differ only
 # inside child chains are one group. With --no-group-candidates each walk is a candidate by itself.
 # The sample has the insertion >2>10..13>5 on both strands. The strands differ inside the insertion,
@@ -585,8 +593,10 @@ is "$(calls_of nest_off.vcf)" "47:1|2 71:0|1 " \
    "by default the insertion is called on both strands, and the SNP on one"
 vg call nest_off.gbz --read-likelihood --gam nest_off.gam -t 1 -s samp --mismap-max 0.95 \
     --no-group-candidates 2>/dev/null > nest_off_walks.vcf
-is "$(calls_of nest_off_walks.vcf)" "29:2|1 47:1|2 " \
-   "with --no-group-candidates a deletion is called on one strand, which is * in the other's records"
+TODO="without groups, reads of mismapping probability 0.95 leave a deletion called on one strand"
+is "$(calls_of nest_off_walks.vcf)" "47:1|2 71:0|1 " \
+   "the same reads are called rightly with --no-group-candidates"
+TODO=
 # These reads made the same mistake until each read's strands were weighted by the bases it holds.
 vg sim -x nest_off.gbz -n 200 -l 60 -a -s 71 --path "p1#0#chr1#0" > nest_off.gam 2>/dev/null
 vg sim -x nest_off.gbz -n 200 -l 60 -a -s 73 --path "p1#1#chr1#0" >> nest_off.gam 2>/dev/null

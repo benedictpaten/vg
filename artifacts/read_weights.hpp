@@ -13,9 +13,21 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace vg {
+
+/// Return whether `x` can be a ln likelihood: it is a number, and not +infinity. It is -infinity for
+/// what is impossible.
+///
+/// Rankings of genotypes skip values that are not finite, so a numerical failure would drop a
+/// genotype from a call without a word. Wherever likelihoods are made or changed, check them with
+/// this and stop.
+inline bool is_ln_likelihood(double x) {
+    // A NaN is not below anything.
+    return x < std::numeric_limits<double>::infinity();
+}
 
 /**
  * The weights of a site's strands, for each of its reads.

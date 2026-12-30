@@ -162,16 +162,17 @@ Realigned realign_reads(const vector<string>& alleles, const vector<ReadRecord>&
             target.aligned.resize(order.size());
         }
     }
-    // An alignment is packed as it is read, under the read's name and the lower of the two mapping
-    // qualities, as the alignments of all of a large site's reads to each allele take many times the
-    // reads.
+    // An alignment is packed as it is read, under the read's name and the record's mapping
+    // quality, as the alignments of all of a large site's reads to each allele take many times the
+    // reads. giraffe's mapping quality is low where the allele holds the read's sequence twice,
+    // which says nothing of whether the read is from another locus.
     auto keep = [&](Target& target, size_t k, Alignment& alignment) {
         if (target.aligned[k]) {
             return;
         }
         const ReadRecord& read = reads[order[k]];
         alignment.set_name(read.name);
-        alignment.set_mapping_quality(std::min(alignment.mapping_quality(), read.mapping_quality));
+        alignment.set_mapping_quality(read.mapping_quality);
         target.aligned[k].emplace(std::move(alignment), read.bases);
     };
     // Each allele's graph and indexes are built at once, each on threads of its own: an allele of

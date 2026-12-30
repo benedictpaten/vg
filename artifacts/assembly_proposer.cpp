@@ -4139,7 +4139,7 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
         const auto start = std::chrono::steady_clock::now();
         PoolPaths found;
         try {
-            found = trace_units(graph, named, guides, align);
+            found = trace_units(graph, named, guides, align, {.telomere = options.telomere});
         } catch (const std::runtime_error& error) {
             found.declined = error.what();
         }
@@ -4240,7 +4240,7 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
                 guides = std::move(grown->guides);
                 moves = grown->moves;
             }
-            paths = trace_unit(graph, named, guides, align);
+            paths = trace_unit(graph, named, guides, align, {.telomere = options.telomere});
         } catch (const std::runtime_error& error) {
             report << "[vg call] assembly unit " << unit.name << ": " << error.what() << endl;
             paths.declined = "not_aligned";
@@ -4281,6 +4281,16 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
     }
     if (taken && (paths.left_out[0] > 0 || paths.left_out[1] > 0)) {
         detail << ";left-out=" << paths.left_out[0] << ',' << paths.left_out[1];
+    }
+    for (size_t k = 0; k < paths.bare_ends.size(); ++k) {
+        // The strand, the end of the chromosome, and how far on the nearest telomere is.
+        const UnitPaths::BareEnd& end = paths.bare_ends[k];
+        detail << (k == 0 ? ";no-telomere=" : ",") << end.strand << (end.side == 0 ? ":start:" : ":end:");
+        if (end.to_telomere) {
+            detail << *end.to_telomere;
+        } else {
+            detail << (end.telomeres == 0 ? "none" : "apart");
+        }
     }
     report << "[vg call] assembly: contig graph at " << label << (unit.repeat ? " (repeat unit)" : "")
            << ' ' << detail.str() << ";runs=" << lengths.same << ',' << lengths.taken << ','
