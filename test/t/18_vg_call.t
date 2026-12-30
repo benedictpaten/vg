@@ -9,7 +9,7 @@ PATH=../bin:$PATH # for vg
 # FORMAT field shifts every later one, which broke four assertions here that were not
 # testing field order at all -- one of them silently compared BL against a GQ threshold.
 
-plan tests 277
+plan tests 278
 
 # Toy example of hand-made pileup (and hand inspected truth) to make sure some
 # obvious (and only obvious) SNPs are detected by vg call
@@ -1572,8 +1572,8 @@ BEGIN {
   is "$(grep -c 'agree on what neither path.s allele has at 0 places in 50000 bases, 0 bases no read runs through or filled in' asm.err)" "1" \
      "and the reads say nothing against the alleles"
   vg call asm.gbz --read-likelihood --phased --gam asm.gam --preset hifi --read-consensus \
-      --assemble-alleles -s samp -t 4 --fasta-out asm.again.fa > asm.again.vcf 2>/dev/null
-  is "$(cat asm.vcf asm.fa | cksum)" "$(cat asm.again.vcf asm.again.fa | cksum)" "and calling again gives the same"
+      --assemble-alleles -s samp -t 1 --fasta-out asm.again.fa > asm.again.vcf 2>/dev/null
+  is "$(cat asm.vcf asm.fa | cksum)" "$(cat asm.again.vcf asm.again.fa | cksum)" "and calling again on one thread gives the same"
   rm -f asm.gfa asm.reads.fa asm.gbz asm.dist asm.longread.withzip.min asm.longread.zipcodes asm.gam \
       asm.vcf asm.err asm.fa asm.again.vcf asm.again.fa
   # Two chromosomes, each with two bubbles of 20 kb close together, which are one unit. A tenth of the reads
@@ -1632,12 +1632,41 @@ BEGIN {
   pool_call --assemble-pool-near > pool.near.vcf 2> pool.near.err
   is "$(grep -c 'not pooled, not on one reference path' pool.near.err) $(cksum < pool.vcf)" "1 $(cksum < pool.near.vcf)" \
      "and calls the same alleles as from an assembly of each"
-  pool_call --assemble-no-read-joins 2>&1 > /dev/null | grep -c 'paths of 2 units together, .* joins by reads off; ' > pool.out
-  is "$(cat pool.out)" "1" "and a pool's paths are given its reads for joins unless they are turned off"
+  # An assembler that leaves each unitig in two that overlap by 6 kb, with no link between them.
+  mkdir -p pool.bin
+  cat > pool.bin/hifiasm <<EOF
+#!/bin/sh
+"$(command -v hifiasm)" "\$@" || exit 1
+[ -f asm.bp.p_utg.gfa ] || exit 0
+awk -F '\t' -v OFS='\t' '
+  \$1 == "S" { s = \$3; u = \$2; half = int(length(s) / 2)
+             \$2 = u "x"; \$3 = substr(s, 1, half + 3000); \$4 = "LN:i:" length(\$3); print
+             \$2 = u "y"; \$3 = substr(s, half - 2999); \$4 = "LN:i:" length(\$3); print; next }
+  \$1 == "A" { u = \$2; \$2 = u "x"; print; \$2 = u "y"; print; next }
+  \$1 != "L"' asm.bp.p_utg.gfa > cut.gfa && mv cut.gfa asm.bp.p_utg.gfa
+EOF
+  chmod +x pool.bin/hifiasm
+  PATH=$PWD/pool.bin:$PATH pool_call 2> pool.err > /dev/null
+  PATH=$PWD/pool.bin:$PATH pool_call --assemble-no-read-joins 2> pool.near.err > /dev/null
+  is "$(grep -c ': overlap .* bases, .*: taken' pool.err) $(grep -c ': overlap .* bases, ' pool.near.err)" "4 0" \
+     "and joins unitigs that overlap without a link where its reads run across, unless told not to"
+  # An aligner that fails the first three times, so that the units of the pool are each traced alone.
+  cat > pool.bin/minimap2 <<EOF
+#!/bin/sh
+echo run >> "$PWD/pool.runs"
+[ "\$(wc -l < "$PWD/pool.runs")" -gt 3 ] || exit 1
+exec "$(command -v minimap2)" "\$@"
+EOF
+  chmod +x pool.bin/minimap2
+  PATH=$PWD/pool.bin:$PATH pool_call 2> pool.err > /dev/null
+  is "$(grep -c 'paths of 2 units together, .*: minimap2: ' pool.err) $(grep -c ': overlap .* bases, .*: taken' pool.err) $(grep -c 'cannot read' pool.err) $(grep -c 'result=taken' pool.err)" "1 8 0 2" \
+     "and each unit of a pool traced alone has the pool's reads for that"
   pool_call -p GRCh#0#chr1 2>&1 > /dev/null | grep -c 'partner outside this call: ' > pool.out
   is "$(cat pool.out)" "1" "and a call of one of the chromosomes says that a unit has a partner outside it"
   rm -f pool.gfa pool.reads.fa pool.gbz pool.dist pool.longread.withzip.min pool.longread.zipcodes pool.gaf \
-      pool.sorted.gaf.gz pool.sorted.gaf.gz.tbi pool.vcf pool.err pool.near.vcf pool.near.err pool.out
+      pool.sorted.gaf.gz pool.sorted.gaf.gz.tbi pool.vcf pool.err pool.near.vcf pool.near.err pool.out \
+      pool.runs
+  rm -rf pool.bin
   # A chromosome with a bubble of one base every kilobase, and on 60 kb of it as many reads again of a sequence that
   # the graph does not have, 3% unlike it, as those of another chromosome's copy are.
   awk -v gfa=div.gfa -v fq=div.reads.fq '
@@ -1682,5 +1711,7 @@ BEGIN {
   rm -f div.gfa div.reads.fq div.gbz div.dist div.longread.withzip.min div.longread.zipcodes div.gam \
       div.vcf div.err div.off.vcf div.off.err
 else
-  for i in 1 2 3 4 5 6 7 8 9 10; do is 1 1 "call: --assemble-alleles not tested, as hifiasm or minimap2 is not on PATH"; done
+  for i in 1 2 3 4 5 6 7 8 9 10 11; do
+    TODO="hifiasm or minimap2 is not on PATH" is "not run" "run" "call: --assemble-alleles"
+  done
 fi
