@@ -224,69 +224,86 @@ static string called_on(const HandleGraph& graph, const AlleleSplicer& splicer,
     return splicer.node_sequence(node, on_node->second, strand);
 }
 
-bool walk_on(const PathPositionHandleGraph& graph, const AlleleSplicer& splicer,
-             const unordered_map<handle_t, pair<const StagedSite*, bool>>& entered,
-             const unordered_map<nid_t, vector<const StagedSite*>>& edits_on, path_handle_t path,
-             handle_t from, int strand, const StagedSite* left,
-             const function<bool(handle_t, const string&)>& visit, bool* off_walk) {
+WalkEnd walk_on(const HandleGraph& graph, const AlleleSplicer& splicer,
+                const unordered_map<handle_t, pair<const StagedSite*, bool>>& entered,
+                const unordered_map<nid_t, vector<const StagedSite*>>& edits_on, handle_t from, int strand,
+                const StagedSite* left, const function<bool(handle_t, const string&)>& visit,
+                bool* off_walk) {
     handle_t at = from;
     while (true) {
         const auto entering = entered.find(at);
-        Traversal walk;
-        StepSequences steps;
-        const bool entered_site = entering != entered.end() && entering->second.first != left;
-        if (entered_site && splicer.strand_walk(*entering->second.first, strand, walk, steps)
-            && walk.size() >= 2) {
-            // Cross the site along the strand's walk, from its second step to its last.
-            const bool backwards = entering->second.second;
+        if (entering != entered.end() && entering->second.first != left) {
+            // Cross the site along the strand's walk, or else the other's, from its second step to its last.
+            const auto& [site, backwards] = entering->second;
+            Traversal walk;
+            StepSequences steps;
+            int walked = -1;
+            for (const int one : {strand, 1 - strand}) {
+                if (splicer.strand_walk(*site, one, walk, steps) && walk.size() >= 2) {
+                    walked = one;
+                    break;
+                }
+                walk.clear();
+                steps.clear();
+            }
+            if (walked != strand && off_walk != nullptr) {
+                *off_walk = true;
+            }
+            if (walked < 0) {
+                return WalkEnd::no_walk;
+            }
             const size_t count = walk.size();
             for (size_t k = 1; k < count; ++k) {
                 const size_t i = backwards ? count - 1 - k : k;
                 const handle_t node = backwards ? graph.flip(walk[i]) : walk[i];
                 string bases =
                     called_on(graph, splicer, edits_on, walk[i],
-                              steps.empty() ? graph.get_sequence(walk[i]) : steps[i], strand);
+                              steps.empty() ? graph.get_sequence(walk[i]) : steps[i], walked);
                 if (backwards) {
                     bases = reverse_complement(bases);
                 }
                 if (!visit(node, bases)) {
-                    return false;
+                    return WalkEnd::visitor;
                 }
                 at = node;
             }
-            left = entering->second.first;
+            left = site;
             continue;
         }
-        if (entered_site && off_walk != nullptr) {
-            *off_walk = true;
-        }
-        // Follow the reference path one step.
-        optional<step_handle_t> on_path;
-        graph.for_each_step_on_handle(at, [&](const step_handle_t& step) {
-            if (graph.get_path_handle_of_step(step) == path) {
-                on_path = step;
-                return false;
-            }
-            return true;
+        // Between sites there is one way on.
+        optional<handle_t> next;
+        bool one_way = true;
+        graph.follow_edges(at, false, [&](const handle_t& node) {
+            one_way = !next;
+            next = node;
+            return one_way;
         });
-        if (!on_path) {
-            return false;
+        if (!next) {
+            return WalkEnd::sequence;
         }
-        const bool along = graph.get_is_reverse(graph.get_handle_of_step(*on_path))
-                           == graph.get_is_reverse(at);
-        if (along ? !graph.has_next_step(*on_path) : !graph.has_previous_step(*on_path)) {
-            return true;
+        if (!one_way) {
+            return WalkEnd::no_walk;
         }
-        const handle_t step_node = graph.get_handle_of_step(
-            along ? graph.get_next_step(*on_path) : graph.get_previous_step(*on_path));
-        const handle_t node = along ? step_node : graph.flip(step_node);
-        if (!visit(node, called_on(graph, splicer, edits_on, node, graph.get_sequence(node),
-                                   strand))) {
-            return false;
+        if (!visit(*next, called_on(graph, splicer, edits_on, *next, graph.get_sequence(*next), strand))) {
+            return WalkEnd::visitor;
         }
-        at = node;
+        at = *next;
         left = nullptr;
     }
+}
+
+void AssemblyProposer::note_flank(const StagedSite& site, int strand, const char* side, WalkEnd ends,
+                                  bool off_walk, size_t guide, size_t flank) const {
+    if (!options.report || (ends != WalkEnd::no_walk && !off_walk)) {
+        return;
+    }
+    std::ostringstream line;
+    line << "[vg call] assembly: flank " << side << ' ' << site.id << " strand " << strand << ": "
+         << (ends == WalkEnd::no_walk ? "stops where no strand's walk goes on"
+                                      : "crosses a site it has no walk across by the other strand's")
+         << ", guide " << guide << " flank " << flank << '\n';
+#pragma omp critical(cerr)
+    cerr << line.str();
 }
 
 optional<AssemblyProposer::Window> AssemblyProposer::window_of(const Parts& parts,
@@ -318,10 +335,6 @@ optional<AssemblyProposer::Window> AssemblyProposer::window_of(const Parts& part
     window.end_bound = window.after.size();
     window.guide_before = window.before;
     window.guide_after = window.after;
-    if (!graph.has_path(site.reference.path_name)) {
-        return window;
-    }
-    const path_handle_t path = graph.get_path_handle(site.reference.path_name);
     const int64_t flank = flank_bases;
     const int64_t near = realign_flank;
     // Whether `node`, as the walk reads it, is a bound node of a top-level site the walk enters
@@ -333,7 +346,7 @@ optional<AssemblyProposer::Window> AssemblyProposer::window_of(const Parts& part
     // guide goes on as far as the strand's called walk does.
     bool off_walk = false;
     int64_t at = (int64_t)step_length(window.walk.size() - 1);
-    const bool path_ends = walk_on(graph, splicer, walks.entered, walks.edits_on, path, window.walk.back(), strand,
+    const WalkEnd after_ends = walk_on(graph, splicer, walks.entered, walks.edits_on, window.walk.back(), strand,
             &site, [&](handle_t node, const string& bases) {
                 if (window.after.size() < flank_max) {
                     window.after += bases;
@@ -356,7 +369,8 @@ optional<AssemblyProposer::Window> AssemblyProposer::window_of(const Parts& part
                 at += (int64_t)bases.size();
                 return true;
             }, &off_walk);
-    window.path_ends = path_ends && !off_walk;
+    window.path_ends = after_ends == WalkEnd::sequence && !off_walk;
+    note_flank(site, strand, "after", after_ends, off_walk, window.guide_after.size(), window.after.size());
     // Before the start bound: the nodes that start no more than `flank` bases before it ends.
     // The bases before it are gathered read leftwards, and turned at the end.
     off_walk = false;
@@ -365,8 +379,8 @@ optional<AssemblyProposer::Window> AssemblyProposer::window_of(const Parts& part
     string guide_leftwards;
     // The start bound nodes on the guide, read forwards, and the guide bases after their ends.
     vector<pair<handle_t, size_t>> start_ends;
-    const bool path_starts = walk_on(
-            graph, splicer, walks.entered, walks.edits_on, path, graph.flip(window.walk.front()),
+    const WalkEnd before_ends = walk_on(
+            graph, splicer, walks.entered, walks.edits_on, graph.flip(window.walk.front()),
             strand, &site, [&](handle_t node, const string& bases) {
                 if (leftwards.size() + window.start_bound < flank_max) {
                     leftwards += bases;
@@ -392,7 +406,9 @@ optional<AssemblyProposer::Window> AssemblyProposer::window_of(const Parts& part
                 at -= (int64_t)bases.size();
                 return true;
             }, &off_walk);
-    window.path_starts = path_starts && !off_walk;
+    window.path_starts = before_ends == WalkEnd::sequence && !off_walk;
+    note_flank(site, strand, "before", before_ends, off_walk, window.start_bound + guide_leftwards.size(),
+               window.start_bound + leftwards.size());
     window.before = reverse_complement(leftwards) + window.before;
     if (window.before.size() > flank_max) {
         window.before.erase(0, window.before.size() - flank_max);
@@ -2071,8 +2087,7 @@ unique_ptr<AssemblyProposer::Span> AssemblyProposer::make_span(
         walked = across.walk.size() <= expected.size()
                  && std::equal(across.walk.begin(), across.walk.end(), expected.begin());
         size_t next = across.walk.size();
-        walk_on(graph, splicer, selected.walks.entered, selected.walks.edits_on,
-                graph.get_path_handle(head.reference.path_name), across.walk.back(), strand,
+        walk_on(graph, splicer, selected.walks.entered, selected.walks.edits_on, across.walk.back(), strand,
                 &head, [&](handle_t node, const string& bases) {
                     if (!walked || next >= expected.size() || node != expected[next]) {
                         walked = false;
@@ -4137,13 +4152,9 @@ optional<size_t> AssemblyProposer::flank_to_unit(const Parts& parts, const Selec
                                                  const vector<unordered_set<nid_t>>& units,
                                                  size_t own) const {
     const PathPositionHandleGraph& graph = *parts.graph;
-    if (!graph.has_path(outer.reference.path_name)) {
-        return std::nullopt;
-    }
     size_t clear = after ? window.end_bound : window.start_bound;
     bool reached = false;
     walk_on(graph, *selected.splicer, selected.walks.entered, selected.walks.edits_on,
-            graph.get_path_handle(outer.reference.path_name),
             after ? window.walk.back() : graph.flip(window.walk.front()), strand, &outer,
             [&](handle_t node, const string& bases) {
                 for (size_t u = 0; u < units.size() && !reached; ++u) {

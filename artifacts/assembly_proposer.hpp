@@ -739,20 +739,21 @@ UnitPathOptions path_options(const AssemblyOptions& options, const string& direc
 vector<size_t> join_sites(const vector<optional<size_t>>& run_of, const vector<char>& keeps_ends,
                           const vector<vector<pair<nid_t, nid_t>>>& ranges);
 
-/// Visit the steps that strand `strand` takes after `from`, reading on the way `from` faces:
-/// along the reference path `path`, with the strand's allele of each edit site of `edits_on`
-/// on it, and along the strand's walk across each top-level site of `entered` that it enters,
-/// other than `left`. Visit each step's node, read the way the walk reads it, and its bases,
-/// until `visit` returns false or the path ends. Each node's bases carry the strand's changes at
-/// the edit sites on it, however the node is reached and read. A site the strand has no walk
-/// across is followed along
-/// the path; where `off_walk` is given, it is set before the first such step. Return whether the
-/// path ended, rather than `visit` or a node that is not on it.
-bool walk_on(const PathPositionHandleGraph& graph, const AlleleSplicer& splicer,
-             const unordered_map<handle_t, pair<const StagedSite*, bool>>& entered,
-             const unordered_map<nid_t, vector<const StagedSite*>>& edits_on, path_handle_t path,
-             handle_t from, int strand, const StagedSite* left,
-             const function<bool(handle_t, const string&)>& visit, bool* off_walk = nullptr);
+/// Why `walk_on` ended: `visit` said so, the sequence ended, or no strand has a walk on.
+enum class WalkEnd { visitor, sequence, no_walk };
+
+/// Visit the steps that strand `strand` takes after `from`, reading on the way `from` faces: along its walk
+/// across each top-level site of `entered` that it enters, other than `left`, and between sites by the one
+/// edge there is, with the strand's allele of each edit site of `edits_on`. Visit each step's node, read the
+/// way the walk reads it, and its bases, until `visit` returns false or there is no way on. Each node's bases
+/// carry the strand's changes at the edit sites on it, however the node is reached and read. A site the
+/// strand has no walk across is crossed by the other strand's; where `off_walk` is given, it is set before
+/// the first such step. Nothing here is taken from the reference.
+WalkEnd walk_on(const HandleGraph& graph, const AlleleSplicer& splicer,
+                const unordered_map<handle_t, pair<const StagedSite*, bool>>& entered,
+                const unordered_map<nid_t, vector<const StagedSite*>>& edits_on, handle_t from, int strand,
+                const StagedSite* left, const function<bool(handle_t, const string&)>& visit,
+                bool* off_walk = nullptr);
 
 /**
  * The proposer that builds a new allele for each strand of a top-level site by assembling the
@@ -1107,6 +1108,10 @@ private:
                           const function<void(SiteProposals&)>& build, AssemblyCounts& counts,
                           ostream& report,
                           const RealignRunner& run_tasks) const;
+
+    /// Report a flank of `site` that does not go on along strand `strand`'s own walk, and the bases it has.
+    void note_flank(const StagedSite& site, int strand, const char* side, WalkEnd ends, bool off_walk,
+                    size_t guide, size_t flank) const;
 
     /// Return the window of strand `strand` at `site`, or nothing where the strand does not
     /// cross the site.
