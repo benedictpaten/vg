@@ -426,14 +426,24 @@ enum class SpanRefusal {
 
 /// A crossing of a top-level site with no call.
 struct UncalledCrossing {
-    /// The nodes from the site's start bound to its end bound, both included, that the strands are
-    /// written with where the site has no call.
+    /// The nodes from the bound of the site that is entered to the other, both included, that stand for
+    /// what the strands have there, which nothing says.
     vector<handle_t> nodes;
+    /// The nodes of the site, those of its other walks too: a read may be on any of them.
+    vector<nid_t> inside;
     size_t record_key = 0;
 };
 
-/// Return the crossing of the site with no call that starts at a node, or nothing.
+/// Return the crossing of the site with no call that a walk enters at a node, as the node is read on
+/// entering, or nothing.
 using CrossUncalled = function<optional<UncalledCrossing>(const handle_t&)>;
+
+/// Return the walk of fewest bases from `start` to `end`, the bounds of a site as its chain reads them, and
+/// every node of the site it takes at most `max_bases` bases to come to, or nothing where no walk has so
+/// few. Of walks as short, the one through the nodes with the lower IDs is taken, whatever the order of the
+/// graph's edges. No path of the graph is looked at.
+optional<UncalledCrossing> cross_shortest(const HandleGraph& graph, const handle_t& start, const handle_t& end,
+                                          size_t max_bases);
 
 /// What follows a site on its chain (`next_on_chain`).
 struct ChainStep {
@@ -442,8 +452,9 @@ struct ChainStep {
     /// The nodes from the site's end bound to the next site's start bound, or to where the walk
     /// stopped, both included.
     vector<handle_t> junction;
-    /// The record keys of the sites with no call that the junction crosses.
+    /// The record keys of the sites with no call that the junction crosses, and the nodes of those sites.
     vector<size_t> crossed;
+    vector<nid_t> crossed_nodes;
 };
 
 /**
@@ -759,12 +770,15 @@ enum class WalkEnd { visitor, sequence, no_walk };
 /// way the walk reads it, and its bases, until `visit` returns false or there is no way on. Each node's bases
 /// carry the strand's changes at the edit sites on it, however the node is reached and read. A site the
 /// strand has no walk across is crossed by the other strand's; where `off_walk` is given, it is set before
-/// the first such step. Nothing here is taken from the reference.
+/// the first such step, and set too where neither has one and `cross` gives a crossing of the site. A site
+/// with no call is crossed as `cross` says, and `off_walk` is not set for it:
+/// what stands there is unlike the strand by no more than the site, and all beyond it is the strand's.
+/// Nothing here is taken from the reference.
 WalkEnd walk_on(const HandleGraph& graph, const AlleleSplicer& splicer,
                 const unordered_map<handle_t, pair<const StagedSite*, bool>>& entered,
                 const unordered_map<nid_t, vector<const StagedSite*>>& edits_on, handle_t from, int strand,
                 const StagedSite* left, const function<bool(handle_t, const string&)>& visit,
-                bool* off_walk = nullptr);
+                bool* off_walk = nullptr, const CrossUncalled& cross = nullptr);
 
 /**
  * The proposer that builds a new allele for each strand of a top-level site by assembling the
@@ -1120,9 +1134,10 @@ private:
                           ostream& report,
                           const RealignRunner& run_tasks) const;
 
-    /// Report a flank of `site` that does not go on along strand `strand`'s own walk, and the bases it has.
+    /// Report a flank of `site` that does not go on along strand `strand`'s own walk, or that crosses sites
+    /// with no call, `uncalled` of them, and the bases it has.
     void note_flank(const StagedSite& site, int strand, const char* side, WalkEnd ends, bool off_walk,
-                    size_t guide, size_t flank) const;
+                    size_t uncalled, size_t guide, size_t flank) const;
 
     /// Return the window of strand `strand` at `site`, or nothing where the strand does not
     /// cross the site.
@@ -1192,7 +1207,7 @@ private:
 
     /// Return the bases a strand is called as across `window`, between its bounds, with an N for each
     /// base of a node where the call says nothing of the strand: one of a site with no call, whose
-    /// record key is in `crossed`, which the walk crosses as the reference path does, or one with an
+    /// record key is in `crossed`, which the walk crosses by its shortest walk, or one with an
     /// unphased change.
     string surely_called(const Parts& parts, const Selected& selected,
                          const unordered_set<size_t>& crossed, const Window& window) const;
