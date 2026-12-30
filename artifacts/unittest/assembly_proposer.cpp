@@ -288,15 +288,10 @@ TEST_CASE("Selected sites are one unit where they are of one run or their window
     }
 }
 
-TEST_CASE("A strand walks the reference path and its walk across a site it enters",
+TEST_CASE("A strand walks the one way on between sites and its walk across a site it enters",
           "[assembly_proposer]") {
     StagedNestedSites fixture;
     VG& graph = fixture.nested.graph;
-    const path_handle_t ref = graph.create_path_handle("ref");
-    for (const nid_t id : {1, 2, 3, 4, 5, 7, 8}) {
-        graph.append_step(ref, fixture.nested.handle(id));
-    }
-    bdsg::PositionOverlay positioned(&graph);
     fixture.phase(fixture.top_key, 0, 0);
     fixture.phase(fixture.middle_key, 0, 1);
     fixture.phase(fixture.inner_key, 1, -1, 1, 0);
@@ -311,7 +306,7 @@ TEST_CASE("A strand walks the reference path and its walk across a site it enter
     auto walked = [&](handle_t from, int strand, const StagedSite* left, size_t most) {
         vector<nid_t> ids;
         string bases;
-        walk_on(positioned, fixture.splicer, entered, no_edits, ref, from, strand, left,
+        walk_on(graph, fixture.splicer, entered, no_edits, from, strand, left,
                 [&](handle_t node, const string& seq) {
                     ids.push_back(graph.get_is_reverse(node) ? -graph.get_id(node)
                                                              : graph.get_id(node));
@@ -320,7 +315,7 @@ TEST_CASE("A strand walks the reference path and its walk across a site it enter
                 });
         return make_pair(ids, bases);
     };
-    SECTION("Each strand crosses the site it enters by its own walk, and stops at the path's end") {
+    SECTION("Each strand crosses the site it enters by its own walk, and stops where the sequence ends") {
         REQUIRE(walked(start, 0, nullptr, 100)
                 == make_pair(vector<nid_t>{2, 3, 5, 7, 8}, string("TGGCAGCTGA")));
         REQUIRE(walked(start, 1, nullptr, 100)
@@ -330,23 +325,54 @@ TEST_CASE("A strand walks the reference path and its walk across a site it enter
         REQUIRE(walked(graph.flip(end), 0, nullptr, 100)
                 == make_pair(vector<nid_t>{-7, -5, -3, -2, -1}, string("CTGCCATGC")));
     }
-    SECTION("The site it is leaving is not entered again, so the path is followed") {
-        REQUIRE(walked(start, 0, top, 100).first == vector<nid_t>{2, 3, 4, 5, 7, 8});
+    SECTION("The site it is leaving is not entered again, so it stops where there is more than one way on") {
+        REQUIRE(walked(start, 0, top, 100).first.empty());
     }
     SECTION("The walk stops where the visitor says") {
         REQUIRE(walked(start, 0, nullptr, 2).first == vector<nid_t>{2, 3});
     }
-    SECTION("It says whether the path ended") {
+    SECTION("It says why it ended") {
         auto ends = [&](handle_t from, size_t most) {
             size_t steps = 0;
-            return walk_on(positioned, fixture.splicer, entered, no_edits, ref, from, 0, nullptr,
+            return walk_on(graph, fixture.splicer, entered, no_edits, from, 0, nullptr,
                            [&](handle_t, const string&) { return ++steps < most; });
         };
-        REQUIRE(ends(start, 100));
-        REQUIRE(ends(graph.flip(end), 100));
-        REQUIRE(!ends(start, 2));
-        // Node 6 is not on the path.
-        REQUIRE(!ends(fixture.nested.handle(6), 100));
+        REQUIRE(ends(start, 100) == WalkEnd::sequence);
+        REQUIRE(ends(graph.flip(end), 100) == WalkEnd::sequence);
+        REQUIRE(ends(start, 2) == WalkEnd::visitor);
+        // Two nodes come after node 2.
+        REQUIRE(ends(fixture.nested.handle(2), 100) == WalkEnd::no_walk);
+    }
+}
+
+TEST_CASE("A strand with no walk across a site goes on along the other's, and where neither has one it stops",
+          "[assembly_proposer]") {
+    for (const bool other : {true, false}) {
+        StagedNestedSites fixture;
+        if (other) {
+            // Strand 0 alone has a walk.
+            fixture.phase(fixture.top_key, 0, -1, 1, 0);
+            fixture.phase(fixture.middle_key, 0, -1, 1, 0);
+        }
+        fixture.index();
+        const StagedSite* top = &fixture.site(fixture.top_key);
+        const unordered_map<handle_t, pair<const StagedSite*, bool>> entered{
+            {fixture.nested.handle(1), {top, false}}};
+        for (const int strand : {0, 1}) {
+            vector<nid_t> ids;
+            bool off_walk = false;
+            const WalkEnd ends = walk_on(fixture.nested.graph, fixture.splicer, entered, {},
+                                         fixture.nested.handle(1), strand, nullptr,
+                                         [&](handle_t node, const string&) {
+                                             ids.push_back(fixture.nested.graph.get_id(node));
+                                             return true;
+                                         }, &off_walk);
+            CAPTURE(other, strand);
+            REQUIRE(ends == (other ? WalkEnd::sequence : WalkEnd::no_walk));
+            REQUIRE(ids.empty() == !other);
+            REQUIRE((ids.empty() || ids.back() == 8));
+            REQUIRE(off_walk == (!other || strand == 1));
+        }
     }
 }
 
@@ -354,11 +380,6 @@ TEST_CASE("A strand's bases on a node carry its edits whichever way the node is 
           "[assembly_proposer]") {
     StagedNestedSites fixture;
     VG& graph = fixture.nested.graph;
-    const path_handle_t ref = graph.create_path_handle("ref");
-    for (const nid_t id : {1, 2, 3, 4, 5, 7, 8}) {
-        graph.append_step(ref, fixture.nested.handle(id));
-    }
-    bdsg::PositionOverlay positioned(&graph);
     fixture.phase(fixture.top_key, 0, 0);
     fixture.phase(fixture.middle_key, 0, 1);
     fixture.phase(fixture.inner_key, 1, -1, 1, 0);
@@ -392,7 +413,7 @@ TEST_CASE("A strand's bases on a node carry its edits whichever way the node is 
     // The bases given each node visited, read forwards.
     auto walked = [&](handle_t from, int strand, const StagedSite* left) {
         map<nid_t, string> bases;
-        walk_on(positioned, fixture.splicer, entered, edits_on, ref, from, strand, left,
+        walk_on(graph, fixture.splicer, entered, edits_on, from, strand, left,
                 [&](handle_t node, const string& seq) {
                     bases[graph.get_id(node)] =
                         graph.get_is_reverse(node) ? reverse_complement(seq) : seq;
@@ -400,22 +421,20 @@ TEST_CASE("A strand's bases on a node carry its edits whichever way the node is 
                 });
         return bases;
     };
-    SECTION("An edit on a site's bound node is in the bases of the site's walk and the path's") {
+    SECTION("An edit on a site's bound node is in the bases of the site's walk and of the step between sites") {
         REQUIRE(walked(graph.flip(end), 0, nullptr).at(1) == "GTA");
-        REQUIRE(walked(graph.flip(end), 0, top).at(1) == "GTA");
-        REQUIRE(walked(graph.flip(end), 1, top).at(1) == "GCA");
+        REQUIRE(walked(graph.flip(fixture.nested.handle(2)), 0, nullptr).at(1) == "GTA");
+        REQUIRE(walked(graph.flip(fixture.nested.handle(2)), 1, nullptr).at(1) == "GCA");
     }
-    SECTION("An edit whose walk starts at the node just left is in the bases either way") {
-        const map<nid_t, string> rightwards = walked(start, 0, top);
-        const map<nid_t, string> leftwards = walked(graph.flip(end), 0, top);
-        REQUIRE(walked(fixture.nested.handle(2), 0, nullptr).at(3) == "A");
+    SECTION("An edit across two nodes is in the bases either way") {
+        const map<nid_t, string> rightwards = walked(start, 0, nullptr);
+        const map<nid_t, string> leftwards = walked(graph.flip(end), 0, nullptr);
         REQUIRE(rightwards.at(3) == "A");
         for (const auto& [id, bases] : rightwards) {
             if (leftwards.contains(id)) {
                 REQUIRE(leftwards.at(id) == bases);
             }
         }
-        REQUIRE(walked(start, 1, top).at(3) == "G");
     }
 }
 
