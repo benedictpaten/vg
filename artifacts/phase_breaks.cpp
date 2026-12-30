@@ -35,8 +35,8 @@ static size_t on_other(const AllelePlaces& alike, int from, size_t at, bool afte
 }
 
 vector<PhaseBreak> join_breaks(const array<vector<pair<size_t, size_t>>, 2>& unlinked, AllelePlaces alike,
-                               const array<size_t, 2>& lengths) {
-    vector<PhaseBreak> breaks;
+                               const array<size_t, 2>& lengths, const vector<PhaseBreak>& known) {
+    vector<PhaseBreak> breaks = known;
     for (int allele = 0; allele < 2; ++allele) {
         std::ranges::sort(alike, {}, [allele](const array<size_t, 2>& both) { return both[allele]; });
         for (const auto& [from, to] : unlinked[allele]) {

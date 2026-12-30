@@ -141,11 +141,18 @@ struct PairFit {
     /// The sum over the reads of the score of each one's better alignment, 0 for one with none.
     int64_t score = 0;
     /// Where reads do not link what is before to what is after along each allele, as offsets in the
-    /// alleles with flanks, on the site: fewer than `LINKING_READS` have a base there between two of
-    /// the read's own that this allele has and the other lacks. Reads that run through where the
-    /// alleles are alike fit both, and do not say how the strands go on. Where there is none, reads
-    /// link the two flanks.
+    /// alleles with flanks, on the site: fewer than `LINKING_READS` fit this allele better than the
+    /// other both in what they have before it and in what they have after it, by the bases that tell
+    /// the two apart. A base or two that only this allele has is no link, as a read of the other strand
+    /// has some by its errors. Reads that run through where the alleles are alike fit both, and do not
+    /// say how the strands go on. Where there is none, reads link the two flanks.
+    ///
+    /// Of alleles that are paths through unitigs, these are the stretches that both paths take, and the
+    /// ends of the site that reads do not link: within a unitig that one strand takes the assembler
+    /// followed its reads, with more to go on than two alleles.
     vector<PhaseBreak> breaks;
+    /// Of such alleles, whether reads do not link the start of the site, and its end.
+    array<bool, 2> unlinked_ends{false, false};
 
     /// Return whether the reads find either of the first two at fault.
     bool flawed() const;
@@ -172,9 +179,12 @@ bool better_pair(const PairFit& other, const PairFit& pair);
  * @param counted Return whether the record of the read of this name is on the site. One that is
  * only near it may be of another copy of its sequence, which is not like either allele. A read
  * that is not counted still runs through bases.
+ * @param shared Of alleles that are paths through unitigs, the stretches that both take, as offsets in
+ * the alleles with flanks (`PairFit::breaks`), and otherwise null.
  */
 PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
-                 const function<bool(const string&)>& counted = [](const string&) { return true; });
+                 const function<bool(const string&)>& counted = [](const string&) { return true; },
+                 const vector<PhaseBreak>* shared = nullptr);
 
 /// See `PairFit` and `pair_fit`.
 constexpr size_t UNEXPLAINED_WINDOW = 50'000;

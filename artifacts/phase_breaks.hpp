@@ -36,10 +36,10 @@ using AllelePlaces = vector<array<size_t, 2>>;
  * each allele that too few of its own strand's reads link. Either allele's stretch is a break of
  * both: along one of them alone, reads of both strands may be linked by a base that the other has
  * wrong. `alike` gives where a stretch of one is on the other; stretches that meet on either are
- * one break.
+ * one break. `known` are breaks whose stretch of each allele is known already, joined with them.
  */
 vector<PhaseBreak> join_breaks(const array<vector<pair<size_t, size_t>>, 2>& unlinked, AllelePlaces alike,
-                               const array<size_t, 2>& lengths);
+                               const array<size_t, 2>& lengths, const vector<PhaseBreak>& known = {});
 
 /// The breaks of a pair of alleles, with what tells whether a site is called as that pair.
 struct PairBreaks {

@@ -717,6 +717,12 @@ bool has_large_change(const Placement& placed);
 array<bool, 2> strands_to_propose(const array<optional<Placement>, 2>& placed,
                                   const array<bool, 2>& differs, bool any_change = false);
 
+/// Return the stretches of unitigs that both alleles of a pair take, of alleles that are paths through
+/// unitigs with these `provenance`: where each is on each allele, whichever way round. The strands could
+/// change tails at any of them, and the assembler had no read that says which goes on which way, or it
+/// would have two unitigs there.
+vector<PhaseBreak> shared_stretches(const array<vector<ScaffoldInterval>, 2>& provenance);
+
 /// Return how the paths through an assembly are looked for, `directory` being where its reads are written
 /// (`reads.fq`, or `reads.fa` where they have no qualities).
 UnitPathOptions path_options(const AssemblyOptions& options, const string& directory);

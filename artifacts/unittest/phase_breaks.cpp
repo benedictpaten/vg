@@ -33,6 +33,11 @@ TEST_CASE("A stretch that reads do not link along either allele is a break of bo
     breaks = join_breaks({{{}, {{5'300, 5'500}}}}, alike, lengths);
     REQUIRE(breaks.size() == 1);
     REQUIRE((breaks[0].stretch[0].first >= 4'900 && breaks[0].stretch[0].second <= 5'050));
+    // One known on both alleles stays as it is, and what meets it on either is of it.
+    const vector<PhaseBreak> known{PhaseBreak{{{{2'000, 2'100}, {2'400, 2'600}}}, {0, 0}}};
+    breaks = join_breaks({}, alike, lengths, known);
+    REQUIRE(breaks == vector<PhaseBreak>{PhaseBreak{{{{2'000, 2'100}, {2'400, 2'600}}}, {2'050, 2'500}}});
+    REQUIRE(join_breaks({{{{2'050, 2'300}}, {}}}, alike, lengths, known).size() == 1);
     // With no read aligned to both, all of the other allele is the break's.
     REQUIRE(join_breaks({{{{10, 20}}, {}}}, {}, lengths)[0].stretch[1] == pair<size_t, size_t>(0, 21'000));
 }
