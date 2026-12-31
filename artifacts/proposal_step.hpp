@@ -24,9 +24,16 @@ using namespace std;
 optional<string> bases_between(const string& sequence, size_t before, size_t after);
 
 /// Return the walk across `run` that takes the walk `pick` names at each member, of `sites`, or
-/// nothing if it names none at one of them.
+/// nothing if it names none at one of them. The walk goes from member to member by the junctions of `run`,
+/// or by its reference junctions where `by_reference` is set.
 optional<Traversal> join_walks(const vector<StagedSite*>& sites, const SiteRun& run,
-                               const function<optional<int>(const StagedSite&)>& pick);
+                               const function<optional<int>(const StagedSite&)>& pick,
+                               bool by_reference = false);
+
+/// Return the nodes path `path` has from `start` to `end`, both included, as `start` and `end` read them:
+/// the shortest such stretch of it, or nothing where it does not go from the one to the other.
+optional<vector<handle_t>> path_between(const PathPositionHandleGraph& graph, const path_handle_t& path,
+                                        const handle_t& start, const handle_t& end);
 
 /// Give `allele` the walk `walk` where that spells its bases between its first and last node,
 /// and `walk` with changes to its steps where it does not. Leave it with no walk where there is
@@ -44,7 +51,7 @@ bool same_phase(const PhaseTable& phases, const StagedSite& a, const StagedSite&
 bool placed_alike(const vector<StagedSite*>& sites, const SiteRun& run);
 
 /// Add to `found` the record key of each edit site of `edits_on` (by node ID) inside a node of
-/// the junctions of `run`, each once, and return whether a change is called at one of them: its
+/// the junctions of `run`, the strands' and the reference's, each once, and return whether a change is called at one of them: its
 /// render phase, or its genotype where it has none, has an allele other than its reference one.
 /// Where `unphased` is given, add to it the number of those edit sites found with a change called
 /// and no render phase.

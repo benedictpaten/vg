@@ -36,7 +36,10 @@ static optional<string> walk_interior(const HandleGraph& graph, const Traversal&
 /// Return the walk across `run` that takes the walk `pick` names at each member, of `sites`, or
 /// nothing if it names none at one of them.
 optional<Traversal> join_walks(const vector<StagedSite*>& sites, const SiteRun& run,
-                               const function<optional<int>(const StagedSite&)>& pick) {
+                               const function<optional<int>(const StagedSite&)>& pick,
+                               bool by_reference) {
+    const vector<vector<handle_t>>& junctions =
+        by_reference && !run.reference_junctions.empty() ? run.reference_junctions : run.junctions;
     optional<Traversal> walk(std::in_place);
     for (size_t m = 0; m < run.members.size(); ++m) {
         const StagedSite& member = *sites[run.members[m]];
@@ -47,11 +50,52 @@ optional<Traversal> join_walks(const vector<StagedSite*>& sites, const SiteRun& 
         }
         const Traversal& part = member.alleles.walks[*allele];
         if (m > 0) {
-            walk->insert(walk->end(), run.junctions[m - 1].begin() + 1, run.junctions[m - 1].end());
+            walk->insert(walk->end(), junctions[m - 1].begin() + 1, junctions[m - 1].end());
         }
         walk->insert(walk->end(), part.begin() + (m > 0 ? 1 : 0), part.end());
     }
     return walk;
+}
+
+optional<vector<handle_t>> path_between(const PathPositionHandleGraph& graph, const path_handle_t& path,
+                                        const handle_t& start, const handle_t& end) {
+    // The steps of the path on each bound, by position, that read it as given (true) or turned.
+    auto steps_on = [&](const handle_t& bound) {
+        vector<tuple<size_t, bool, step_handle_t>> steps;
+        graph.for_each_step_on_handle(bound, [&](const step_handle_t& step) {
+            if (graph.get_path_handle_of_step(step) == path) {
+                steps.emplace_back(graph.get_position_of_step(step), graph.get_handle_of_step(step) == bound,
+                                   step);
+            }
+        });
+        return steps;
+    };
+    const auto starts = steps_on(start);
+    const auto ends = steps_on(end);
+    optional<tuple<size_t, bool, step_handle_t, step_handle_t>> nearest;
+    for (const auto& [from, along, first] : starts) {
+        for (const auto& [to, end_along, last] : ends) {
+            if (along != end_along || (along ? to < from : from < to)) {
+                continue;
+            }
+            const size_t apart = along ? to - from : from - to;
+            if (!nearest || apart < std::get<0>(*nearest)) {
+                nearest.emplace(apart, along, first, last);
+            }
+        }
+    }
+    if (!nearest) {
+        return std::nullopt;
+    }
+    const auto& [apart, along, first, last] = *nearest;
+    vector<handle_t> nodes;
+    for (step_handle_t step = first;; step = along ? graph.get_next_step(step) : graph.get_previous_step(step)) {
+        const handle_t node = graph.get_handle_of_step(step);
+        nodes.push_back(along ? node : graph.flip(node));
+        if (step == last) {
+            return nodes;
+        }
+    }
 }
 
 /// Give `allele` the walk `walk` where that spells its bases between its first and last node,
@@ -98,7 +142,10 @@ bool edits_between(const HandleGraph& graph, const PhaseTable& phases,
                    const unordered_map<nid_t, vector<const StagedSite*>>& edits_on,
                    const SiteRun& run, vector<size_t>& found, size_t* unphased) {
     bool changed = false;
-    for (const vector<handle_t>& junction : run.junctions) {
+    // The run takes the place of what the reference has between its members, and of what the strands have.
+    vector<vector<handle_t>> junctions = run.junctions;
+    junctions.insert(junctions.end(), run.reference_junctions.begin(), run.reference_junctions.end());
+    for (const vector<handle_t>& junction : junctions) {
         for (const handle_t& node : junction) {
             const auto on_node = edits_on.find(graph.get_id(node));
             if (on_node == edits_on.end()) {
@@ -145,7 +192,7 @@ void ProposalStep::build_site(const Parts& parts, const AlleleSplicer& splicer,
     const optional<Traversal> base = join_walks(sites, run, [&](const StagedSite& member) {
         all_reference = all_reference && member.alleles.ref_allele >= 0;
         return optional<int>(std::max(member.alleles.ref_allele, 0));
-    });
+    }, true);
     const optional<string> base_bases = base ? walk_interior(graph, *base) : std::nullopt;
     if (!base_bases) {
         return;

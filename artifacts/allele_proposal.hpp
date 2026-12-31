@@ -79,6 +79,9 @@ struct SiteRun {
     vector<size_t> crossed;
     /// The nodes of those sites.
     vector<nid_t> crossed_nodes;
+    /// The junctions as the reference path has them, which only the reference allele of the run's site is
+    /// spelled with. It is empty where that is how `junctions` has them, as where no site is crossed.
+    vector<vector<handle_t>> reference_junctions;
 };
 
 /// The alleles proposed for one run, and the site the commit makes of them.

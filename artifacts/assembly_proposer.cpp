@@ -2226,6 +2226,33 @@ unique_ptr<AssemblyProposer::Span> AssemblyProposer::make_span(
     if (!walked || (!span->windows[0] && !span->windows[1])) {
         return nullptr;
     }
+    // The reference allele of the run's site, by which its records are placed, has what the reference path
+    // has between the members, which need not be how the strands are taken across a site with no call.
+    if (!run.crossed.empty()) {
+        const path_handle_t path = graph.get_path_handle(head.reference.path_name);
+        size_t bases[2] = {0, 0};
+        for (const vector<handle_t>& junction : run.junctions) {
+            optional<vector<handle_t>> on_path = path_between(graph, path, junction.front(), junction.back());
+            if (!on_path) {
+                return nullptr;
+            }
+            for (const handle_t& node : junction) {
+                bases[0] += graph.get_length(node);
+            }
+            for (const handle_t& node : *on_path) {
+                bases[1] += graph.get_length(node);
+            }
+            span->run.reference_junctions.push_back(std::move(*on_path));
+        }
+        if (options.report) {
+            std::ostringstream line;
+            line << "[vg call] assembly: run " << head.id << ".." << tail.id << " crosses " << run.crossed.size()
+                 << " sites with no call: " << bases[0] << " bases between its members on the strands, "
+                 << bases[1] << " on the reference\n";
+#pragma omp critical(cerr)
+            cerr << line.str();
+        }
+    }
     // A change called at an edit site between two sites is in the strands' bases across the
     // run where the site has a phase, which says which strand carries it. One with no phase
     // does not keep the sites apart: it is counted, and removed with the run.
