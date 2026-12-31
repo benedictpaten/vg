@@ -5563,11 +5563,12 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                                                    ? others[strand]->fill_bases
                                                    : alleles[strand].second.size();
                         }
-                        check->worse = better_pair(other, fit);
+                        const PairChoice choice = choose_pair(other, fit);
+                        check->worse = choice.other;
                         line << "; score " << fit.score << " against the scaffolder's " << other.score
                              << ", which has " << other.unexplained << " places and "
                              << other.unspanned << " bases and " << other.placed << " reads placed, so "
-                             << (check->worse ? "left to it" : "taken");
+                             << (check->worse ? "left to it" : "taken") << ", by " << choice.by;
                     }
                 }
                 report << line.str() << endl;

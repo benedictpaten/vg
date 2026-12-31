@@ -679,5 +679,34 @@ TEST_CASE("A pair of alleles is replaced only where the reads find it at fault a
     REQUIRE(!better_pair(doubled, both));
 }
 
+TEST_CASE("A pair that leaves reads over is not kept for the bases of another that no read runs through",
+          "[allele_realign]") {
+    auto pair = [](size_t unexplained, size_t unspanned, int64_t score, size_t placed) {
+        return PairFit{.unexplained = unexplained, .unspanned = unspanned, .placed = placed, .score = score};
+    };
+    auto by = [](const PairFit& other, const PairFit& pair) {
+        const PairChoice choice = choose_pair(other, pair);
+        REQUIRE(choice.other == better_pair(other, pair));
+        return (choice.other ? "other: " : "pair: ") + choice.by;
+    };
+    // One parent's allele is on both strands in part, and much of the other pair is filled in as called.
+    const PairFit twice = pair(400, 0, 950, 880);
+    REQUIRE(by(pair(150, 100'000, 1'000, 1'000), twice) == "other: fewer-reads");
+    // Not for a few reads, nor where the other has as many places, nor where reads fit it much worse.
+    REQUIRE(by(pair(150, 100'000, 1'000, 920), twice) == "pair: bases");
+    REQUIRE(by(pair(300, 100'000, 1'000, 1'000), twice) == "pair: bases+not-half");
+    REQUIRE(by(pair(150, 100'000, 800, 1'000), twice) == "pair: bases+score");
+    // Nor where the pair has too few places for them to be a fault, whatever it leaves over.
+    REQUIRE(by(pair(0, 100'000, 1'000, 1'000), pair(8, 500, 990, 800)) == "pair: bases+not-half");
+    // Where reads do not have the mapping quality of their fit none are counted, and nothing is left over.
+    REQUIRE(by(pair(150, 100'000, 1'000, 0), pair(400, 0, 950, 0)) == "pair: bases");
+    // What else decides.
+    REQUIRE(by(pair(0, 0, 2'000, 100), pair(3, 0, 1'000, 100)) == "pair: unflawed");
+    REQUIRE(by(pair(0, 0, 1'000, 900), pair(400, 0, 1'000, 1'000)) == "pair: placed");
+    REQUIRE(by(pair(500, 5'000, 2'000, 1'000), pair(400, 0, 1'000, 1'000)) == "other: score");
+    REQUIRE(by(pair(150, 0, 1'000, 1'000), pair(400, 0, 1'000, 1'000)) == "other: half-fault");
+    REQUIRE(by(pair(500, 5'000, 1'000, 1'000), pair(400, 0, 1'000, 1'000)) == "pair: places+bases+not-half");
+}
+
 }
 }

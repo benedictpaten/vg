@@ -171,11 +171,32 @@ struct PairFit {
     bool flawed() const;
 };
 
+/// Which of two pairs is to be taken, and what decided it.
+struct PairChoice {
+    /// Whether it is the other one.
+    bool other = false;
+    /// What the choice was made by, for the report. Where the pair stays: `unflawed`; `placed`, as the
+    /// other places fewer of the reads; or each of these that stands against the other, with `+` between:
+    /// `places`, that it has more of those that no read explains, `bases`, that no read runs through more
+    /// of it, `not-half`, that it has not half as much or less of either, and `score`. Where the other
+    /// is taken: `score`; `fewer-reads`, as the pair places fewer of the reads; or `half-fault`.
+    string by;
+};
+
 /// Return whether `other` is to be taken in place of `pair`, as the reads of both have it. A pair
 /// that the reads find no fault with is never replaced. One that they do is where the other has no
 /// more of either fault and half as much or less of one, and the reads do not fit it worse by
 /// `FIT_MARGIN`; or where they fit it better by that. One that places fewer of the same reads by
 /// `PLACED_MARGIN` is never better.
+///
+/// Where it is `pair` that places fewer of them by that, reads are left over that are of neither of its
+/// alleles, as where one parent's is on both strands. No base without a read says so, as each base that
+/// it has is right for one parent. So the bases that no read runs through do not count then, and the
+/// other is taken where it has half as many unexplained places or fewer. What it has filled in as called
+/// counts among those bases, which would keep the pair for that alone.
+PairChoice choose_pair(const PairFit& other, const PairFit& pair);
+
+/// Return whether `choose_pair` takes `other`.
 bool better_pair(const PairFit& other, const PairFit& pair);
 
 /**

@@ -391,22 +391,46 @@ bool PairFit::flawed() const {
     return unexplained > MOST_UNEXPLAINED || unspanned > 0;
 }
 
-bool better_pair(const PairFit& other, const PairFit& pair) {
+PairChoice choose_pair(const PairFit& other, const PairFit& pair) {
     if (!pair.flawed()) {
-        return false;
+        return {false, "unflawed"};
     }
     if ((double)other.placed < (1.0 - PLACED_MARGIN) * (double)pair.placed) {
-        return false;
+        return {false, "placed"};
     }
     const double margin = FIT_MARGIN * (double)std::max(other.score, pair.score);
     if ((double)(other.score - pair.score) > margin) {
-        return true;
+        return {true, "score"};
     }
-    return other.unexplained <= std::max(pair.unexplained, MOST_UNEXPLAINED)
-           && other.unspanned <= pair.unspanned
-           && ((pair.unexplained > MOST_UNEXPLAINED && 2 * other.unexplained <= pair.unexplained)
-               || (pair.unspanned > 0 && 2 * other.unspanned <= pair.unspanned))
-           && (double)(pair.score - other.score) <= margin;
+    const bool half_places = pair.unexplained > MOST_UNEXPLAINED && 2 * other.unexplained <= pair.unexplained;
+    const bool fits_worse = (double)(pair.score - other.score) > margin;
+    if ((double)pair.placed < (1.0 - PLACED_MARGIN) * (double)other.placed && half_places && !fits_worse) {
+        return {true, "fewer-reads"};
+    }
+    PairChoice choice;
+    auto against = [&](const char* what) {
+        choice.by += (choice.by.empty() ? "" : "+") + string(what);
+    };
+    if (other.unexplained > std::max(pair.unexplained, MOST_UNEXPLAINED)) {
+        against("places");
+    }
+    if (other.unspanned > pair.unspanned) {
+        against("bases");
+    }
+    if (!half_places && !(pair.unspanned > 0 && 2 * other.unspanned <= pair.unspanned)) {
+        against("not-half");
+    }
+    if (fits_worse) {
+        against("score");
+    }
+    if (choice.by.empty()) {
+        choice = {true, "half-fault"};
+    }
+    return choice;
+}
+
+bool better_pair(const PairFit& other, const PairFit& pair) {
+    return choose_pair(other, pair).other;
 }
 
 /// Return the stretches of an allele of `length` bases that a read links, in order: `own` is its
