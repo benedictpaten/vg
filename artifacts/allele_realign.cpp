@@ -478,6 +478,7 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
                  const function<bool(const string&)>& counted, const PathJoins* joins) {
     PairFit fit;
     array<vector<pair<size_t, size_t>>, 2> unlinked;
+    vector<char> crossed(joins != nullptr ? joins->crossings.size() : 0, false);
     AllelePlaces alike;
     unordered_set<string_view> placed_reads;
     for (int strand = 0; strand < 2; ++strand) {
@@ -616,18 +617,20 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
             }
             unlinked[strand].back().second = at + 1;
         }
+        for (size_t k = 0; k < crossed.size(); ++k) {
+            const auto [from, to] = joins->crossings[k].stretch[strand];
+            crossed[k] = crossed[k] || std::ranges::any_of(unlinked[strand], [&](const pair<size_t, size_t>& stretch) {
+                return stretch.first <= to && stretch.second >= from;
+            });
+        }
         if (joins != nullptr) {
-            // Only what is at an end that has a flank to go on to, or where one unitig goes on to another.
+            // Only what is at an end that has a flank to go on to.
             std::erase_if(unlinked[strand], [&](const pair<size_t, size_t>& stretch) {
                 const bool start = stretch.first == own.site_from && own.site_from > 0;
                 const bool end = stretch.second == own.site_to && own.site_to < own.length;
                 fit.unlinked_ends[0] = fit.unlinked_ends[0] || start;
                 fit.unlinked_ends[1] = fit.unlinked_ends[1] || end;
-                const auto between = std::ranges::count_if(joins->between[strand], [&](size_t at) {
-                    return at >= stretch.first && at <= stretch.second;
-                });
-                fit.unlinked_joins += (size_t)between;
-                return !start && !end && between == 0;
+                return !start && !end;
             });
         }
         for (size_t at = std::max(own.site_from, THROUGH_MARGIN);
@@ -650,8 +653,15 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
             fit.unexplained = std::max(fit.unexplained, past - first);
         }
     }
+    vector<PhaseBreak> known = joins != nullptr ? joins->shared : vector<PhaseBreak>();
+    for (size_t k = 0; k < crossed.size(); ++k) {
+        if (crossed[k]) {
+            known.push_back(joins->crossings[k]);
+            ++fit.unlinked_crossings;
+        }
+    }
     fit.breaks = join_breaks(unlinked, std::move(alike), {by_allele[0]->length, by_allele[1]->length},
-                             joins != nullptr ? joins->shared : vector<PhaseBreak>());
+                             known);
     fit.placed = placed_reads.size();
     return fit;
 }

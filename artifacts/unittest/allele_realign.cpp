@@ -603,18 +603,18 @@ TEST_CASE("Reads with errors do not link a pair of alleles across a wrong join",
     REQUIRE(paths.breaks.size() == 1);
     // Two unitigs that each could go on to either of two others: the paths may be put together the wrong
     // way there, and share nothing.
-    const PathJoins between{.between = {{{30'000}, {30'000}}}};
+    const PathJoins between{.crossings = {PhaseBreak{{{{29'000, 30'000}, {29'000, 30'000}}}, {0, 0}}}};
     paths = fit(crossed_at(30'000), &between);
     REQUIRE(paths.breaks.size() == 1);
-    REQUIRE((paths.breaks[0].stretch[0].first >= 28'000 && paths.breaks[0].stretch[0].second <= 32'000));
-    REQUIRE(paths.unlinked_joins == 2);
+    REQUIRE(paths.breaks[0].stretch == between.crossings[0].stretch);
+    REQUIRE(paths.unlinked_crossings == 1);
     REQUIRE(paths.unlinked_ends == array<bool, 2>{false, false});
     // Where reads go across they are linked, and with too few of them they are not, right as they are.
     REQUIRE(fit(strands, &between).breaks.empty());
     std::erase_if(reads, [&](const auto& read) { return read.first < 30'000 && read.first + read_length > 30'000; });
     paths = fit(strands, &between);
     REQUIRE(paths.breaks.size() == 1);
-    REQUIRE((paths.breaks[0].stretch[0].first <= 30'000 && paths.breaks[0].stretch[0].second >= 30'000));
+    REQUIRE(paths.breaks[0].stretch == between.crossings[0].stretch);
     REQUIRE(fit(strands, &none).breaks.empty());
 }
 

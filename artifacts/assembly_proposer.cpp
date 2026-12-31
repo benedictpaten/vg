@@ -1044,17 +1044,19 @@ vector<PhaseBreak> shared_stretches(const array<vector<ScaffoldInterval>, 2>& pr
     return shared;
 }
 
-vector<size_t> between_unitigs(const vector<ScaffoldInterval>& provenance) {
-    vector<size_t> places;
-    for (size_t i = 1; i < provenance.size(); ++i) {
-        const ScaffoldInterval& last = provenance[i - 1];
-        const ScaffoldInterval& next = provenance[i];
-        if (last.from_contig && next.from_contig
-            && (last.source != next.source || last.source_to != next.source_from)) {
-            places.push_back(next.from);
+vector<PhaseBreak> open_crossings(const array<vector<ScaffoldInterval>, 2>& provenance) {
+    vector<PhaseBreak> crossings;
+    // The overlap is before the unitig that is gone on to, whose bases from its end on are the allele's.
+    auto overlap = [](const ScaffoldInterval& next) {
+        return pair(next.from - std::min(next.from, (size_t)std::max<int64_t>(next.source_from, 0)), next.from);
+    };
+    for (const ScaffoldInterval& a : provenance[0]) {
+        const auto b = std::ranges::find(provenance[1], a.crossing, &ScaffoldInterval::crossing);
+        if (a.crossing > 0 && b != provenance[1].end()) {
+            crossings.push_back(PhaseBreak{.stretch = {overlap(a), overlap(*b)}, .cut = {0, 0}});
         }
     }
-    return places;
+    return crossings;
 }
 
 /// Return the words for the report on where the phase set of a site ends within it, and why. `shared` is
@@ -1064,8 +1066,8 @@ static string ended_text(const PairBreaks& breaks, const optional<size_t>& share
     std::ostringstream text;
     text << ": phase set ended at " << breaks.breaks.size() << " places: ";
     if (shared) {
-        text << *shared << " stretches both strands take; " << fit.unlinked_joins
-             << " places between unitigs not linked by reads; start "
+        text << *shared << " stretches both strands take; " << fit.unlinked_crossings
+             << " places where they could change unitigs not linked by reads; start "
              << (fit.unlinked_ends[0] ? "not linked by reads" : "linked") << "; end "
              << (fit.unlinked_ends[1] ? "not linked by reads" : "linked");
     } else {
@@ -5033,14 +5035,13 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                 PathJoins joins;
                 if (are_paths) {
                     joins.shared = shared_stretches({scaffolded[0]->provenance, scaffolded[1]->provenance});
-                    for (int strand = 0; strand < 2; ++strand) {
-                        for (PhaseBreak& stretch : joins.shared) {
-                            stretch.stretch[strand].first += before[strand];
-                            stretch.stretch[strand].second += before[strand];
-                        }
-                        joins.between[strand] = between_unitigs(scaffolded[strand]->provenance);
-                        for (size_t& place : joins.between[strand]) {
-                            place += before[strand];
+                    joins.crossings = open_crossings({scaffolded[0]->provenance, scaffolded[1]->provenance});
+                    for (vector<PhaseBreak>* places : {&joins.shared, &joins.crossings}) {
+                        for (PhaseBreak& stretch : *places) {
+                            for (int strand = 0; strand < 2; ++strand) {
+                                stretch.stretch[strand].first += before[strand];
+                                stretch.stretch[strand].second += before[strand];
+                            }
                         }
                     }
                 }

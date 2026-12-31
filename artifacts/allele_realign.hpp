@@ -129,8 +129,8 @@ constexpr double LEAST_PLACED = 0.5;
 struct PathJoins {
     /// The stretches that both take.
     vector<PhaseBreak> shared;
-    /// For each allele, where it goes on from one unitig, or what bridges two, to another.
-    array<vector<size_t>, 2> between;
+    /// The overlaps at which each of two unitigs could go on to either of two others (`open_crossings`).
+    vector<PhaseBreak> crossings;
 };
 
 /// What the reads of a site say of a pair of alleles, one for each strand (`pair_fit`).
@@ -157,14 +157,15 @@ struct PairFit {
     /// say how the strands go on. Where there is none, reads link the two flanks.
     ///
     /// Of alleles that are paths through unitigs, these are the stretches that both paths take, and of
-    /// the places that reads do not link only the ends of the site and those where an allele goes on from
-    /// one unitig to another: within a unitig that one strand takes the assembler followed its reads, with
-    /// more to go on than two alleles.
+    /// the places that reads do not link only the ends of the site and those where the paths could change
+    /// unitigs (`PathJoins::crossings`): elsewhere the assembler followed its reads, with more to go on
+    /// than two alleles.
     vector<PhaseBreak> breaks;
     /// Of such alleles, whether reads do not link the start of the site, and its end.
     array<bool, 2> unlinked_ends{false, false};
-    /// Of such alleles, how many of the places between unitigs, of either, reads do not link.
-    size_t unlinked_joins = 0;
+    /// Of such alleles, how many of the places where the paths could change unitigs reads do not link,
+    /// along either.
+    size_t unlinked_crossings = 0;
 
     /// Return whether the reads find either of the first two at fault.
     bool flawed() const;

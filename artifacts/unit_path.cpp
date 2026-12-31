@@ -1646,6 +1646,7 @@ UnitPaths UnitTracer::alleles_of(const PathAnswer& answer, const vector<int>& ta
     }
     drop_flanks(best.alleles);
     best.left_out = fill_ends(best.alleles);
+    mark_crossings(best.alleles, links);
     return best;
 }
 
@@ -1893,6 +1894,34 @@ bool ends_in_telomere(const string& bases, const string& motif) {
         }
     }
     return false;
+}
+
+void mark_crossings(array<optional<ScaffoldedAllele>, 2>& alleles, const vector<UnitigLink>& links) {
+    if (!alleles[0] || !alleles[1]) {
+        return;
+    }
+    // The names of what each end goes on to, either way round.
+    set<pair<string, string>> linked;
+    for (const UnitigLink& link : links) {
+        linked.emplace(link.from + (link.from_reverse ? "-" : "+"), link.to + (link.to_reverse ? "-" : "+"));
+        linked.emplace(link.to + (link.to_reverse ? "+" : "-"), link.from + (link.from_reverse ? "+" : "-"));
+    }
+    auto unitig = [](const string& name) { return string_view(name).substr(0, name.size() - 1); };
+    size_t number = 0;
+    vector<ScaffoldInterval>& first = alleles[0]->provenance;
+    vector<ScaffoldInterval>& second = alleles[1]->provenance;
+    for (size_t i = 1; i < first.size(); ++i) {
+        for (size_t j = 1; j < second.size() && first[i].crossing == 0; ++j) {
+            if (second[j].crossing == 0 && unitig(first[i - 1].source) != unitig(second[j - 1].source)
+                && unitig(first[i].source) != unitig(second[j].source)
+                && linked.contains({first[i - 1].source, first[i].source})
+                && linked.contains({second[j - 1].source, second[j].source})
+                && linked.contains({first[i - 1].source, second[j].source})
+                && linked.contains({second[j - 1].source, first[i].source})) {
+                first[i].crossing = second[j].crossing = ++number;
+            }
+        }
+    }
 }
 
 UnitPaths trace_unit(const UnitigGraph& graph, const vector<NamedBases>& contigs,
