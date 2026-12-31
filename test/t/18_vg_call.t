@@ -1720,6 +1720,7 @@ EOF
      "and writes no change at the site where no read crosses it and the alleles are filled in there"
   # With 310 kb on the reference at that site, which is more than a strand is followed over, the two bubbles are not made
   # one unit, though the other walk of the site has one base. Its nodes are 187 to 490.
+  rm -f ref.gbz ref.dist ref.longread.withzip.min ref.longread.zipcodes
   ref_graph 310000
   vg gbwt -G ref.gfa --gbz-format -g ref.gbz 2>/dev/null
   vg autoindex -G ref.gbz -w lr-giraffe -p ref 2>/dev/null
@@ -1774,6 +1775,7 @@ EOF
         printf ">b%d\n%s\n", ++k, substr(h1, at + 300, 15000) > fa
       }
     }'
+    rm -f tel.gbz tel.dist tel.longread.withzip.min tel.longread.zipcodes
     vg gbwt -G tel.gfa --gbz-format -g tel.gbz 2>/dev/null
     vg autoindex -G tel.gbz -w lr-giraffe -p tel 2>/dev/null
     # The repeat is nodes 265 to 354 of the graph, whose nodes are chopped.
