@@ -12,7 +12,7 @@ PATH=../bin:$PATH # for vg
 
 # Never index a FORMAT sub-field by position; find it by name in column 9 first.
 
-plan tests 422
+plan tests 426
 
 ## Read-level genotyping (--read-likelihood)
 # Uses the same HGSVC fixture: the GAM is already present, so no new test data.
@@ -535,11 +535,11 @@ rm -f rl_ra.vcf
 # Only an explicit --optimal-pairing selects optimal pairing. Both pairings are tested in
 # artifacts/unittest/allele_likelihood_scoring.cpp, since this fixture cannot tell them apart. Here we
 # check that the --preset help, which lists every setting a preset applies, does not list it.
-is $(vg call --help 2>&1 | grep -A5 -- "--preset NAME" | grep -c -- "--hp-prior 8") "1" \
+is $(vg call --help 2>&1 | grep -A18 -- "--preset NAME" | grep -c -- "--hp-prior 8") "1" \
    "the --preset help lists the settings a preset applies"
-is $(vg call --help 2>&1 | grep -A5 -- "--preset NAME" | tr -s ' \n' ' ' | grep -c -- "--hp-prior-run 15") "1" \
+is $(vg call --help 2>&1 | grep -A18 -- "--preset NAME" | tr -s ' \n' ' ' | grep -c -- "--hp-prior-run 15") "1" \
    "the --preset help lists --hp-prior-run 15 under ont with --hp-model"
-is $(vg call --help 2>&1 | grep -A6 -- "--preset NAME" | tr -s ' \n' ' ' | grep -c -- "--hp-model ont") "1" \
+is $(vg call --help 2>&1 | grep -A18 -- "--preset NAME" | tr -s ' \n' ' ' | grep -c -- "--hp-model ont") "1" \
    "the --preset help lists --hp-model ont under ont"
 is $(vg call --help 2>&1 | grep -A4 -- "--preset NAME" | grep -c -- "--optimal-pairing") "0" \
    "and --optimal-pairing is not among them"
@@ -1661,10 +1661,13 @@ vg call x.gbz --read-likelihood --gam sim.gam --preset ont --read-consensus -t 1
     | grep -v "^#" > rl_rc_long.vcf
 diff rl_rc_pre.vcf rl_rc_long.vcf > /dev/null
 is "$?" "0" "--preset ont calls what --preset ont --read-consensus calls"
-is $(vg call --help 2>&1 | grep -A14 -- "--preset NAME" | tr -s ' \n' ' ' \
-     | grep -c -- "ont: --read-phasing --regenotype --gap-open 1 --gap-extend 1 --mismap-min 0.05 --read-min-mapq 5 --insertion-nats 0 --hp-prior 8 --hp-prior-run 15 --linkage-snv-min-gqn -0.5 --align-panel-indels --off-panel-indels 7,0.25,5 --hp-model ont --read-consensus hifi:") "1" \
+is $(vg call --help 2>&1 | grep -A26 -- "--preset NAME" | tr -s ' \n' ' ' \
+     | grep -Ec -- "ont: --read-phasing --regenotype --gap-open 1 --gap-extend 1 --mismap-min 0.05 --read-min-mapq 5 --insertion-nats 0 --hp-prior 8 --hp-prior-run 15 --linkage-snv-min-gqn -0.5 --align-panel-indels --off-panel-indels 7,0.25,5 --hp-model ont --read-consensus (--consensus-method plegma )?--consensus-hp-min-run 10 --consensus-repeat-ext hifi:") "1" \
    "the --preset help lists the ont settings"
 rm -f rl_rc_nph.err rl_rc_pre.vcf rl_rc_long.vcf
+
+# INFO/PINNED is declared in the VCF header when read consensus is enabled.
+is "$(vg call x.gbz --read-likelihood --gam sim.gam --preset ont -t 1 2>/dev/null | grep -c '^##INFO=<ID=PINNED,Number=0,Type=Flag,')" "1"    "the VCF header declares INFO/PINNED under --read-consensus"
 
 # --preset hifi is the ont settings with three changed. It must apply exactly the settings its help
 # line lists, so its calls are the calls those settings make when given one by one.
@@ -1674,13 +1677,13 @@ vg call x.gbz --read-likelihood --phased --gam sim.gam --preset hifi --phase-min
 is $(if [ $(grep -c "re-genotyping" rl_hifi_pre.err) -gt 0 ]; then echo 1; else echo 0; fi) "1" \
    "--preset hifi turns re-genotyping on"
 vg call x.gbz --read-likelihood --phased --gam sim.gam --read-phasing --regenotype --gap-open 1 \
-    --gap-extend 1 --mismap-min 0.05 --read-min-mapq 5 --insertion-nats -1.8 --hp-prior 0 \
-    --linkage-weight 1 --off-panel-indels 7,0.25,5 --phase-min-q 0 -t 1 2>/dev/null \
+    --gap-extend 1 --mismap-min 0.05 --read-min-mapq 5 --insertion-nats 0 --hp-prior 0 \
+    --linkage-weight 1 --align-panel-indels --off-panel-indels 7,0.25,5 --hp-model hifi --phase-min-q 0 -t 1 2>/dev/null \
     | grep -v "^#" > rl_hifi_long.vcf
 diff rl_hifi_pre.vcf rl_hifi_long.vcf > /dev/null
 is "$?" "0" "--preset hifi calls what its settings call when given one by one"
-is $(vg call --help 2>&1 | grep -A14 -- "--preset NAME" | tr -s ' \n' ' ' \
-     | grep -c -- "hifi: --read-phasing --regenotype --gap-open 1 --gap-extend 1 --mismap-min 0.05 --read-min-mapq 5 --insertion-nats -1.8 --hp-prior 0 --linkage-weight 1 --off-panel-indels 7,0.25,5") "1" \
+is $(vg call --help 2>&1 | grep -A26 -- "--preset NAME" | tr -s ' \n' ' ' \
+     | grep -c -- "hifi: --read-phasing --regenotype --gap-open 1 --gap-extend 1 --mismap-min 0.05 --read-min-mapq 5 --insertion-nats 0 --hp-prior 0 --linkage-weight 1 --align-panel-indels --off-panel-indels 7,0.25,5 --hp-model hifi") "1" \
    "the --preset help lists the hifi settings"
 rm -f rl_hifi_pre.err rl_hifi_pre.vcf rl_hifi_long.vcf
 
@@ -2941,6 +2944,16 @@ is "$(if cmp -s hpm_none.vcf hpm_preset_ont.vcf; then echo same; else echo diff;
    "call: --preset ont differs from --preset ont --hp-model none (with matched tuning flags)"
 is "$(if cmp -s hpm_preset_ont.vcf hpm_preset_ont_explicit.vcf; then echo same; else echo diff; fi)" "same" \
    "call: --preset ont matches --preset ont --hp-model ont on non-empty HP reads"
+vg call hpm.gbz --read-likelihood --linkage-weight 0 --preset hifi --gam hpm.gam -s S > hpm_hifi_hdr.vcf 2>/dev/null
+grep -v '^#' hpm_hifi_hdr.vcf > hpm_preset_hifi.vcf
+vg call hpm.gbz --read-likelihood --linkage-weight 0 --preset hifi --hp-model none --align-panel-indels --insertion-nats 0 --gam hpm.gam -s S 2>/dev/null | grep -v '^#' > hpm_preset_hifi_none.vcf
+vg call hpm.gbz --read-likelihood --linkage-weight 0 --preset hifi --hp-model hifi --gam hpm.gam -s S 2>/dev/null | grep -v '^#' > hpm_preset_hifi_explicit.vcf
+is "$(grep -c '^##vg_call_hp_model=hifi$' hpm_hifi_hdr.vcf)" 1 \
+   "call: --preset hifi records ##vg_call_hp_model=hifi in VCF header"
+is "$(if cmp -s hpm_preset_hifi_none.vcf hpm_preset_hifi.vcf; then echo same; else echo diff; fi)" "diff" \
+   "call: --preset hifi differs from --preset hifi --hp-model none on non-empty HP reads"
+is "$(if cmp -s hpm_preset_hifi.vcf hpm_preset_hifi_explicit.vcf; then echo same; else echo diff; fi)" "same" \
+   "call: --preset hifi matches --preset hifi --hp-model hifi on non-empty HP reads"
 python3 -c '
 import gzip
 lines = ["base,strand,left,right,n,m,count,probability,logProbabilityDb"]
@@ -2978,4 +2991,4 @@ for flag in --consensus-repeat-ext --no-consensus-repeat-ext --consensus-boundar
     vg call hpm.gbz --read-likelihood --preset ont --hp-model ont --phased --read-consensus "$flag" --gam hpm.gam -s S > hpm_flag.vcf 2>/dev/null
     is "$?/$(grep -c '^#CHROM' hpm_flag.vcf)" "0/1" "call: $flag is accepted and emits VCF"
 done
-rm -f hpm.gfa hpm.vg hpm.gbz hpm.snarls hpm.json hpm.gam hpm4.json hpm4.gam hpm.pack hpm.csv hpm.csv.gz hpm_trunc.csv.gz hpm_bad.csv hpm_trunc.err hpm_bad.err hpm_ont.vcf hpm_ont4.vcf hpm_none4.vcf hpm_none_hdr.vcf hpm_none.vcf hpm_preset_ont.vcf hpm_preset_ont_explicit.vcf hpm_csv.vcf hpm_gz.vcf hpm_flag.vcf
+rm -f hpm.gfa hpm.vg hpm.gbz hpm.snarls hpm.json hpm.gam hpm4.json hpm4.gam hpm.pack hpm.csv hpm.csv.gz hpm_trunc.csv.gz hpm_bad.csv hpm_trunc.err hpm_bad.err hpm_ont.vcf hpm_ont4.vcf hpm_none4.vcf hpm_none_hdr.vcf hpm_none.vcf hpm_preset_ont.vcf hpm_preset_ont_explicit.vcf hpm_csv.vcf hpm_gz.vcf hpm_flag.vcf hpm_hifi_hdr.vcf hpm_preset_hifi.vcf hpm_preset_hifi_none.vcf hpm_preset_hifi_explicit.vcf

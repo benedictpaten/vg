@@ -18,7 +18,8 @@ struct BuiltinHpModelData {
     size_t uncompressed_size;
 };
 
-/// Return the built-in model entry for `name` (e.g. "ont" or "ont-r10.4.1-sup5.0.0"), or null.
+/// Return the built-in model entry for `name` (e.g. "ont", "ont-r10.4.1-sup5.0.0",
+/// "hifi", or "pacbio-revio-hifi-chr19cal"), or null.
 const BuiltinHpModelData* find_builtin_hp_model(const std::string& name);
 
 }  // namespace vg

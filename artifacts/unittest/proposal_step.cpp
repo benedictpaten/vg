@@ -13,6 +13,17 @@
 #include "../site_run.hpp"
 #include "../staged_site.hpp"
 #include "../vcf_record.hpp"
+#include "../../src/alignment_scorer.hpp"
+#include "../../src/sorted_vcf_writer.hpp"
+#include "../allele_likelihood.hpp"
+#include "../assembly_marks.hpp"
+#include "../block_records.hpp"
+#include "../flat_record_planner.hpp"
+#include "../genotype_linker.hpp"
+#include "../in_memory_read_source.hpp"
+#include "../read_likelihood_caller.hpp"
+#include "../read_strands.hpp"
+#include "../staged_site_emitter.hpp"
 #include "support/decomposition_pair.hpp"
 #include "support/nested_graph.hpp"
 
@@ -20,6 +31,7 @@
 #include <bdsg/overlays/path_position_overlays.hpp>
 
 #include <optional>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -504,6 +516,146 @@ TEST_CASE("match_diploid_clusters breaks equal-length ties deterministically",
         REQUIRE(assigned_ab[0] == assigned_ba[0]);
         REQUIRE(assigned_ab[1] == assigned_ba[1]);
     }
+}
+
+
+TEST_CASE("StagedSiteEmitter emits INFO/PINNED on pinned records and omits it on unpinned records",
+          "[proposal_step]") {
+    bdsg::HashGraph raw;
+    const handle_t h1 = raw.create_handle("CCGGAATTCCGG", 1);
+    const handle_t h2 = raw.create_handle("G", 2);
+    const handle_t h3 = raw.create_handle("A", 3);
+    const handle_t h4 = raw.create_handle("TTGGCCAATTGG", 4);
+    const handle_t h5 = raw.create_handle("C", 5);
+    const handle_t h6 = raw.create_handle("T", 6);
+    const handle_t h7 = raw.create_handle("AACCTTGGCCAA", 7);
+    raw.create_edge(h1, h2); raw.create_edge(h1, h3);
+    raw.create_edge(h2, h4); raw.create_edge(h3, h4);
+    raw.create_edge(h4, h5); raw.create_edge(h4, h6);
+    raw.create_edge(h5, h7); raw.create_edge(h6, h7);
+    const path_handle_t refp = raw.create_path_handle("chr1");
+    for (handle_t h : {h1, h2, h4, h5, h7}) {
+        raw.append_step(refp, h);
+    }
+    bdsg::PositionOverlay graph(&raw);
+    IntegratedSnarlFinder finder(raw);
+    DecompositionPair pair(raw, finder);
+    EditSnarlDecompositionOverlay overlay(pair.distance_index, raw);
+
+    InMemorySiteReadSource source;
+    QualAdjAlignmentScorer qual_scorer;
+    MatrixAlignmentScorer plain_scorer;
+    AlleleLikelihoodParams scoring;
+    GraphAlignedAlleleLikelihoodCalculator calc(graph, source, qual_scorer, plain_scorer, scoring);
+    ReadLikelihoodSnarlCaller genotyper(calc);
+
+    PhaseTable phases;
+    phases.freeze_for_render(false);
+    AlleleSplicer splicer(graph, overlay, phases);
+    GenotypeLinker linker;
+    ReadStrandTable read_strands;
+    BlockRecordWriter block_records;
+    AssemblyMarks assembly_marks(graph, overlay, splicer);
+    SortedVCFWriter writer("HG002");
+
+    StagedSite s_pinned;
+    s_pinned.id = ">1>4";
+    s_pinned.record_key = record_key_of(s_pinned.id);
+    s_pinned.net = find_snarl(overlay, raw, 1, 4);
+    s_pinned.alleles.ref_allele = 0;
+    s_pinned.alleles.walks = {{h1, h2, h4}, {h1, h3, h4}};
+    s_pinned.genotype = {0, 1};
+    s_pinned.ploidy = 2;
+    s_pinned.reference.path_name = "chr1";
+    s_pinned.reference.offset = 0;
+    s_pinned.score = std::make_unique<SiteScore>();
+    s_pinned.score->genotype_lls = {{{0, 0}, -20.0}, {{0, 1}, -2.0}, {{1, 1}, -20.0}};
+    s_pinned.score->gq = 18.0;
+    s_pinned.score->gq_undiscounted = 18.0;
+    s_pinned.score->gq_fraction = 0.9;
+    s_pinned.score->posterior = 0.99;
+    s_pinned.score->n_reads = 10;
+    s_pinned.score->allele_support = {5, 5};
+    ProposalStep::pin_genotype(s_pinned, {0, 1});
+
+    StagedSite s_unpinned;
+    s_unpinned.id = ">4>7";
+    s_unpinned.record_key = record_key_of(s_unpinned.id);
+    s_unpinned.net = find_snarl(overlay, raw, 4, 7);
+    s_unpinned.alleles.ref_allele = 0;
+    s_unpinned.alleles.walks = {{h4, h5, h7}, {h4, h6, h7}};
+    s_unpinned.genotype = {0, 1};
+    s_unpinned.ploidy = 2;
+    s_unpinned.reference.path_name = "chr1";
+    s_unpinned.reference.offset = 13;
+    s_unpinned.score = std::make_unique<SiteScore>();
+    s_unpinned.score->genotype_lls = {{{0, 0}, -20.0}, {{0, 1}, -2.0}, {{1, 1}, -20.0}};
+    s_unpinned.score->gq = 18.0;
+    s_unpinned.score->gq_undiscounted = 18.0;
+    s_unpinned.score->gq_fraction = 0.9;
+    s_unpinned.score->posterior = 0.99;
+    s_unpinned.score->n_reads = 10;
+    s_unpinned.score->allele_support = {5, 5};
+
+    unordered_map<size_t, StagedSite*> rendered = {{s_pinned.record_key, &s_pinned}, {s_unpinned.record_key, &s_unpinned}};
+    FlatRecordPlanner flat_records(FlatRecordPlanner::Parts{
+        .graph = graph,
+        .sites = overlay,
+        .splicer = splicer,
+        .linker = linker,
+        .phase_table = phases,
+        .read_strands = read_strands,
+        .rendered_sites = rendered,
+        .block_records = block_records,
+        .output = writer,
+    });
+    const string sample_name = "HG002";
+    StagedSiteEmitter emitter(StagedSiteEmitter::Parts{
+        .graph = graph,
+        .sites = overlay,
+        .genotyper = genotyper,
+        .splicer = splicer,
+        .linker = linker,
+        .phase_table = phases,
+        .read_strands = read_strands,
+        .rendered_sites = rendered,
+        .flat_records = flat_records,
+        .block_records = block_records,
+        .assembly_marks = assembly_marks,
+        .sample_name = sample_name,
+        .vcf_writer = writer,
+    });
+    StagedSiteEmitter::Options opts;
+    opts.consensus_alleles = true;
+    emitter.configure(opts);
+    emitter.add_header_lines(false);
+    genotyper.add_header_lines(writer);
+    emitter.write_site(s_pinned, {0, 1});
+    emitter.write_site(s_unpinned, {0, 1});
+
+    std::ostringstream vcf;
+    writer.set_contigs({{"chr1", graph.get_path_length(refp)}});
+    writer.write_variants(vcf);
+    const string text = vcf.str();
+    REQUIRE(text.find("##INFO=<ID=PINNED,Number=0,Type=Flag,") != string::npos);
+
+    string pinned_line;
+    string unpinned_line;
+    std::istringstream in(text);
+    for (string line; std::getline(in, line);) {
+        if (line.empty() || line[0] == '#') {
+            continue;
+        }
+        if (line.find(">1>4") != string::npos) {
+            pinned_line = line;
+        } else if (line.find(">4>7") != string::npos) {
+            unpinned_line = line;
+        }
+    }
+    REQUIRE(!pinned_line.empty());
+    REQUIRE(!unpinned_line.empty());
+    REQUIRE(pinned_line.find("PINNED") != string::npos);
+    REQUIRE(unpinned_line.find("PINNED") == string::npos);
 }
 
 }

@@ -459,8 +459,14 @@ static const vector<ReadLikelihoodOption>& read_likelihood_options() {
         {"preset NAME", Tier::calling, TOP, &READ_LIKELIHOOD,
          text(FIELD(preset)),
          "set options to values suited to a read type;\n"
-         "options given explicitly keep their values:\n"
-         "{presets}"},
+         "options given explicitly keep their values\n"
+         "(hifi phasing is experimental):\n"
+         "{presets}\n"
+         "hifi + --read-consensus also sets: --consensus-method plegma\n"
+         "(when built with plegma) --consensus-min-gain 4\n"
+         "--consensus-hp-min-run 0 --consensus-no-backbone\n"
+         "--consensus-repeat-ext --consensus-boundary-flanks\n"
+         "--consensus-keep-repeat-runs --consensus-pin-phased-hp"},
         {"enumerate-support", Tier::calling, TOP, &READ_LIKELIHOOD,
          flag(FIELD(enumerate_support)),
          "take candidate alleles from read support, which\n"
@@ -580,14 +586,16 @@ static const vector<ReadLikelihoodOption>& read_likelihood_options() {
          "plegma's partial order alignment of the reads,\n"
          "in a vg built with plegma\n"
          "[plegma on ont/hifi/no-preset if available, else vote; vote on illumina]",
-         {{"ont", "plegma", NOT_LISTED, read_consensus_on},
+         {{"ont", "plegma", 15, read_consensus_on},
           {"hifi", "plegma", NOT_LISTED, read_consensus_on}}},
         {"hp-model=NAME|FILE|none", Tier::calling, READ_SCORING, &READ_LIKELIHOOD,
          text(FIELD(hp_model)),
          "homopolymer error model for likelihood scoring and\n"
-         "plegma consensus: a built-in name (ont), a shasta2\n"
-         "CSV/CSV.gz file, or none to disable [ont on --preset ont]",
-         {{"ont", "ont", 13}}},
+         "plegma consensus: a built-in name (ont, hifi), a\n"
+         "shasta2 CSV/CSV.gz file, or none to disable\n"
+         "[ont on ont; hifi on hifi]",
+         {{"ont", "ont", 13},
+          {"hifi", "hifi", 13}}},
         {"consensus-min-gain=N", Tier::advanced, READ_CONSENSUS_HELP, &READ_CONSENSUS,
          number(FIELD(read_consensus.min_gain)),
          string()
@@ -608,7 +616,7 @@ static const vector<ReadLikelihoodOption>& read_likelihood_options() {
          "keep the called length of homopolymer runs of at\n"
          "least N bases; 0 disables the rule [{}; 10 on ont\n"
          "with --hp-model, {hifi} on hifi]",
-         {{"ont", "10", NOT_LISTED, with_hp_model},
+         {{"ont", "10", 16, with_hp_model},
           {"hifi", "0", NOT_LISTED}}},
         {"consensus-max-reads=N", Tier::advanced, READ_CONSENSUS_HELP, &READ_CONSENSUS,
          number<int64_t>(FIELD(read_consensus.consensus.max_reads), below(1), "must be 1 or more"),
@@ -627,7 +635,7 @@ static const vector<ReadLikelihoodOption>& read_likelihood_options() {
          flag(FIELD(read_consensus.consensus.repeat_consensus_ext)),
          "widen linear repeat bounds for consensus\n"
          "[on for ont/hifi with --hp-model]",
-         {{"ont", nullptr, NOT_LISTED, with_hp_model},
+         {{"ont", nullptr, 17, with_hp_model},
           {"hifi", nullptr, NOT_LISTED, with_hp_model}}},
         {"no-consensus-repeat-ext", Tier::advanced, READ_CONSENSUS_HELP, &READ_CONSENSUS,
          flag(FIELD(read_consensus.consensus.repeat_consensus_ext), false),
@@ -771,14 +779,14 @@ static const vector<ReadLikelihoodOption>& read_likelihood_options() {
          "0 on ont/hifi with --hp-model, 0.9/-1.8 with none",
          {{"ont", "0", 7, with_hp_model, true},
           {"ont", "0.9", NOT_LISTED, without_hp_model},
-          {"hifi", "0", NOT_LISTED, with_hp_model},
-          {"hifi", "-1.8", 7, without_hp_model}}},
+          {"hifi", "0", 7, with_hp_model},
+          {"hifi", "-1.8", NOT_LISTED, without_hp_model}}},
         {"align-panel-indels", Tier::advanced, READ_SCORING, &READ_LIKELIHOOD,
          flag(FIELD(likelihood.align_panel_indels)),
          "align spanning reads to panel indel candidates\n"
          "outside pure HP snarls [on with --hp-model]",
          {{"ont", nullptr, 11, with_hp_model, true},
-          {"hifi", nullptr, NOT_LISTED, with_hp_model, true}}},
+          {"hifi", nullptr, 11, with_hp_model, true}}},
         {"no-align-panel-indels", Tier::advanced, READ_SCORING, &READ_LIKELIHOOD,
          flag(FIELD(likelihood.align_panel_indels), false),
          "do not align spanning reads to panel indel\n"
@@ -1284,6 +1292,10 @@ static string preset_help() {
         for (const ReadLikelihoodOption& row : read_likelihood_options()) {
             for (const PresetValue& setting : row.presets) {
                 if (setting.preset == preset && setting.place != NOT_LISTED) {
+                    if (row.name() == "consensus-method" && setting.value != nullptr
+                        && string(setting.value) == "plegma" && !have_plegma()) {
+                        continue;
+                    }
                     items[setting.place] = "--" + row.name()
                         + (setting.value != nullptr ? string(" ") + setting.value : "");
                 }

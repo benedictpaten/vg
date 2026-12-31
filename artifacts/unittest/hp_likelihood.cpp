@@ -162,6 +162,41 @@ TEST_CASE("Built-in quantized ONT homopolymer model loads with RC symmetry and H
         REQUIRE(error.empty());
     }
 
+    // Built-in HiFi model (HPM2) loads cleanly, has RC symmetry and pooled P(n) priors.
+    const BuiltinHpModelData* hifi_meta = find_builtin_hp_model("hifi");
+    REQUIRE(hifi_meta != nullptr);
+    REQUIRE(find_builtin_hp_model("pacbio-revio-hifi-chr19cal") == hifi_meta);
+    REQUIRE(hifi_meta->compressed_size > 0);
+    REQUIRE(hifi_meta->compressed_size < 100 * 1024);
+    auto hifi = HomopolymerModel::builtin("hifi", error);
+    REQUIRE(hifi != nullptr);
+    REQUIRE(error.empty());
+    REQUIRE(hifi->max_n() >= 20);
+    REQUIRE(hifi->max_m() >= hifi->max_n());
+    REQUIRE(hifi->covers(HP_BASE_A, 10));
+    REQUIRE(hifi->prior_count(2) > 0);
+    for (int n : {2, 5, 10, 20}) {
+        for (int m : {n - 1, n, n + 1}) {
+            const double p0 = hifi->ln_prob(HP_BASE_A, HP_FLANK_UNKNOWN, HP_FLANK_UNKNOWN, n, m,
+                                            HP_STRAND_FWD);
+            const double p1 = hifi->ln_prob(HP_BASE_T, HP_FLANK_UNKNOWN, HP_FLANK_UNKNOWN, n, m,
+                                            HP_STRAND_REV);
+            REQUIRE(p0 == Approx(p1).margin(1e-12));
+        }
+    }
+    const string hifi_csv = hifi->to_shasta2_csv();
+    TempFile hifi_csv_file(hifi_csv, ".csv");
+    auto hifi_reloaded = HomopolymerModel::load(hifi_csv_file.path, error);
+    REQUIRE(hifi_reloaded != nullptr);
+    for (int n = 2; n <= hifi->max_n(); ++n) {
+        REQUIRE(hifi_reloaded->prior_count(n) == hifi->prior_count(n));
+    }
+    if (have_plegma()) {
+        auto hpm = parse_plegma_model(hifi_csv, error);
+        REQUIRE(hpm != nullptr);
+        REQUIRE(error.empty());
+    }
+
     // Unknown built-in name fails cleanly.
     REQUIRE(HomopolymerModel::builtin("does_not_exist", error) == nullptr);
     REQUIRE(!error.empty());
@@ -673,6 +708,18 @@ TEST_CASE("measure_pure_homopolymer_span and score_pure_homopolymer_row match mo
         REQUIRE(score_pure_homopolymer_allele(*model, site, a, 5, HP_STRAND_FWD)
                 == Approx(expected));
     }
+}
+
+TEST_CASE("Built-in HiFi homopolymer model P(n) priors decay monotonically", "[hp_likelihood]") {
+    string err;
+    auto model = HomopolymerModel::builtin("hifi", err);
+    REQUIRE(model != nullptr);
+    REQUIRE(model->max_n() >= 20);
+    for (int n = 2; n < 20; ++n) {
+        INFO("n=" << n << " count[n]=" << model->prior_count(n) << " count[n+1]=" << model->prior_count(n + 1));
+        REQUIRE(model->prior_count(n) >= model->prior_count(n + 1));
+    }
+    REQUIRE(model->prior_count(2) > 100 * model->prior_count(8));
 }
 
 }  // namespace unittest
