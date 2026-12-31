@@ -5,6 +5,7 @@
  * The step of the read-likelihood caller that puts the alleles a proposer builds into the calls.
  */
 
+#include <limits>
 #include <functional>
 #include <iostream>
 #include <optional>
@@ -31,9 +32,12 @@ optional<Traversal> join_walks(const vector<StagedSite*>& sites, const SiteRun& 
                                bool by_reference = false);
 
 /// Return the nodes path `path` has from `start` to `end`, both included, as `start` and `end` read them:
-/// the shortest such stretch of it, or nothing where it does not go from the one to the other.
+/// the shortest such stretch of it, or nothing where it does not go from the one to the other, or has more than
+/// `max_bases` bases between them, and then `too_long`, where given, is set.
 optional<vector<handle_t>> path_between(const PathPositionHandleGraph& graph, const path_handle_t& path,
-                                        const handle_t& start, const handle_t& end);
+                                        const handle_t& start, const handle_t& end,
+                                        size_t max_bases = std::numeric_limits<size_t>::max(),
+                                        bool* too_long = nullptr);
 
 /// Give `allele` the walk `walk` where that spells its bases between its first and last node,
 /// and `walk` with changes to its steps where it does not. Leave it with no walk where there is

@@ -1,3 +1,4 @@
+#include "first_exception.hpp"
 #include "site_read_source.hpp"
 #include "limit_counts.hpp"
 #include "../src/utility.hpp"
@@ -799,13 +800,18 @@ void WindowedSiteReadSource::for_each_read_below_floor(
     }
     const vector<pair<nid_t, nid_t>> merged = merge_ranges(ranges);
     below_floor_fetch = true;
-    fetch_span_keyed(ranges, [&](Alignment& aln, uint64_t) {
-        if (touches(aln, merged)) {
-            SiteRead read;
-            read.aln = &aln;
-            iteratee(read);
-        }
-    });
+    try {
+        fetch_span_keyed(ranges, [&](Alignment& aln, uint64_t) {
+            if (touches(aln, merged)) {
+                SiteRead read;
+                read.aln = &aln;
+                iteratee(read);
+            }
+        });
+    } catch (...) {
+        below_floor_fetch = false;
+        throw;
+    }
     below_floor_fetch = false;
 }
 
@@ -2028,7 +2034,10 @@ size_t TabixGafSiteReadSource::fetch_span_keyed(
     // Reads dropped for having the name and start of an earlier read.
     size_t fetch_dropped = 0;
     // A fetch happens inside the OpenMP parallel region that visits the sites, which an exception
-    // must not leave. A failed fetch also means a site cannot be scored, so report it and exit.
+    // must not leave. A failed fetch also means a site cannot be scored, so report it and exit. What `iteratee`
+    // throws is the caller's: the fetch is read to its end, so that the next one starts clean, and then it is
+    // thrown on.
+    FirstException thrown;
     try {
         ThreadState& state = thread_state();
 
@@ -2051,7 +2060,7 @@ size_t TabixGafSiteReadSource::fetch_span_keyed(
                 ++fetch_dropped;
                 return;
             }
-            iteratee(*aln, record_key);
+            thrown.run([&]() { iteratee(*aln, record_key); });
         };
 
         // Look up each run of nearby node IDs once, in order. A fetch over many node IDs made
@@ -2118,6 +2127,7 @@ size_t TabixGafSiteReadSource::fetch_span_keyed(
         cerr << "error[vg::TabixGafSiteReadSource] " << e.what() << endl;
         exit(EXIT_FAILURE);
     }
+    thrown.rethrow();
     return fetch_dropped;
 }
 
@@ -2604,7 +2614,10 @@ size_t GafBaseSiteReadSource::fetch_span_keyed(
     // Reads dropped for having the name and start of an earlier read.
     size_t fetch_dropped = 0;
     // A fetch happens inside the OpenMP parallel region that visits the sites, which an exception
-    // must not leave. A failed fetch also means a site cannot be scored, so report it and exit.
+    // must not leave. A failed fetch also means a site cannot be scored, so report it and exit. What `iteratee`
+    // throws is the caller's: the fetch is read to its end, so that the next one starts clean, and then it is
+    // thrown on.
+    FirstException thrown;
     try {
         ThreadState& state = threads.mine();
         if (state.depth == state.processes.size()) {
@@ -2633,7 +2646,7 @@ size_t GafBaseSiteReadSource::fetch_span_keyed(
                 ++fetch_dropped;
                 return;
             }
-            iteratee(*aln, record_key);
+            thrown.run([&]() { iteratee(*aln, record_key); });
         };
 
         // Ask for each run of nearby node IDs once, as the tabix source looks each up once. With one
@@ -2707,6 +2720,7 @@ size_t GafBaseSiteReadSource::fetch_span_keyed(
         cerr << "error[vg::GafBaseSiteReadSource] " << e.what() << endl;
         exit(EXIT_FAILURE);
     }
+    thrown.rethrow();
     return fetch_dropped;
 }
 

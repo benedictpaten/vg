@@ -454,6 +454,33 @@ TEST_CASE("The reference's nodes between two sites are its own, whichever way th
     REQUIRE(!path_between(positioned, ref, on(1), on(4, true)));
     REQUIRE(!path_between(positioned, ref, on(1), on(3)));
 
+    // A site with no call is crossed as the reference does, whatever its walks' lengths, and by the shortest
+    // walk only without it. The nodes of the site are those of all its walks either way.
+    for (const bool with : {true, false}) {
+        const optional<path_handle_t> path = with ? optional<path_handle_t>(ref) : std::nullopt;
+        optional<UncalledCrossing> crossing = cross_uncalled(positioned, path, on(1), on(4), 100);
+        REQUIRE(crossing);
+        REQUIRE(crossing->nodes == vector<handle_t>{on(1), on(with ? 2 : 3), on(4)});
+        REQUIRE(crossing->by_reference == with);
+        REQUIRE(crossing->bases == (with ? 8 : 1));
+        std::ranges::sort(crossing->inside);
+        REQUIRE(crossing->inside == vector<nid_t>{1, 2, 3, 4});
+    }
+    // The reference is not taken where it does not go that way, and a site it has too many bases in is not
+    // crossed, though there is a shorter walk.
+    REQUIRE(!cross_uncalled(positioned, ref, on(1), on(3), 100)->by_reference);
+    REQUIRE(cross_uncalled(positioned, ref, on(1), on(4), 8)->by_reference);
+    REQUIRE(!cross_uncalled(positioned, ref, on(1), on(4), 7));
+    REQUIRE(cross_uncalled(positioned, std::nullopt, on(1), on(4), 7));
+    for (const bool turned : {false, true}) {
+        const handle_t from = turned ? on(4, true) : on(1), to = turned ? on(1, true) : on(4);
+        bool too_long = false;
+        REQUIRE(path_between(positioned, ref, from, to, 8, &too_long));
+        REQUIRE(!too_long);
+        REQUIRE(!path_between(positioned, ref, from, to, 7, &too_long));
+        REQUIRE(too_long);
+    }
+
     // The reference allele of a run is joined by the reference's junctions, and a strand by its own.
     StagedSite first, last;
     first.alleles.walks = {{on(4), on(1)}};

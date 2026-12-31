@@ -24,10 +24,14 @@
 #include <vector>
 
 #include <omp.h>
+#include <htslib/bgzf.h>
+#include <htslib/tbx.h>
+#include <bdsg/hash_graph.hpp>
 
 #include "../../src/unittest/catch.hpp"
 #include "../site_read_source.hpp"
 #include "../../src/annotation.hpp"
+#include "../../src/utility.hpp"
 
 namespace vg {
 namespace unittest {
@@ -616,6 +620,47 @@ TEST_CASE("Secondary records are only given to a fetch of secondaries", "[site_r
     std::ranges::sort(secondaries);
     REQUIRE(secondaries == vector<string>{"r@12", "s@10"});
     REQUIRE(names_for(source, {{10, 12}}) == vector<string>{"r"});
+}
+
+TEST_CASE("What a fetch's caller throws reaches it, and leaves the next fetch as any other",
+          "[site_read_source][pool_links]") {
+    // Two reads, one below the floor, on nodes 1 and 2 of a graph, in a GAF with its index.
+    bdsg::HashGraph graph;
+    for (const nid_t id : {1, 2}) {
+        graph.create_handle("ACGT", id);
+    }
+    graph.create_edge(graph.get_handle(1), graph.get_handle(2));
+    const string gaf = temp_file::create();
+    BGZF* out = bgzf_open(gaf.c_str(), "w");
+    const string lines = "low\t8\t0\t8\t+\t>1>2\t8\t0\t8\t8\t8\t2\tcs:Z::8\n"
+                         "high\t8\t0\t8\t+\t>1>2\t8\t0\t8\t8\t8\t60\tcs:Z::8\n";
+    REQUIRE(bgzf_write(out, lines.data(), lines.size()) == (ssize_t)lines.size());
+    REQUIRE(bgzf_close(out) == 0);
+    REQUIRE(tbx_index_build(gaf.c_str(), 0, &tbx_conf_gaf) == 0);
+    SiteReadFilter filter;
+    filter.min_mapq = 5;
+    TabixGafSiteReadSource source(graph, gaf, gaf + ".tbi", filter);
+    auto below = [&](bool fail) {
+        vector<string> names;
+        source.for_each_read_below_floor({{1, 2}}, [&](const SiteRead& read) {
+            if (fail) {
+                throw runtime_error("the caller's");
+            }
+            names.push_back(read.aln->name());
+        });
+        return names;
+    };
+    auto above = [&]() {
+        vector<string> names;
+        source.for_each_read_uncached({{1, 2}}, [&](const SiteRead& read) {
+            names.push_back(read.aln->name());
+        });
+        return names;
+    };
+    REQUIRE_THROWS_AS(below(true), runtime_error);
+    REQUIRE(above() == vector<string>{"high"});
+    REQUIRE(below(false) == vector<string>{"low"});
+    REQUIRE(above() == vector<string>{"high"});
 }
 
 TEST_CASE("An in-memory source leaves out records marked secondary by their GAF tag", "[site_read_source][pool_links]") {
