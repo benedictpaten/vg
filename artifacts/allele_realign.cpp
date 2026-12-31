@@ -403,8 +403,7 @@ PairChoice choose_pair(const PairFit& other, const PairFit& pair) {
         return {true, "score"};
     }
     const bool half_places = pair.unexplained > MOST_UNEXPLAINED && 2 * other.unexplained <= pair.unexplained;
-    const bool fits_worse = (double)(pair.score - other.score) > margin;
-    if ((double)pair.placed < (1.0 - PLACED_MARGIN) * (double)other.placed && half_places && !fits_worse) {
+    if ((double)pair.placed < (1.0 - PLACED_MARGIN) * (double)other.placed && half_places) {
         return {true, "fewer-reads"};
     }
     PairChoice choice;
@@ -420,7 +419,7 @@ PairChoice choose_pair(const PairFit& other, const PairFit& pair) {
     if (!half_places && !(pair.unspanned > 0 && 2 * other.unspanned <= pair.unspanned)) {
         against("not-half");
     }
-    if (fits_worse) {
+    if ((double)(pair.score - other.score) > margin) {
         against("score");
     }
     if (choice.by.empty()) {
