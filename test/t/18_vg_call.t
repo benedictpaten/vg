@@ -9,7 +9,7 @@ PATH=../bin:$PATH # for vg
 # FORMAT field shifts every later one, which broke four assertions here that were not
 # testing field order at all -- one of them silently compared BL against a GQ threshold.
 
-plan tests 279
+plan tests 280
 
 # Toy example of hand-made pileup (and hand inspected truth) to make sure some
 # obvious (and only obvious) SNPs are detected by vg call
@@ -1512,7 +1512,7 @@ RCNOVEL=TGCATGCAAGTCGATCGGATTACAGCTAGCTAGGATCCATGCAATGCCGTAAGCTTGCAT
 } > rcn.gfa
 vg gbwt -G rcn.gfa --gbz-format -g rcn.gbz --set-reference GRCh 2>/dev/null
 rcn_match() { printf '{"position":{"node_id":"%s"},"edit":[{"from_length":%s,"to_length":%s}]}' $1 $2 $2; }
-for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13; do
   printf '{"name":"x%s","mapping_quality":60,"sequence":"%sA%sC%sA%s","path":{"mapping":[%s,%s,%s,%s,%s,%s,%s]}}\n' \
     $i $RCN1 $RCN4 $RCN7 $RCN10 "$(rcn_match 1 40)" "$(rcn_match 2 1)" "$(rcn_match 4 30)" \
     "$(rcn_match 5 1)" "$(rcn_match 7 30)" "$(rcn_match 8 1)" "$(rcn_match 10 40)"
@@ -1706,7 +1706,16 @@ EOF
       --preset hifi --read-consensus --assemble-alleles --progress -s samp -t 4 > ref.vcf 2> ref.err
   is "$(grep -c 'crosses 1 sites with no call: 3997 bases between its members on the strands, 4033 on the reference' ref.err) $(grep -c 'result=taken' ref.err) $(awk 'NR == FNR { ref = $0; next } !/^#/ { n++; wrong += substr(ref, $2, length($4)) != $4 } END { print (n > 100), wrong + 0 }' ref.fa ref.vcf)" "1 1 1 0" \
      "call: --assemble-alleles writes the reference's own bases for a unit across a site with no call, whose shortest walk is not the reference's"
-  rm -f ref.gfa ref.reads.fa ref.fa ref.gbz ref.dist ref.longread.withzip.min ref.longread.zipcodes ref.gaf \
+  # Without the reads across it no contig has it either, and what is filled in there is no change.
+  awk -F '\t' '$6 !~ /[<>]18[78]([<>]|$)/' ref.gaf > ref.none.gaf
+  vg gamsort -G ref.none.gaf 2>/dev/null | bgzip > ref.sorted.gaf.gz
+  tabix -f -p gaf ref.sorted.gaf.gz
+  vg call ref.gbz --read-likelihood --phased --gaf-reads ref.sorted.gaf.gz --gaf-index ref.sorted.gaf.gz.tbi \
+      --preset hifi --read-consensus --assemble-alleles --progress -s samp -t 4 > ref.vcf 2> ref.err
+  # The site is after 49 stretches of 999 bases, 48 of one and one of 20 kb.
+  is "$(grep -c 'crosses 1 sites with no call' ref.err) $(grep -c 'fills cross sites with no call, 1 as the reference does and 0 that it does not cross' ref.err) $(grep -v '^#' ref.vcf | awk '$2 >= 69998 && $2 <= 70036' | wc -l | tr -d ' ') $(awk 'NR == FNR { ref = $0; next } !/^#/ { n++; wrong += substr(ref, $2, length($4)) != $4 } END { print (n > 100), wrong + 0 }' ref.fa ref.vcf)" "1 2 0 1 0" \
+     "and writes no change at the site where no read crosses it and the alleles are filled in there"
+  rm -f ref.gfa ref.reads.fa ref.fa ref.gbz ref.dist ref.longread.withzip.min ref.longread.zipcodes ref.gaf ref.none.gaf \
       ref.sorted.gaf.gz ref.sorted.gaf.gz.tbi ref.vcf ref.err
   # A chromosome with a bubble of one base every kilobase, and on 60 kb of it as many reads again of a sequence that
   # the graph does not have, 3% unlike it, as those of another chromosome's copy are.
@@ -1752,7 +1761,7 @@ EOF
   rm -f div.gfa div.reads.fq div.gbz div.dist div.longread.withzip.min div.longread.zipcodes div.gam \
       div.vcf div.err div.off.vcf div.off.err
 else
-  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13; do
     TODO="hifiasm or minimap2 is not on PATH" is "not run" "run" "call: --assemble-alleles"
   done
 fi
