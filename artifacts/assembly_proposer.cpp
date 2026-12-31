@@ -5019,6 +5019,9 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
            << (unit.divergent ? " (divergent unit)" : unit.repeat ? " (repeat unit)" : "")
            << ' ' << detail.str() << ";runs=" << lengths.same << ',' << lengths.taken << ','
            << lengths.left << endl;
+    if (taken) {
+        report << open_lines(paths, "[vg call] assembly unit " + unit.name + " site " + label);
+    }
     const size_t marks = counts.unused.size();
     mark(parts, *selected.top_level[members.front()], *selected.top_level[members.back()],
          MarkKind::unit_path, detail.str(), counts);

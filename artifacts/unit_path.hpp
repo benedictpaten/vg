@@ -184,6 +184,35 @@ struct UnitPaths {
     /// `open_order` are a reason to doubt what sequence the alleles have.
     size_t open_unitigs = 0;
     size_t open_bases = 0;
+    /// Another pair that is as good but for one read or difference, and where these paths differ from it.
+    /// It is for the report: nothing is decided by it.
+    struct OpenPair {
+        /// What the other pair is: the same unitigs joined another way, by the strands changing tails or in
+        /// another order, or a unitig taken less often than here, or more often.
+        enum class Kind { phase, order, fewer, more };
+        /// A place on a strand's path.
+        struct Place {
+            int strand = 0;
+            /// Which unitig of the path it is (`ScaffoldInterval::place`): that one itself, or the join
+            /// before it, or, where `after`, the end of the path after it.
+            size_t unitig = 0;
+            bool after = false;
+            /// The unitigs there, with the way round they are.
+            string names;
+        };
+        Kind kind = Kind::phase;
+        /// How much more it costs.
+        double dearer = 0.0;
+        /// The unitig that it takes less often or more often.
+        string unitig;
+        /// Where that is on these paths, which may be nowhere for one that is to be taken more often.
+        vector<Place> copies;
+        /// The joins, and the ends at a flank, that these paths have and it has not. One that they have
+        /// twice and it has once is here twice, as nothing says which of the two it is.
+        vector<Place> joins;
+    };
+    /// Each such pair that the search came to, once.
+    vector<OpenPair> open_pairs;
     /// With `trace_units`, how many stretches of this unit's paths could as well be another unit's: a
     /// path of each takes the same two unitigs, and goes from the one to the other its own way. The
     /// two ways could change places, for the same cost and other alleles. And how long this unit's
@@ -230,6 +259,10 @@ struct UnitPaths {
     /// `UnitPathOptions::short_arms` is not set, or `no-telomere` where there are `bare_ends`.
     string declined;
 };
+
+/// Return a line for each of the `open_pairs` of `paths`, each after `about`, with where on their alleles,
+/// as these are now, each join and unitig is: a join as the overlap before it.
+string open_lines(const UnitPaths& paths, const string& about);
 
 /// Return whether `bases` end in a telomere of the repeat `motif`: some 1,000 bases of them, of which the
 /// first is among the last 5,000 or so, are copies of `motif` for half or more. What comes after may be the

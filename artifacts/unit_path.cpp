@@ -6,6 +6,7 @@
 #include <cmath>
 #include <deque>
 #include <fstream>
+#include <iomanip>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -323,6 +324,13 @@ private:
     /// at how many. It is none where it is another pair, or where the only place is the end of the
     /// chromosome.
     optional<size_t> tails_changed(const array<Path, 2>& paths, const PathPair& other) const;
+
+    /// Return where `paths`, which are `best`, differ from `other`.
+    UnitPaths::OpenPair differing(const PathPair& best, const PathPair& other,
+                                  const array<Path, 2>& paths) const;
+
+    /// Set in `found` the pairs that `answer` has as good as `paths`, its best.
+    void list_open(const PathAnswer& answer, const array<Path, 2>& paths, UnitPaths& found) const;
 
     /// Return whether there may be two paths that take some unitig less often than `flow`.
     bool other_than(const Flow& flow) const;
@@ -1026,6 +1034,84 @@ void UnitTracer::say_how_sure(const PathAnswer& answer, const Flow& flow, const 
             found.open_order += !changes;
         }
     }
+    list_open(answer, paths, found);
+}
+
+UnitPaths::OpenPair UnitTracer::differing(const PathPair& best, const PathPair& other,
+                                          const array<Path, 2>& paths) const {
+    UnitPaths::OpenPair open{.dearer = other.cost - best.cost};
+    // The joins, either way round, and the unitigs at the flanks on each side, that it has fewer of.
+    auto either_way = [](size_t x, size_t y) { return std::min(pair(x, y), pair(flip(y), flip(x))); };
+    set<pair<size_t, size_t>> gone;
+    for (size_t s = 0; s < steps.size(); ++s) {
+        if (best.steps[s] > other.steps[s]) {
+            gone.insert(either_way(steps[s].from, steps[s].to));
+        }
+    }
+    const Flow here = as_flow(best), there = as_flow(other);
+    array<map<size_t, int>, 2> ends;
+    for (int strand = 0; strand < 2; ++strand) {
+        for (int side = 0; side < 2; ++side) {
+            ++ends[side][here.ends[strand][side]->unitig];
+            --ends[side][there.ends[strand][side]->unitig];
+        }
+    }
+    for (int strand = 0; strand < 2; ++strand) {
+        const vector<size_t> passed = paths[strand].unitigs();
+        if (ends[0][passed.front()] > 0) {
+            open.joins.push_back({strand, 1, false, unitigs[passed.front()].first});
+        }
+        for (size_t i = 0; i + 1 < passed.size(); ++i) {
+            if (gone.contains(either_way(passed[i], passed[i + 1]))) {
+                open.joins.push_back({strand, i + 2, false,
+                                      unitigs[passed[i]].first + " " + unitigs[passed[i + 1]].first});
+            }
+        }
+        if (ends[1][passed.back()] > 0) {
+            open.joins.push_back({strand, passed.size(), true, unitigs[passed.back()].first});
+        }
+    }
+    return open;
+}
+
+void UnitTracer::list_open(const PathAnswer& answer, const array<Path, 2>& paths, UnitPaths& found) const {
+    using Kind = UnitPaths::OpenPair::Kind;
+    // One pair can be the cheapest without each of several joins.
+    set<pair<vector<int>, vector<array<size_t, 2>>>> listed;
+    for (const optional<PathPair>& other : answer.rejoined) {
+        if (!other || !listed.emplace(other->steps, other->fits).second) {
+            continue;
+        }
+        const optional<size_t> changes = tails_changed(paths, *other);
+        if (changes && *changes == 0) {
+            // Only what is past the end of a chromosome changes.
+            continue;
+        }
+        UnitPaths::OpenPair open = differing(*answer.best, *other, paths);
+        open.kind = changes ? Kind::phase : Kind::order;
+        found.open_pairs.push_back(std::move(open));
+    }
+    for (const auto& [kind, dearer, others] : {tuple(Kind::fewer, &answer.fewer, &answer.with_fewer),
+                                               tuple(Kind::more, &answer.more, &answer.with_more)}) {
+        for (size_t u = 0; u < own.size(); ++u) {
+            if ((*dearer)[u] > OPEN_MARGIN || !(*others)[u]) {
+                continue;
+            }
+            UnitPaths::OpenPair open = differing(*answer.best, *(*others)[u], paths);
+            open.kind = kind;
+            const string& name = unitigs[2 * u].first;
+            open.unitig = name.substr(0, name.size() - 1);
+            for (int strand = 0; strand < 2; ++strand) {
+                const vector<size_t> passed = paths[strand].unitigs();
+                for (size_t i = 0; i < passed.size(); ++i) {
+                    if (passed[i] / 2 == u) {
+                        open.copies.push_back({strand, i + 1, false, unitigs[passed[i]].first});
+                    }
+                }
+            }
+            found.open_pairs.push_back(std::move(open));
+        }
+    }
 }
 
 bool UnitTracer::other_than(const Flow& flow) const {
@@ -1266,13 +1352,16 @@ optional<ScaffoldedAllele> UnitTracer::spell(const Path& path, int strand, vecto
         const NamedBases* source;
         size_t from;
         size_t to;
+        /// `ScaffoldInterval::place`.
+        size_t place = 0;
     };
     vector<Stretch> stretches;
     if (path.start->contig) {
         stretches.push_back({&contigs[*path.start->contig], path.start->contig_from, path.start->contig_to});
     }
+    size_t place = 1;
     stretches.push_back({&unitigs[path.start->unitig], path.start->at,
-                         unitigs[path.start->unitig].second.size()});
+                         unitigs[path.start->unitig].second.size(), place});
     // Take `bases` off the end, over as many stretches as that is. The start is not passed.
     auto take_off = [&](size_t bases) {
         while (bases > 0 && !stretches.empty()) {
@@ -1292,7 +1381,7 @@ optional<ScaffoldedAllele> UnitTracer::spell(const Path& path, int strand, vecto
             stretches.push_back({&contigs[*step.contig], step.contig_from, step.contig_to});
         }
         stretches.push_back({gap && step.to / 2 == *gap / 2 ? &unitigs[*gap] : &next, step.overlap,
-                             next.second.size()});
+                             next.second.size(), ++place});
     }
     const NamedBases& last = unitigs[path.stop->unitig];
     if (!take_off(last.second.size() - path.stop->at)) {
@@ -1316,7 +1405,7 @@ optional<ScaffoldedAllele> UnitTracer::spell(const Path& path, int strand, vecto
         allele.bases.append(one.source->second, one.from, one.to - one.from);
         allele.provenance.push_back(ScaffoldInterval{
             .from = at, .to = allele.bases.size(), .from_contig = true, .source = one.source->first,
-            .source_from = (int64_t)one.from, .source_to = (int64_t)one.to});
+            .source_from = (int64_t)one.from, .source_to = (int64_t)one.to, .place = one.place});
         if (!allele.contigs.empty()) {
             allele.junctions.push_back(ScaffoldJunction::dovetail);
         }
@@ -1718,6 +1807,12 @@ PathAnswer UnitTracer::part_of(const PathAnswer& answer, const PathProblem& prob
     };
     PathAnswer part;
     part.best = share_of(*answer.best);
+    // The unit's share of another answer, which costs as much more than its best as that answer does.
+    auto other_share = [&](const PathPair& all) {
+        PathPair own = share_of(all);
+        own.cost = part.best->cost + all.cost - answer.best->cost;
+        return own;
+    };
     part.proved = answer.proved;
     part.margins_proved = answer.margins_proved;
     part.least = part.best->cost - (answer.best->cost - answer.least);
@@ -1736,19 +1831,23 @@ PathAnswer UnitTracer::part_of(const PathAnswer& answer, const PathProblem& prob
         }
         part.without[j] = answer.without[of_all];
         if (const optional<PathPair>& other = answer.rejoined[of_all]; other && differs(*other)) {
-            part.rejoined[j] = share_of(*other);
+            part.rejoined[j] = other_share(*other);
         }
     }
     part.fewer.assign(times.size(), none);
     part.more.assign(times.size(), none);
+    part.with_fewer.resize(times.size());
+    part.with_more.resize(times.size());
     for (size_t u = 0; u < times.size(); ++u) {
         // Where the search for it did not end it may be any unit's that it is about.
         const optional<PathPair>&fewer = answer.with_fewer[u], &more = answer.with_more[u];
         if (fewer ? differs(*fewer) : times[u] > 0) {
             part.fewer[u] = answer.fewer[u];
+            part.with_fewer[u] = fewer ? optional(other_share(*fewer)) : nullopt;
         }
         if (!more || differs(*more)) {
             part.more[u] = answer.more[u];
+            part.with_more[u] = more ? optional(other_share(*more)) : nullopt;
         }
     }
     return part;
@@ -1875,6 +1974,61 @@ PoolPaths UnitTracer::run_all(vector<UnitTracer>& units) {
     return pool;
 }
 
+}
+
+string open_lines(const UnitPaths& paths, const string& about) {
+    using OpenPair = UnitPaths::OpenPair;
+    std::ostringstream lines;
+    // Where a unitig of a strand's path is on its allele, or, of one that gives the allele no bases, the
+    // place of the next.
+    auto on_allele = [&](const OpenPair::Place& at, bool join) {
+        const ScaffoldedAllele& allele = *paths.alleles[at.strand];
+        lines << " strand " << at.strand << ' ';
+        const auto stretch = std::ranges::find_if(allele.provenance, [&](const ScaffoldInterval& one) {
+            return one.place >= at.unitig;
+        });
+        if (stretch == allele.provenance.end()) {
+            lines << allele.bases.size();
+        } else if (!join) {
+            lines << stretch->from << '-' << stretch->to;
+        } else if (at.after) {
+            lines << stretch->to;
+        } else if (at.unitig == 1) {
+            lines << stretch->from;
+        } else {
+            // The unitig's bases from its overlap with the one before are the allele's.
+            const auto overlap = (size_t)std::max<int64_t>(stretch->source_from, 0);
+            lines << stretch->from - std::min(stretch->from, overlap) << '-' << stretch->from;
+        }
+        lines << ' ' << at.names;
+    };
+    for (const OpenPair& open : paths.open_pairs) {
+        if (!paths.alleles[0] || !paths.alleles[1]) {
+            break;
+        }
+        lines << about << ": open ";
+        switch (open.kind) {
+        case OpenPair::Kind::phase: lines << "phase"; break;
+        case OpenPair::Kind::order: lines << "order"; break;
+        case OpenPair::Kind::fewer: lines << "unitig, once less " << open.unitig; break;
+        case OpenPair::Kind::more: lines << "unitig, once more " << open.unitig; break;
+        }
+        lines << std::fixed << std::setprecision(3) << ", " << open.dearer << " dearer";
+        if (open.kind == OpenPair::Kind::fewer || open.kind == OpenPair::Kind::more) {
+            lines << "; taken at";
+            for (const OpenPair::Place& at : open.copies) {
+                on_allele(at, false);
+                lines << ',';
+            }
+        }
+        lines << "; joins";
+        for (const OpenPair::Place& at : open.joins) {
+            on_allele(at, true);
+            lines << ',';
+        }
+        lines << endl;
+    }
+    return lines.str();
 }
 
 bool ends_in_telomere(const string& bases, const string& motif) {

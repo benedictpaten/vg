@@ -64,6 +64,8 @@ struct ScaffoldInterval {
     /// the other strand goes on to at the stretch with the same number, and that one's to this
     /// (`mark_crossings`).
     size_t crossing = 0;
+    /// Of a unitig of a path, which of the path's it is, counted from 1.
+    size_t place = 0;
 };
 
 /// A strand's allele, and how it was built.

@@ -174,10 +174,26 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         REQUIRE(open.declined.empty());
         REQUIRE((open.open_phase > 0 && open.open_order == 0 && open.open_unitigs == 0));
         REQUIRE((!open.alleles[0]->one_piece && !open.alleles[1]->one_piece));
+        // What differs from the pair with the tails changed is the join of each strand.
+        REQUIRE(open.open_pairs.size() == 1);
+        REQUIRE(open.open_pairs[0].kind == UnitPaths::OpenPair::Kind::phase);
+        REQUIRE(open.open_pairs[0].joins.size() == 2);
+        for (int strand = 0; strand < 2; ++strand) {
+            const UnitPaths::OpenPair::Place& at = open.open_pairs[0].joins[strand];
+            REQUIRE((at.strand == strand && at.unitig == 2 && !at.after));
+            const vector<string>& taken = open.alleles[strand]->contigs;
+            REQUIRE(at.names == taken[0] + " " + taken[1]);
+            REQUIRE(open.alleles[strand]->provenance[1].place == 2);
+        }
+        // The overlap is from 61,000 to 71,000 of each strand, whose first 40,000 bases are its flank.
+        const string line = open_lines(open, "unit");
+        REQUIRE(line.starts_with("unit: open phase, 0.000 dearer; joins strand 0 21000-31000 "));
+        REQUIRE(line.find(" strand 1 21000-31000 ") != string::npos);
         // Where it links each to its own alone, it is not.
         links = {links[0], links[3]};
         const UnitPaths known = trace(unitigs, {}, links);
         REQUIRE((known.open_phase == 0 && known.open_order == 0 && known.open_unitigs == 0));
+        REQUIRE((known.open_pairs.empty() && open_lines(known, "unit").empty()));
         REQUIRE((known.alleles[0]->one_piece && known.alleles[1]->one_piece));
     }
     SECTION("What is between two stretches that both strands take is open though the flanks are known") {
@@ -658,6 +674,20 @@ TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitig
         // It is said that the other would do. Strand 0's path is one unitig, with a fit at each end.
         REQUIRE(paths.margin < 1.0);
         REQUIRE((paths.joins == 4 && paths.open_phase == 0 && paths.open_unitigs == 2));
+        // Once with one less of the unitig that is taken, and once with one more of the other.
+        using Kind = UnitPaths::OpenPair::Kind;
+        const string taken = paths.alleles[0]->contigs[0] == "b+" ? "b" : "c";
+        const string other = taken == "b" ? "c" : "b";
+        for (const Kind kind : {Kind::fewer, Kind::more}) {
+            const auto open = std::ranges::find_if(paths.open_pairs, [&](const UnitPaths::OpenPair& one) {
+                return one.kind == kind && one.unitig == (kind == Kind::fewer ? taken : other);
+            });
+            REQUIRE(open != paths.open_pairs.end());
+            REQUIRE(open->copies.size() == (kind == Kind::fewer ? 1 : 0));
+            // Both ends of strand 0's path are other ones then.
+            REQUIRE(open->joins.size() == 2);
+            REQUIRE((open->joins[0].strand == 0 && !open->joins[0].after && open->joins[1].after));
+        }
         REQUIRE((paths.proved && paths.least == paths.cost));
     }
     SECTION("A unitig unlike the flank it has to hold is taken, at a dear step") {
@@ -791,6 +821,14 @@ TEST_CASE("Units assembled together have the cheapest paths of all of them toget
                                            align_by_diagonals);
         REQUIRE((pool.proved && pool.margin < 0.001));
         REQUIRE((pool.units[0].open_order > 0 && pool.units[1].open_order > 0));
+        for (int unit = 0; unit < 2; ++unit) {
+            const auto open = std::ranges::find(pool.units[unit].open_pairs, UnitPaths::OpenPair::Kind::order,
+                                                &UnitPaths::OpenPair::kind);
+            REQUIRE(open != pool.units[unit].open_pairs.end());
+            REQUIRE(open->dearer == Approx(0.0).margin(0.001));
+            // The strand goes into another middle and out of it.
+            REQUIRE(open->joins.size() == 2);
+        }
         // This is nothing to the third unit.
         REQUIRE(right(pool.units[2], units[2]));
         REQUIRE((pool.units[2].open_order == 0 && std::isinf(pool.units[2].margin)));
