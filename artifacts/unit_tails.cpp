@@ -34,10 +34,11 @@ constexpr size_t LIKE = 20;
 constexpr size_t SAME_UNITIG = 50;
 constexpr size_t SAME_WAY = 3;
 /// The least of the sampled 31-mers that a read shares with where it is looked for (`reads_sharing`), and the
-/// most bases of such reads. There are 125 in the least that a read is to have of an end. An end has 3 Mb of
-/// reads at a depth of 50, and those of a satellite can be all that there are.
+/// most bases of such reads, which are held and aligned to every unitig. There are 125 in the least that a
+/// read is to have of an end. An end has 3 Mb of reads at a depth of 50, but where the ends are of a repeat
+/// most of a unit's or pool's reads share as many: 160 and 350 Mb in two, of 230 and 410 (1.5 GB held).
 constexpr size_t SHARED = 20;
-constexpr size_t MOST_READS = 100'000'000;
+constexpr size_t MOST_READS = 1'000'000'000;
 
 constexpr size_t flip(size_t at) {
     return at ^ 1;
