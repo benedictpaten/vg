@@ -340,7 +340,7 @@ TEST_CASE("plegma builds the consensus of the reads where vg has it", "[read_con
 
     // Loading a missing homopolymer model fails cleanly with a message.
     string error;
-    REQUIRE(!load_plegma_model("/nonexistent/plegma_hp_model.csv", error));
+    REQUIRE(!parse_plegma_model("not,a,valid,csv\n", error));
     REQUIRE(!error.empty());
 
     // Parsing a homopolymer model from memory validates cleanly when plegma is available,

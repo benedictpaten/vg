@@ -114,17 +114,22 @@ public:
         /// nests, every entry is 0 and one resolve chooses them all.
         uint8_t level = 0;
         /// Set by `retract`. The entry stays in place and is skipped.
-        bool retracted = false;
+        bool retracted : 1 = false;
+        /// Whether this site wrote a VCF line.
+        bool emitted : 1 = true;
+        /// Whether the site has no reference position, so that `position` is a stand-in. The
+        /// difference between a stand-in and another position is a distance only within one
+        /// chain, or to the parent of the chain.
+        bool unpositioned : 1 = false;
+        /// Whether all candidate alleles have equal length and vary at exactly one coordinate.
+        bool is_snv : 1 = false;
         /// The chosen pair, in compact alleles, written when the site's level resolves, so that
         /// later levels can clamp it.
         uint16_t final_i = 0;
         uint16_t final_j = 0;
-        /// Whether this site wrote a VCF line.
-        bool emitted = true;
-        /// Whether the site has no reference position, so that `position` is a stand-in. The
-        /// difference between a stand-in and another position is a distance only within one
-        /// chain, or to the parent of the chain.
-        bool unpositioned = false;
+        /// Read count scored at the site, capped at 65535 (fits in the padding before
+        /// `parent_record_key`).
+        uint16_t read_depth = 0;
         /// For a nested site, the record key of its parent site.
         size_t parent_record_key = 0;
         /// The crossing set (`SiteContext::parent_crossing`), as `crossing_words` words of

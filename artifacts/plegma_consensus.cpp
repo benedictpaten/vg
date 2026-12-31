@@ -57,22 +57,6 @@ const char* plegma_library_version() {
     return ::plegma_build_id();
 }
 
-shared_ptr<const PlegmaModel> load_plegma_model(const string& path, string& error_out) {
-    if (!have_plegma()) {
-        error_out = plegma_unavailable_reason();
-        return nullptr;
-    }
-    char error_buf[512] = {};
-    plegma_model* loaded = plegma_model_load(path.c_str(), error_buf, sizeof(error_buf));
-    if (loaded == nullptr) {
-        error_out = error_buf[0] != '\0' ? string(error_buf)
-                                             : "failed to load plegma homopolymer model: " + path;
-        return nullptr;
-    }
-    error_out.clear();
-    return make_shared<const PlegmaModel>(loaded);
-}
-
 shared_ptr<const PlegmaModel> parse_plegma_model(const string& text, string& error_out) {
     if (!have_plegma()) {
         error_out = plegma_unavailable_reason();
@@ -146,11 +130,6 @@ const char* plegma_unavailable_reason() {
 
 const char* plegma_library_version() {
     return "";
-}
-
-shared_ptr<const PlegmaModel> load_plegma_model(const string& /*path*/, string& error_out) {
-    error_out = plegma_unavailable_reason();
-    return nullptr;
 }
 
 shared_ptr<const PlegmaModel> parse_plegma_model(const string& /*text*/, string& error_out) {

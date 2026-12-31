@@ -51,8 +51,6 @@ struct ReadConsensusParams {
     /// The fewest bases a run of one base has in the backbone for the consensus to keep its
     /// length. A shorter run takes the length the reads give it.
     size_t homopolymer_min_run = 9;
-    /// Path to a shasta2-format CSV homopolymer error model for plegma consensus, or empty.
-    string hp_model_path;
     /// Immutable loaded homopolymer error model shared across threads, or null.
     shared_ptr<const PlegmaModel> hp_model;
     /// Minimum flanking bases from `before`/`after` passed to plegma to anchor boundary alignment,

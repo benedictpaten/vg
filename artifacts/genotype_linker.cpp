@@ -82,6 +82,9 @@ bool GenotypeLinker::file(StagedSite& site) const {
             .chain_key = placement.chain_key,
             .freq_prior =
                 freq_prior(site.alleles),
+            .is_snv = model->model_params().snv_min_override_gqn > -1.0
+                      && is_snv_site(site.alleles),
+            .read_depth = site.score->n_reads,
         });
     return true;
 }
@@ -147,6 +150,37 @@ double GenotypeLinker::freq_prior(const CandidateAlleles& candidates) const {
     };
     const size_t ref = candidates.ref_allele >= 0 ? (size_t)candidates.ref_allele : (size_t)-1;
     return LinkageModel::site_freq_prior(params, lengths, spell, ref);
+}
+
+bool GenotypeLinker::is_snv_site(const CandidateAlleles& candidates) const {
+    const size_t n_alleles = candidates.walks.size();
+    if (n_alleles < 2) {
+        return false;
+    }
+    const size_t len0 = candidates.length(*reader.graph, 0);
+    if (len0 == 0) {
+        return false;
+    }
+    for (size_t a = 1; a < n_alleles; ++a) {
+        if (candidates.length(*reader.graph, a) != len0) {
+            return false;
+        }
+    }
+    const string seq0 = candidates.sequence(*reader.graph, 0);
+    size_t diff_pos = len0;
+    for (size_t a = 1; a < n_alleles; ++a) {
+        const string seq = candidates.sequence(*reader.graph, a);
+        for (size_t p = 0; p < len0; ++p) {
+            if (seq[p] != seq0[p]) {
+                if (diff_pos == len0) {
+                    diff_pos = p;
+                } else if (diff_pos != p) {
+                    return false;
+                }
+            }
+        }
+    }
+    return diff_pos != len0;
 }
 
 void GenotypeLinker::resync(StagedSiteTable& sites) const {

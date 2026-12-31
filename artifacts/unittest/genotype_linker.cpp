@@ -14,6 +14,7 @@
 
 #include <map>
 #include <memory>
+#include <bdsg/hash_graph.hpp>
 #include <vector>
 
 namespace vg {
@@ -217,6 +218,35 @@ TEST_CASE("A nested chain is given the copies its parent's chosen pair carries",
         REQUIRE(chains.at(MIDDLE).ploidy == 2);
         REQUIRE(chains.at(MIDDLE).genotype == vector<int>{0, 1});
     }
+}
+
+
+TEST_CASE("GenotypeLinker::is_snv_site classifies SNVs, indels, MNPs, and single-allele sites",
+          "[genotype_linker]") {
+    bdsg::HashGraph raw_graph;
+    bdsg::PositionOverlay graph(&raw_graph);
+    GenotypeLinker linker;
+    linker.set_site_reader(SiteReader{&graph, nullptr, nullptr});
+    auto make_cand = [&](const vector<string>& seqs) {
+        CandidateAlleles cand;
+        cand.ref_allele = 0;
+        for (const string& seq : seqs) {
+            cand.walks.push_back({raw_graph.create_handle(seq)});
+        }
+        return cand;
+    };
+
+    // True biallelic and triallelic SNVs.
+    REQUIRE(linker.is_snv_site(make_cand({"A", "G"})));
+    REQUIRE(linker.is_snv_site(make_cand({"ACG", "ATG"})));
+    REQUIRE(linker.is_snv_site(make_cand({"A", "C", "G"})));
+
+    // Indels, MNPs, mixed multi-allelic SNV+indel, identical, and single-allele sites.
+    REQUIRE_FALSE(linker.is_snv_site(make_cand({"A", "AT"})));
+    REQUIRE_FALSE(linker.is_snv_site(make_cand({"AC", "GT"})));
+    REQUIRE_FALSE(linker.is_snv_site(make_cand({"A", "G", "AT"})));
+    REQUIRE_FALSE(linker.is_snv_site(make_cand({"A"})));
+    REQUIRE_FALSE(linker.is_snv_site(make_cand({"A", "A"})));
 }
 
 }

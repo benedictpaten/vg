@@ -363,6 +363,8 @@ struct PresetValue {
     int place;
     /// Whether the preset sets the option, given the other options, or null for always.
     bool (*applies)(const CallOptions&) = nullptr;
+    /// Whether this preset entry also applies when `--hp-model` is given without `--preset`.
+    bool bare_hp_model = false;
 };
 
 /// Whether read consensus is enabled.
@@ -373,6 +375,34 @@ static bool read_consensus_on(const CallOptions& opts) {
 /// Whether plegma builds the read consensus.
 static bool with_plegma(const CallOptions& opts) {
     return opts.read_consensus.consensus.method == ConsensusMethod::plegma;
+}
+
+/// Whether an empirical homopolymer error model is active.
+static bool with_hp_model(const CallOptions& opts) {
+    return !opts.hp_model.empty() && opts.hp_model != "none";
+}
+
+/// Whether the active homopolymer model is explicitly a HiFi model.
+static bool is_hifi_hp_model(const CallOptions& opts) {
+    return opts.hp_model == "hifi" || opts.hp_model == "pacbio-revio-hifi-chr19cal";
+}
+
+/// Whether ONT homopolymer-model tuning should apply (explicitly excludes --preset ont paired
+/// with a HiFi model, and includes bare --hp-model ont).
+static bool using_ont_hp_model(const CallOptions& opts) {
+    return with_hp_model(opts) && !is_hifi_hp_model(opts)
+           && (opts.preset == "ont" || opts.hp_model == "ont"
+               || opts.hp_model == "ont-r10.4.1-sup5.0.0");
+}
+
+/// Whether ONT tuning without an empirical homopolymer model should apply.
+static bool using_ont_without_hp_model(const CallOptions& opts) {
+    return opts.preset == "ont" && !with_hp_model(opts);
+}
+
+/// Whether no empirical homopolymer error model is active.
+static bool without_hp_model(const CallOptions& opts) {
+    return !with_hp_model(opts);
 }
 
 /// A check of the options once all are parsed, for a message that the option's own parsing cannot
@@ -552,10 +582,12 @@ static const vector<ReadLikelihoodOption>& read_likelihood_options() {
          "[plegma on ont/hifi/no-preset if available, else vote; vote on illumina]",
          {{"ont", "plegma", NOT_LISTED, read_consensus_on},
           {"hifi", "plegma", NOT_LISTED, read_consensus_on}}},
-        {"consensus-hp-model=FILE", Tier::calling, READ_CONSENSUS_HELP, &READ_CONSENSUS,
-         text(FIELD(read_consensus.consensus.hp_model_path)),
-         "shasta2 CSV homopolymer model for plegma consensus\n"
-         "(needs --consensus-method plegma)"},
+        {"hp-model=NAME|FILE|none", Tier::calling, READ_SCORING, &READ_LIKELIHOOD,
+         text(FIELD(hp_model)),
+         "homopolymer error model for likelihood scoring and\n"
+         "plegma consensus: a built-in name (ont), a shasta2\n"
+         "CSV/CSV.gz file, or none to disable [ont on --preset ont]",
+         {{"ont", "ont", 13}}},
         {"consensus-min-gain=N", Tier::advanced, READ_CONSENSUS_HELP, &READ_CONSENSUS,
          number(FIELD(read_consensus.min_gain)),
          string()
@@ -699,8 +731,22 @@ static const vector<ReadLikelihoodOption>& read_likelihood_options() {
         {"insertion-nats X", Tier::advanced, READ_SCORING, &READ_LIKELIHOOD,
          number(FIELD(likelihood.insertion_gap_nats)),
          "add X nats to a read's log-likelihood for each gap\n"
-         "where the read has bases the allele lacks [{}]",
-         {{"ont", "0.9", 7}, {"hifi", "-1.8", 7}}},
+         "where the read has bases the allele lacks [{}];\n"
+         "0 on ont/hifi with --hp-model, 0.9/-1.8 with none",
+         {{"ont", "0", 7, with_hp_model, true},
+          {"ont", "0.9", NOT_LISTED, without_hp_model},
+          {"hifi", "0", NOT_LISTED, with_hp_model},
+          {"hifi", "-1.8", 7, without_hp_model}}},
+        {"align-panel-indels", Tier::advanced, READ_SCORING, &READ_LIKELIHOOD,
+         flag(FIELD(likelihood.align_panel_indels)),
+         "align spanning reads to panel indel candidates\n"
+         "outside pure HP snarls [on with --hp-model]",
+         {{"ont", nullptr, 11, with_hp_model, true},
+          {"hifi", nullptr, NOT_LISTED, with_hp_model, true}}},
+        {"no-align-panel-indels", Tier::advanced, READ_SCORING, &READ_LIKELIHOOD,
+         flag(FIELD(likelihood.align_panel_indels), false),
+         "do not align spanning reads to panel indel\n"
+         "candidates"},
         {"optimal-pairing", Tier::advanced, READ_SCORING, &READ_LIKELIHOOD,
          flag(FIELD(likelihood.optimal_pairing)),
          "pair a read's node visits with an allele's\n"
@@ -756,14 +802,30 @@ static const vector<ReadLikelihoodOption>& read_likelihood_options() {
          number(FIELD(linkage.hp_prior)),
          "exponent used instead of --linkage-prior where an\n"
          "allele differs from the reference only in the\n"
-         "length of a homopolymer run; 0 disables it [{}]",
-         {{"ont", "20", 8}, {"hifi", "0", 8}}},
+         "length of a homopolymer run; 0 disables it [{}];\n"
+         "8 with ONT --hp-model, 20 on ont with none",
+         {{"ont", "8", 8, using_ont_hp_model, true},
+          {"ont", "20", NOT_LISTED, using_ont_without_hp_model},
+          {"hifi", "0", 8}}},
         {"hp-prior-run N", Tier::advanced, LINKAGE, &READ_LIKELIHOOD,
          number<int>(FIELD(linkage.hp_prior_run)),
-         "shortest homopolymer run for --hp-prior [{}]",
-         {}, nullptr,
+         "shortest homopolymer run for --hp-prior [{}];\n"
+         "15 with ONT --hp-model",
+         {{"ont", "15", 9, using_ont_hp_model, true}}, nullptr,
          {[](const CallOptions& o) { return o.linkage.hp_prior < 0.0 || (int)o.linkage.hp_prior_run < 1; },
           "--hp-prior takes a value >= 0, and --hp-prior-run a run of at least 1"}},
+        {"linkage-snv-min-gqn X", Tier::advanced, LINKAGE, &READ_LIKELIHOOD,
+         number(FIELD(linkage.snv_min_override_gqn)),
+         "minimum GQN-scaled likelihood delta in [-1, 1]\n"
+         "for linkage to override a direct SNV call with\n"
+         ">= 5 reads; <= -1 disables it [{}];\n"
+         "-0.5 with ONT --hp-model",
+         {{"ont", "-0.5", 10, using_ont_hp_model, true}}, nullptr,
+         {[](const CallOptions& o) {
+              return !std::isfinite(o.linkage.snv_min_override_gqn)
+                     || o.linkage.snv_min_override_gqn > 1.0;
+          },
+          "--linkage-snv-min-gqn must be finite and <= 1"}},
         {"sv-prior F", Tier::advanced, LINKAGE, &READ_LIKELIHOOD,
          number(FIELD(linkage.sv_prior)),
          string()
@@ -1063,20 +1125,25 @@ static void validate_preset(const CallOptions& opts, const Logger& logger) {
 /// Apply the --preset, if any, to options the command line did not give. When `only` is
 /// non-empty, apply only that option; otherwise skip any option named `skip`.
 static void apply_preset_matching(CallOptions& opts, const Logger& logger,
-                                  const string& only, const vector<string>& skip) {
-    if (opts.preset.empty()) {
+                                  const string& only, const vector<string>& skip = {},
+                                  const string& preset_override = "",
+                                  bool bare_hp_model_only = false) {
+    const string& preset = preset_override.empty() ? opts.preset : preset_override;
+    if (preset.empty()) {
         return;
     }
     for (const ReadLikelihoodOption& row : read_likelihood_options()) {
-        if ((!only.empty() && row.name() != only)
-            || std::ranges::find(skip, row.name()) != skip.end()
-            || opts.is_explicit(row.name())) {
+        const string name = row.name();
+        if ((!only.empty() && name != only)
+            || std::ranges::find(skip, name) != skip.end()
+            || opts.is_explicit(name)) {
             continue;
         }
         for (const PresetValue& setting : row.presets) {
-            if (setting.preset == opts.preset
+            if (setting.preset == preset
+                && (!bare_hp_model_only || setting.bare_hp_model)
                 && (setting.applies == nullptr || setting.applies(opts))) {
-                row.value.set(opts, setting.value, "--" + row.name(), logger);
+                row.value.set(opts, setting.value, "--" + name, logger);
             }
         }
     }
@@ -1090,7 +1157,7 @@ void settle_read_likelihood_options(CallOptions& opts, const Logger& logger) {
     }
     validate_preset(opts, logger);
     // A preset can turn read consensus on, and the defaults below follow from whether it is on.
-    apply_preset_matching(opts, logger, "read-consensus", {});
+    apply_preset_matching(opts, logger, "read-consensus");
     // Resolve --consensus-method first so with_plegma() is final before applying plegma defaults
     // and preset entries conditioned on with_plegma() (such as hifi's consensus-min-gain).
     if (opts.read_consensus.enabled) {
@@ -1100,7 +1167,7 @@ void settle_read_likelihood_options(CallOptions& opts, const Logger& logger) {
                     opts.read_consensus.consensus.method = ConsensusMethod::plegma;
                 }
             } else {
-                apply_preset_matching(opts, logger, "consensus-method", {});
+                apply_preset_matching(opts, logger, "consensus-method");
                 if (with_plegma(opts) && !have_plegma()) {
                     logger.warn() << "--preset " << opts.preset
                                   << " selects --consensus-method plegma, but "
@@ -1119,7 +1186,16 @@ void settle_read_likelihood_options(CallOptions& opts, const Logger& logger) {
             }
         }
     }
-    apply_preset_matching(opts, logger, "", {"read-consensus", "consensus-method"});
+    // Resolve --hp-model before the rest of the preset table so conditional entries
+    // (insertion-nats, hp-prior, hp-prior-run, linkage-snv-min-gqn) reflect the active model.
+    apply_preset_matching(opts, logger, "hp-model");
+    apply_preset_matching(opts, logger, "", {"read-consensus", "consensus-method", "hp-model"});
+    // When --hp-model is given without --preset, derive model-tied defaults from the same table.
+    if (opts.preset.empty() && with_hp_model(opts)) {
+        apply_preset_matching(opts, logger, "", {},
+                              using_ont_hp_model(opts) ? "ont" : "hifi",
+                              /*bare_hp_model_only=*/true);
+    }
 }
 
 /**

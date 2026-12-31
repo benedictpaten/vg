@@ -36,7 +36,8 @@ using namespace std;
 /// `off` with length `len` moves to `to - off - len` in the flipped stretch and to
 /// `total - off - len` in the flipped read. The two differ by the constant `total - to`, and so do
 /// the two flipped sequences, so each step still indexes the same bases.
-Alignment site_span_of(const SiteRead& read, const unordered_set<nid_t>& site_nodes);
+Alignment site_span_of(const SiteRead& read, const unordered_set<nid_t>& site_nodes,
+                       const unordered_set<nid_t>* extra_span_nodes = nullptr);
 
 /// Return a visit, a node ID and an orientation, packed into one integer.
 ///
@@ -104,16 +105,23 @@ struct GraphAlignedAlleleLikelihoodCalculator::WalkChanges {
     bool window_scored = false;
     /// The bases of each allele in the window, in a window-scored site.
     vector<string> window;
+    /// Optional empirical homopolymer model and detected pure homopolymer site.
+    const HomopolymerModel* hp_model = nullptr;
+    PureHomopolymerSite hp_site;
+    int64_t hp_run_lo = -1;
+    int64_t hp_run_hi = -1;
 
     /// Compare the alleles of `site` to their walk.
     WalkChanges(const HandleGraph& graph, const MaterializedSite& site, const Params& params);
 
     /// Return whether reads at the site need their rows changed by `adjust_row`.
-    bool changes_reads() const { return !indel_alleles.empty() || window_scored; }
+    bool changes_reads() const {
+        return hp_site.active() || !indel_alleles.empty() || window_scored;
+    }
 
     /// Return whether allele `allele` is scored as the walk, rather than as its step sequences.
     bool scored_as_walk(size_t allele) const {
-        return window_scored || is_indel_allele[allele];
+        return hp_site.active() || window_scored || is_indel_allele[allele];
     }
 
     /// Return a function that gives each base of the walk spelling, by offset.
@@ -145,7 +153,7 @@ struct GraphAlignedAlleleLikelihoodCalculator::WalkChanges {
     void adjust_row(const vector<ReadStep>& read_steps, const string& sequence,
                     const EditAlignmentScorer& read_scorer,
                     const EditAlignmentScorer& plain_scorer, double insertion_gap_nats,
-                    vector<double>& row) const;
+                    int strand, vector<double>& row) const;
 
 private:
     /// Widen the changed bases to every place an aligner could put the length change of an
@@ -277,7 +285,11 @@ struct GraphAlignedAlleleLikelihoodCalculator::SequenceAlleles : SnarlBounds {
     bool aligned = false;
     /// The bases of each allele between the bounds, where `aligned`.
     vector<string> interiors;
-    SequenceAlleles(const HandleGraph& graph, const MaterializedSite& site);
+    /// Linear flanking bases before `site.start` and after `site.end` (populated when `hp_model` is set).
+    string before_flank;
+    string after_flank;
+    SequenceAlleles(const HandleGraph& graph, const MaterializedSite& site,
+                    bool align_panel_indels = false);
 
     /// Return whether the site has a sequence allele.
     bool any() const { return has_sequence; }

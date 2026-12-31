@@ -146,6 +146,10 @@ public:
         /// The site's frequency exponent, such as `Params::hp_prior` at a run-length site, or
         /// negative for the model's `freq_prior`.
         double freq_prior = -1.0;
+        /// Whether every candidate allele has the same length and all vary at one position.
+        bool is_snv = false;
+        /// Number of reads scored at the site (used by `Params::snv_min_override_gqn`).
+        size_t read_depth = 0;
     };
 
     /**
@@ -301,6 +305,11 @@ public:
 
     /// Return how many phased strands so far the model explained by a mutation.
     size_t mutated_strands() const { return model.counters().mutated_strands.load(); }
+
+    /// Return how many direct SNV overrides were blocked by `Params::snv_min_override_gqn`.
+    size_t snv_overrides_blocked() const {
+        return model.counters().snv_overrides_blocked.load();
+    }
 
     /// Return how many live entries decode with a site-specific frequency exponent
     /// (`SiteContext::freq_prior`), or only with the given one if it is not negative, for
@@ -505,7 +514,8 @@ private:
     unordered_set<size_t> parent_keys_of(const vector<uint32_t>& this_level) const;
 
     /// Log what resolving `level` counted.
-    void report_level(size_t level, size_t grouped_sites, size_t grouped_groups) const;
+    void report_level(size_t level, size_t grouped_sites, size_t grouped_groups,
+                      size_t snv_blocked_delta) const;
 
     /// Serialises the methods that may run on several threads at once. See `entries`.
     mutable std::mutex mutex;

@@ -1610,6 +1610,9 @@ int main_call(int argc, char** argv) {
                     vcf_out->add_meta_line(string("##vg_call_plegma_version=") + plegma_library_version());
                 }
             }
+            if (!opts.hp_model.empty()) {
+                vcf_out->add_meta_line(string("##vg_call_hp_model=") + opts.hp_model);
+            }
             rl.genotyper->add_header_lines(*vcf_out);
         } else {
             snarl_caller->add_header_lines(*vcf_out);

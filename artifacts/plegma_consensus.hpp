@@ -36,14 +36,6 @@ const char* plegma_unavailable_reason();
 const char* plegma_library_version();
 
 /**
- * Load a shasta2-format CSV homopolymer error model for plegma from a file path.
- *
- * @return A shared immutable model, or null if plegma is unavailable or loading fails.
- *         On failure, `error_out` receives the error message.
- */
-shared_ptr<const PlegmaModel> load_plegma_model(const string& path, string& error_out);
-
-/**
  * Parse a shasta2-format CSV homopolymer error model for plegma from an in-memory buffer.
  *
  * @return A shared immutable model, or null if plegma is unavailable or parsing fails.
