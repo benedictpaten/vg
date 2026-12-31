@@ -4997,9 +4997,16 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
         timed.next("unit " + unit_name + ": reads realigned");
         realign(parts, both, region, proposals, counts, run_tasks);
         if (!proposals.empty()) {
+            unordered_set<string_view> by_record;
+            for (const ReadRecord& read : region) {
+                if (read.mapping_quality >= UNEXPLAINED_MAPQ) {
+                    by_record.insert(read.name);
+                }
+            }
             auto fit_of = [&](const array<shared_ptr<const RealignedReads>, 2>& reads,
                               const PathJoins* joins = nullptr) {
-                return pair_fit({reads[0].get(), reads[1].get()}, [](const string&) { return true; }, joins);
+                return pair_fit({reads[0].get(), reads[1].get()}, [](const string&) { return true; }, joins,
+                                [&](const string& name) { return by_record.contains(name); });
             };
             // A strand with no proposal has its called allele.
             array<shared_ptr<const RealignedReads>, 2> by_paths;

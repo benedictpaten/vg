@@ -414,6 +414,9 @@ TEST_CASE("Reads speak against a pair of alleles that lacks one strand's", "[all
         alignment.set_score(score);
         return alignment;
     };
+    // The mapping quality of a read that differs from an allele, and whether its record is good.
+    int32_t unlike = 60;
+    bool good_record = false;
     auto fit = [&](const array<string, 2>& alleles, size_t from, size_t to, const string& leave_out) {
         array<RealignedReads, 2> reads;
         for (int a = 0; a < 2; ++a) {
@@ -423,13 +426,14 @@ TEST_CASE("Reads speak against a pair of alleles that lacks one strand's", "[all
             for (size_t k = 0; k < 20; ++k) {
                 const string name = std::to_string(k % 2) + "." + std::to_string(k);
                 const size_t at = (k / 2) * 2'000;
-                reads[a].by_read.emplace(name, aligned(alleles[a], strands[k % 2].substr(at, 10'000), at,
-                                                       k % 4 < 2));
+                Alignment read = aligned(alleles[a], strands[k % 2].substr(at, 10'000), at, k % 4 < 2);
+                read.set_mapping_quality(read.score() < 10'000 ? unlike : 60);
+                reads[a].by_read.emplace(name, read);
             }
         }
         return pair_fit({&reads[0], &reads[1]}, [&](const string& name) {
             return leave_out.empty() || !name.starts_with(leave_out);
-        });
+        }, nullptr, [&](const string&) { return good_record; });
     };
     auto places = [&](const array<string, 2>& alleles, size_t from, size_t to, const string& leave_out) {
         return fit(alleles, from, to, leave_out).unexplained;
@@ -440,6 +444,16 @@ TEST_CASE("Reads speak against a pair of alleles that lacks one strand's", "[all
     REQUIRE(places({first, first}, 0, 40'000, "") == 8);
     REQUIRE(places({second, second}, 0, 40'000, "") == 8);
     REQUIRE(places({first, first}, 12'000, 16'000, "") == 2);
+    // Reads that fit neither allele say what is lacking where their records are good, and nothing of the
+    // right pair.
+    unlike = 0;
+    REQUIRE(places({first, first}, 0, 40'000, "") == 0);
+    good_record = true;
+    REQUIRE(places({first, first}, 0, 40'000, "") == 8);
+    REQUIRE(places({first, first}, 0, 40'000, "1.") == 0);
+    REQUIRE(places(strands, 0, 40'000, "") == 0);
+    unlike = 60;
+    good_record = false;
     // Reads of another copy are not counted, and what they are like is not looked for.
     REQUIRE(places({first, first}, 0, 40'000, "1.") == 0);
     // Each of the 20 reads fits its own strand's allele at every base, and five differences or fewer

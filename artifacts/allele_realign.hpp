@@ -184,9 +184,11 @@ bool better_pair(const PairFit& other, const PairFit& pair);
  * Where the strands of a site have the alleles that they should, each read is like one of them. A
  * read is an allele's where it fits it as well as it fits the other or better. Where both have the
  * allele of one strand, the reads of the other strand are both's, and agree on each base that it
- * alone has. A place is unexplained where `UNEXPLAINED_READS` or more of the allele's reads, and
- * `UNEXPLAINED_SHARE` or more of those across it, have one base in place of the allele's. Where
- * bases are joined that are not next to each other in the sample, no read runs through the join.
+ * alone has. Those of a strand that is far from what the pair has fit neither allele, and speak of it
+ * where their records place them here. A place is unexplained where `UNEXPLAINED_READS` or more of the
+ * allele's reads, and `UNEXPLAINED_SHARE` or more of those across it, have one base in place of the
+ * allele's. Where bases are joined that are not next to each other in the sample, no read runs through
+ * the join.
  *
  * @param by_allele Each strand's reads aligned to its allele with flanks.
  * @param counted Return whether the record of the read of this name is on the site. One that is
@@ -194,10 +196,13 @@ bool better_pair(const PairFit& other, const PairFit& pair);
  * that is not counted still runs through bases.
  * @param joins Of alleles that are paths through unitigs, where they may change parent
  * (`PairFit::breaks`), and otherwise null.
+ * @param by_record Return whether the record of the read of this name is mapped well enough
+ * (`UNEXPLAINED_MAPQ`) to say that it is of this place, however it fits the alleles.
  */
 PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
                  const function<bool(const string&)>& counted = [](const string&) { return true; },
-                 const PathJoins* joins = nullptr);
+                 const PathJoins* joins = nullptr,
+                 const function<bool(const string&)>& by_record = [](const string&) { return false; });
 
 /// See `PairFit` and `pair_fit`.
 constexpr size_t UNEXPLAINED_WINDOW = 50'000;
@@ -218,8 +223,8 @@ constexpr size_t UNEXPLAINED_READS = 4;
 constexpr double UNEXPLAINED_SHARE = 0.3;
 constexpr size_t THROUGH_MARGIN = 2'000;
 
-/// The least mapping quality of a read that counts at a place, and the least share of a read's bases
-/// aligned for it to count at a place or run through a base.
+/// The least mapping quality of a read that counts at a place, of its fit or its record, and the least
+/// share of a read's bases aligned for it to count at a place or run through a base.
 constexpr int32_t UNEXPLAINED_MAPQ = 20;
 constexpr double UNEXPLAINED_ALIGNED = 0.8;
 
