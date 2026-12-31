@@ -143,6 +143,10 @@ public:
         open.reset();
         if (crossing && crossing->site != nullptr) {
             ++count;
+            by_reference += crossing->by_reference ? 1 : 0;
+            if (!crossing->by_reference) {
+                shortest.emplace_back(crossing->site, crossing->bases);
+            }
             open = Window::Uncalled{.site = crossing->site, .start = node, .end = crossing->nodes.back(),
                                     .from = spelled()};
         }
@@ -161,6 +165,10 @@ public:
     /// The crossings the walk went to the end of, and how many it entered.
     vector<Window::Uncalled> found;
     size_t count = 0;
+    /// How many of those it entered it crosses as the reference path does, and the others, which it crosses by
+    /// their shortest walks, with the bases of these between the bounds.
+    size_t by_reference = 0;
+    vector<pair<const StagedSite*, size_t>> shortest;
 
 private:
     const CrossUncalled& cross;
@@ -312,9 +320,44 @@ optional<UncalledCrossing> cross_shortest(const HandleGraph& graph, const handle
     return crossing;
 }
 
-/// Return `cross_shortest` for the sites of `uncalled`, by the bound a walk enters each at: its start bound,
+optional<UncalledCrossing> cross_uncalled(const PathPositionHandleGraph& graph,
+                                          const optional<path_handle_t>& reference, const handle_t& start,
+                                          const handle_t& end, size_t max_bases) {
+    optional<UncalledCrossing> crossing = cross_shortest(graph, start, end, max_bases);
+    optional<vector<handle_t>> on_path;
+    if (reference && start != end) {
+        bool too_long = false;
+        on_path = path_between(graph, *reference, start, end, max_bases, &too_long);
+        if (too_long) {
+            return std::nullopt;
+        }
+    }
+    if (on_path) {
+        if (!crossing) {
+            crossing.emplace();
+        }
+        crossing->nodes = std::move(*on_path);
+        crossing->by_reference = true;
+        // The search for the shortest walk need not have come to all of the path.
+        unordered_set<nid_t> inside(crossing->inside.begin(), crossing->inside.end());
+        for (const handle_t& node : crossing->nodes) {
+            if (inside.insert(graph.get_id(node)).second) {
+                crossing->inside.push_back(graph.get_id(node));
+            }
+        }
+    }
+    if (crossing) {
+        crossing->bases = 0;
+        for (size_t i = 1; i + 1 < crossing->nodes.size(); ++i) {
+            crossing->bases += graph.get_length(crossing->nodes[i]);
+        }
+    }
+    return crossing;
+}
+
+/// Return `cross_uncalled` for the sites of `uncalled`, with the reference path each is placed on, by the bound a walk enters each at: its start bound,
 /// or its end bound read backwards, and then the same walk backwards.
-static CrossUncalled crossing_of(const HandleGraph& graph, const EditSnarlDecompositionOverlay& decomposition,
+static CrossUncalled crossing_of(const PathPositionHandleGraph& graph, const EditSnarlDecompositionOverlay& decomposition,
                                  const unordered_map<handle_t, const StagedSite*>& uncalled) {
     auto entered = std::make_shared<unordered_map<handle_t, pair<const StagedSite*, bool>>>();
     for (const auto& [start, site] : uncalled) {
@@ -327,9 +370,13 @@ static CrossUncalled crossing_of(const HandleGraph& graph, const EditSnarlDecomp
             return std::nullopt;
         }
         const auto& [site, backwards] = found->second;
+        optional<path_handle_t> reference;
+        if (!site->reference.no_reference && graph.has_path(site->reference.path_name)) {
+            reference = graph.get_path_handle(site->reference.path_name);
+        }
         optional<UncalledCrossing> crossing =
-            cross_shortest(graph, decomposition.get_site_start(site->net), decomposition.get_site_end(site->net),
-                           flank_bases);
+            cross_uncalled(graph, reference, decomposition.get_site_start(site->net),
+                           decomposition.get_site_end(site->net), flank_bases);
         if (crossing) {
             crossing->record_key = site->record_key;
             crossing->site = site;
@@ -459,8 +506,9 @@ WalkEnd walk_on(const HandleGraph& graph, const AlleleSplicer& splicer,
 }
 
 void AssemblyProposer::note_flank(const StagedSite& site, int strand, const char* side, WalkEnd ends,
-                                  bool off_walk, size_t uncalled, size_t guide, size_t flank) const {
-    if (!options.report || (ends != WalkEnd::no_walk && !off_walk && uncalled == 0)) {
+                                  bool off_walk, const UncalledNotes& uncalled, size_t guide,
+                                  size_t flank) const {
+    if (!options.report || (ends != WalkEnd::no_walk && !off_walk && uncalled.count == 0)) {
         return;
     }
     std::ostringstream line;
@@ -468,7 +516,13 @@ void AssemblyProposer::note_flank(const StagedSite& site, int strand, const char
          << (ends == WalkEnd::no_walk ? "stops where no strand's walk goes on"
              : off_walk               ? "crosses a site it has no walk across by the other strand's"
                                       : "goes on")
-         << ", sites with no call crossed " << uncalled << ", guide " << guide << " flank " << flank << '\n';
+         << ", sites with no call crossed " << uncalled.count << ", " << uncalled.by_reference
+         << " as the reference does and " << uncalled.shortest.size() << " by the shortest walk, guide " << guide
+         << " flank " << flank;
+    for (const auto& [crossed, bases] : uncalled.shortest) {
+        line << "; " << crossed->id << " by " << bases << " bases";
+    }
+    line << '\n';
 #pragma omp critical(cerr)
     cerr << line.str();
 }
@@ -539,7 +593,7 @@ optional<AssemblyProposer::Window> AssemblyProposer::window_of(const Parts& part
                 return true;
             }, &off_walk, [&](const handle_t& node) { return after_notes.enter(node); });
     window.path_ends = after_ends == WalkEnd::sequence && !off_walk;
-    note_flank(site, strand, "after", after_ends, off_walk, after_notes.count, window.guide_after.size(), window.after.size());
+    note_flank(site, strand, "after", after_ends, off_walk, after_notes, window.guide_after.size(), window.after.size());
     // Before the start bound: the nodes that start no more than `flank` bases before it ends.
     // The bases before it are gathered read leftwards, and turned at the end.
     off_walk = false;
@@ -580,7 +634,7 @@ optional<AssemblyProposer::Window> AssemblyProposer::window_of(const Parts& part
                 return true;
             }, &off_walk, [&](const handle_t& node) { return before_notes.enter(node); });
     window.path_starts = before_ends == WalkEnd::sequence && !off_walk;
-    note_flank(site, strand, "before", before_ends, off_walk, before_notes.count, window.start_bound + guide_leftwards.size(),
+    note_flank(site, strand, "before", before_ends, off_walk, before_notes, window.start_bound + guide_leftwards.size(),
                window.start_bound + leftwards.size());
     window.before = reverse_complement(leftwards) + window.before;
     if (window.before.size() > flank_max) {
@@ -2306,7 +2360,8 @@ unique_ptr<AssemblyProposer::Span> AssemblyProposer::make_span(
         const path_handle_t path = graph.get_path_handle(head.reference.path_name);
         size_t bases[2] = {0, 0};
         for (const vector<handle_t>& junction : run.junctions) {
-            optional<vector<handle_t>> on_path = path_between(graph, path, junction.front(), junction.back());
+            optional<vector<handle_t>> on_path = path_between(graph, path, junction.front(), junction.back(),
+                                                               flank_bases);
             if (!on_path) {
                 return nullptr;
             }
@@ -3705,7 +3760,8 @@ vector<UncalledStretch> AssemblyProposer::uncalled_of(const Parts& parts, const 
             const ReferencePlacement& reference = crossing.site->reference;
             if (!reference.no_reference && graph.has_path(reference.path_name)) {
                 if (const optional<vector<handle_t>> nodes = path_between(
-                        graph, graph.get_path_handle(reference.path_name), crossing.start, crossing.end)) {
+                        graph, graph.get_path_handle(reference.path_name), crossing.start, crossing.end,
+                        flank_bases)) {
                     stretch.reference.emplace();
                     for (size_t i = 1; i + 1 < nodes->size(); ++i) {
                         *stretch.reference += graph.get_sequence((*nodes)[i]);

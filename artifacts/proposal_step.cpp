@@ -58,7 +58,8 @@ optional<Traversal> join_walks(const vector<StagedSite*>& sites, const SiteRun& 
 }
 
 optional<vector<handle_t>> path_between(const PathPositionHandleGraph& graph, const path_handle_t& path,
-                                        const handle_t& start, const handle_t& end) {
+                                        const handle_t& start, const handle_t& end, size_t max_bases,
+                                        bool* too_long) {
     // The steps of the path on each bound, by position, that read it as given (true) or turned.
     auto steps_on = [&](const handle_t& bound) {
         vector<tuple<size_t, bool, step_handle_t>> steps;
@@ -88,6 +89,13 @@ optional<vector<handle_t>> path_between(const PathPositionHandleGraph& graph, co
         return std::nullopt;
     }
     const auto& [apart, along, first, last] = *nearest;
+    // The step of the lower position is `start`'s where the path goes along, and `end`'s where it goes back.
+    if (const size_t bound = graph.get_length(along ? start : end); apart > bound && apart - bound > max_bases) {
+        if (too_long != nullptr) {
+            *too_long = true;
+        }
+        return std::nullopt;
+    }
     vector<handle_t> nodes;
     for (step_handle_t step = first;; step = along ? graph.get_next_step(step) : graph.get_previous_step(step)) {
         const handle_t node = graph.get_handle_of_step(step);

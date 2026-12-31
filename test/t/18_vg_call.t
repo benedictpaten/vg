@@ -9,7 +9,7 @@ PATH=../bin:$PATH # for vg
 # FORMAT field shifts every later one, which broke four assertions here that were not
 # testing field order at all -- one of them silently compared BL against a GQ threshold.
 
-plan tests 280
+plan tests 283
 
 # Toy example of hand-made pileup (and hand inspected truth) to make sure some
 # obvious (and only obvious) SNPs are detected by vg call
@@ -1669,32 +1669,35 @@ EOF
   rm -rf pool.bin
   # Two bubbles of 20 kb that are one unit, and between them one of 37 bases on the reference and 1 beside it, which
   # has no call, as the reads across it have mapping quality 0.
-  awk -v gfa=ref.gfa -v fa=ref.reads.fa -v want=ref.fa '
-  function base() { seed = (seed * 16807) % 2147483647; return substr("ACGT", int(seed / 65536) % 4 + 1, 1) }
-  function bases(n,   s) { s = ""; while (n-- > 0) s = s base(); return s }
-  BEGIN {
-    seed = 7; n = 100; print "H\tVN:Z:1.1\tRS:Z:GRCh" > gfa
-    for (i = 0; i <= n; i++) {
-      s = bases(999); id = 3 * i + 1; print "S\t" id "\t" s > gfa
-      h0 = h0 s; h1 = h1 s; walk0 = walk0 ">" id; walk1 = walk1 ">" id; len += 999
-      if (i < n) {
-        big = i == 47 || i == 51
-        a = big ? bases(20000) : i == 49 ? bases(37) : "A"; c = big ? bases(20000) : "C"
-        print "S\t" id + 1 "\t" a > gfa; print "S\t" id + 2 "\t" c > gfa
-        print "L\t" id "\t+\t" id + 1 "\t+\t0M" > gfa; print "L\t" id "\t+\t" id + 2 "\t+\t0M" > gfa
-        print "L\t" id + 1 "\t+\t" id + 3 "\t+\t0M" > gfa; print "L\t" id + 2 "\t+\t" id + 3 "\t+\t0M" > gfa
-        h0 = h0 a; h1 = h1 (big ? substr(c, 1, 10000) bases(5000) substr(c, 10001) : i == 49 ? a : c)
-        walk0 = walk0 ">" id + 1; walk1 = walk1 ">" id + 2; len += length(c)
+  ref_graph() {
+    awk -v mid=$1 -v gfa=ref.gfa -v fa=ref.reads.fa -v want=ref.fa '
+    function base() { seed = (seed * 16807) % 2147483647; return substr("ACGT", int(seed / 65536) % 4 + 1, 1) }
+    function bases(n,   s) { s = ""; while (n-- > 0) s = s base(); return s }
+    BEGIN {
+      seed = 7; n = 100; print "H\tVN:Z:1.1\tRS:Z:GRCh" > gfa
+      for (i = 0; i <= n; i++) {
+        s = bases(999); id = 3 * i + 1; print "S\t" id "\t" s > gfa
+        h0 = h0 s; h1 = h1 s; walk0 = walk0 ">" id; walk1 = walk1 ">" id; len += 999
+        if (i < n) {
+          big = i == 47 || i == 51
+          a = big ? bases(20000) : i == 49 ? bases(mid) : "A"; c = big ? bases(20000) : "C"
+          print "S\t" id + 1 "\t" a > gfa; print "S\t" id + 2 "\t" c > gfa
+          print "L\t" id "\t+\t" id + 1 "\t+\t0M" > gfa; print "L\t" id "\t+\t" id + 2 "\t+\t0M" > gfa
+          print "L\t" id + 1 "\t+\t" id + 3 "\t+\t0M" > gfa; print "L\t" id + 2 "\t+\t" id + 3 "\t+\t0M" > gfa
+          h0 = h0 a; h1 = h1 (big ? substr(c, 1, 10000) bases(5000) substr(c, 10001) : i == 49 ? a : c)
+          walk0 = walk0 ">" id + 1; walk1 = walk1 ">" id + 2; len += length(c)
+        }
       }
-    }
-    print h0 > want
-    print "W\tGRCh\t0\tchr1\t0\t" length(h0) "\t" walk0 > gfa
-    print "W\tpanel\t1\tchr1\t0\t" length(h0) "\t" walk0 > gfa; print "W\tpanel\t2\tchr1\t0\t" len "\t" walk1 > gfa
-    for (at = 1; at + 14999 <= length(h1); at += 600) {
-      if (at + 14999 <= length(h0)) printf ">a%d\n%s\n", ++k, substr(h0, at, 15000) > fa
-      printf ">b%d\n%s\n", ++k, substr(h1, at + 300, 15000) > fa
-    }
-  }'
+      print h0 > want
+      print "W\tGRCh\t0\tchr1\t0\t" length(h0) "\t" walk0 > gfa
+      print "W\tpanel\t1\tchr1\t0\t" length(h0) "\t" walk0 > gfa; print "W\tpanel\t2\tchr1\t0\t" len "\t" walk1 > gfa
+      for (at = 1; at + 14999 <= length(h1); at += 600) {
+        if (at + 14999 <= length(h0)) printf ">a%d\n%s\n", ++k, substr(h0, at, 15000) > fa
+        printf ">b%d\n%s\n", ++k, substr(h1, at + 300, 15000) > fa
+      }
+    }'
+  }
+  ref_graph 37
   vg gbwt -G ref.gfa --gbz-format -g ref.gbz 2>/dev/null
   vg autoindex -G ref.gbz -w lr-giraffe -p ref 2>/dev/null
   # The bubble without a call is nodes 187 and 188 of the graph, whose nodes are chopped.
@@ -1704,7 +1707,7 @@ EOF
   tabix -p gaf ref.sorted.gaf.gz
   vg call ref.gbz --read-likelihood --phased --gaf-reads ref.sorted.gaf.gz --gaf-index ref.sorted.gaf.gz.tbi \
       --preset hifi --read-consensus --assemble-alleles --progress -s samp -t 4 > ref.vcf 2> ref.err
-  is "$(grep -c 'crosses 1 sites with no call: 3997 bases between its members on the strands, 4033 on the reference' ref.err) $(grep -c 'result=taken' ref.err) $(awk 'NR == FNR { ref = $0; next } !/^#/ { n++; wrong += substr(ref, $2, length($4)) != $4 } END { print (n > 100), wrong + 0 }' ref.fa ref.vcf)" "1 1 1 0" \
+  is "$(grep -c 'crosses 1 sites with no call: 4033 bases between its members on the strands, 4033 on the reference' ref.err) $(grep -c 'result=taken' ref.err) $(awk 'NR == FNR { ref = $0; next } !/^#/ { n++; wrong += substr(ref, $2, length($4)) != $4 } END { print (n > 100), wrong + 0 }' ref.fa ref.vcf)" "1 1 1 0" \
      "call: --assemble-alleles writes the reference's own bases for a unit across a site with no call, whose shortest walk is not the reference's"
   # Without the reads across it no contig has it either, and what is filled in there is no change.
   awk -F '\t' '$6 !~ /[<>]18[78]([<>]|$)/' ref.gaf > ref.none.gaf
@@ -1715,8 +1718,82 @@ EOF
   # The site is after 49 stretches of 999 bases, 48 of one and one of 20 kb.
   is "$(grep -c 'crosses 1 sites with no call' ref.err) $(grep -c 'fills cross sites with no call, 1 as the reference does and 0 that it does not cross' ref.err) $(grep -v '^#' ref.vcf | awk '$2 >= 69998 && $2 <= 70036' | wc -l | tr -d ' ') $(awk 'NR == FNR { ref = $0; next } !/^#/ { n++; wrong += substr(ref, $2, length($4)) != $4 } END { print (n > 100), wrong + 0 }' ref.fa ref.vcf)" "1 2 0 1 0" \
      "and writes no change at the site where no read crosses it and the alleles are filled in there"
+  # With 310 kb on the reference at that site, which is more than a strand is followed over, the two bubbles are not made
+  # one unit, though the other walk of the site has one base. Its nodes are 187 to 490.
+  ref_graph 310000
+  vg gbwt -G ref.gfa --gbz-format -g ref.gbz 2>/dev/null
+  vg autoindex -G ref.gbz -w lr-giraffe -p ref 2>/dev/null
+  vg giraffe -b hifi -Z ref.gbz -d ref.dist -m ref.longread.withzip.min -z ref.longread.zipcodes \
+      -f ref.reads.fa -o gaf 2>/dev/null | awk -F '\t' -v OFS='\t' '
+      !/^@/ { m = split($6, on, /[<>]/); for (i = 2; i <= m; i++) if (on[i] >= 187 && on[i] <= 490) $12 = 0; print }' > ref.gaf
+  vg gamsort -G ref.gaf 2>/dev/null | bgzip > ref.sorted.gaf.gz
+  tabix -f -p gaf ref.sorted.gaf.gz
+  vg call ref.gbz --read-likelihood --phased --gaf-reads ref.sorted.gaf.gz --gaf-index ref.sorted.gaf.gz.tbi \
+      --preset hifi --read-consensus --assemble-alleles --progress -s samp -t 4 > ref.vcf 2> ref.err
+  is "$(grep -c 'sites with no call: .* bases between its members' ref.err) $(grep -c ' 2 units, .* 2 of them called with an assembled allele' ref.err) $(awk '!/^#/ && length($4) > 300000' ref.vcf | wc -l | tr -d ' ')" "0 1 0" \
+     "and does not cross a site with no call where the reference has more bases than a strand is followed over"
   rm -f ref.gfa ref.reads.fa ref.fa ref.gbz ref.dist ref.longread.withzip.min ref.longread.zipcodes ref.gaf ref.none.gaf \
       ref.sorted.gaf.gz ref.sorted.gaf.gz.tbi ref.vcf ref.err
+  # A bubble of 20 kb with a tandem repeat 27 kb after it: 30 units of CCCTAA, each with a site of its own that has a
+  # shorter walk, and none with a call, as the reads across the repeat have mapping quality 0. On the second graph the
+  # reference path has a gap at the repeat.
+  for gap in 0 1; do
+    awk -v gap=$gap -v gfa=tel.gfa -v fa=tel.reads.fa '
+    function base() { seed = (seed * 16807) % 2147483647; return substr("ACGT", int(seed / 65536) % 4 + 1, 1) }
+    function bases(n,   s) { s = ""; while (n-- > 0) s = s base(); return s }
+    function node(s) { print "S\t" ++id "\t" s > gfa; return id }
+    function link(from, to) { print "L\t" from "\t+\t" to "\t+\t0M" > gfa }
+    BEGIN {
+      seed = 7; n = 100; print "H\tVN:Z:1.1\tRS:Z:GRCh" > gfa
+      for (i = 0; i <= n; i++) {
+        s = bases(999); x = node(s); if (i) { link(a, x); link(c, x) }
+        h0 = h0 s; h1 = h1 s; walk0 = walk0 ">" x; walk1 = walk1 ">" x; len += 999
+        if (i == 75) {
+          cut = length(h0); first = walk0; walk0 = ""
+          for (u = 0; u < 30; u++) {
+            x = node("CC"); if (u) { link(a, x); link(c, x) } else link(x - 1, x)
+            a = node("CTAA"); c = node("A"); link(x, a); link(x, c)
+            h0 = h0 "CCCTAA"; h1 = h1 "CCCTAA"; walk0 = walk0 ">" x ">" a; walk1 = walk1 ">" x ">" c; len += 3
+          }
+          repeat = walk0; walk0 = ""; on = length(h0)
+        } else if (i < n) {
+          big = i == 47; s = big ? bases(20000) : "A"; t = big ? bases(20000) : "C"
+          a = node(s); c = node(t); link(x, a); link(x, c)
+          h0 = h0 s; h1 = h1 (big ? substr(t, 1, 10000) bases(5000) substr(t, 10001) : t)
+          walk0 = walk0 ">" a; walk1 = walk1 ">" c; len += length(t)
+        }
+      }
+      if (gap) {
+        print "W\tGRCh\t0\tchr1\t0\t" cut "\t" first > gfa
+        print "W\tGRCh\t0\tchr1\t" on "\t" length(h0) "\t" walk0 > gfa
+      } else print "W\tGRCh\t0\tchr1\t0\t" length(h0) "\t" first repeat walk0 > gfa
+      print "W\tpanel\t1\tchr1\t0\t" length(h0) "\t" first repeat walk0 > gfa
+      print "W\tpanel\t2\tchr1\t0\t" len "\t" walk1 > gfa
+      for (at = 1; at + 14999 <= length(h1); at += 600) {
+        if (at + 14999 <= length(h0)) printf ">a%d\n%s\n", ++k, substr(h0, at, 15000) > fa
+        printf ">b%d\n%s\n", ++k, substr(h1, at + 300, 15000) > fa
+      }
+    }'
+    vg gbwt -G tel.gfa --gbz-format -g tel.gbz 2>/dev/null
+    vg autoindex -G tel.gbz -w lr-giraffe -p tel 2>/dev/null
+    # The repeat is nodes 265 to 354 of the graph, whose nodes are chopped.
+    vg giraffe -b hifi -Z tel.gbz -d tel.dist -m tel.longread.withzip.min -z tel.longread.zipcodes \
+        -f tel.reads.fa -o gaf 2>/dev/null | awk -F '\t' -v OFS='\t' '
+        !/^@/ { m = split($6, on, /[<>]/); for (i = 2; i <= m; i++) if (on[i] >= 265 && on[i] <= 354) $12 = 0; print }' > tel.gaf
+    vg gamsort -G tel.gaf 2>/dev/null | bgzip > tel.sorted.gaf.gz
+    tabix -f -p gaf tel.sorted.gaf.gz
+    vg call tel.gbz --read-likelihood --phased --gaf-reads tel.sorted.gaf.gz --gaf-index tel.sorted.gaf.gz.tbi \
+        --preset hifi --read-consensus --assemble-alleles --assemble-keep tel.keep.$gap --progress -s samp -t 4 \
+        > tel.vcf 2> tel.$gap.err
+  done
+  # The guides are what each strand has before and after the site.
+  is "$(grep -c 'flank after .* goes on, sites with no call crossed 30, 30 as the reference does and 0 by the shortest walk' tel.0.err) $(awk 'BEGIN { for (u = 0; u < 30; u++) want = want "CCCTAA" } /^>/ { after = /_after/; if (after) ++n; next } after { have[n] = have[n] $0 } END { for (i in have) found += index(have[i], want) > 0; print n, found + 0 }' tel.keep.0/*/site_strands.fa)" "2 2 2" \
+     "call: --assemble-alleles goes along the reference across a tandem repeat of sites with no call, and not along their shortest walks"
+  is "$(grep -c 'flank after .* stops where no .* crossed 0, 0 as the reference does and 0 by the shortest walk' tel.1.err) $(grep -c 'result=taken' tel.1.err)" "2 1" \
+     "and goes no further than the reference where that has a gap, as nothing is called there"
+  rm -rf tel.keep.0 tel.keep.1
+  rm -f tel.gfa tel.reads.fa tel.gbz tel.dist tel.longread.withzip.min tel.longread.zipcodes tel.gaf tel.sorted.gaf.gz \
+      tel.sorted.gaf.gz.tbi tel.vcf tel.0.err tel.1.err
   # A chromosome with a bubble of one base every kilobase, and on 60 kb of it as many reads again of a sequence that
   # the graph does not have, 3% unlike it, as those of another chromosome's copy are.
   awk -v gfa=div.gfa -v fq=div.reads.fq '
@@ -1761,7 +1838,7 @@ EOF
   rm -f div.gfa div.reads.fq div.gbz div.dist div.longread.withzip.min div.longread.zipcodes div.gam \
       div.vcf div.err div.off.vcf div.off.err
 else
-  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13; do
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
     TODO="hifiasm or minimap2 is not on PATH" is "not run" "run" "call: --assemble-alleles"
   done
 fi

@@ -434,6 +434,10 @@ struct UncalledCrossing {
     size_t record_key = 0;
     /// The site, or null where it is not known.
     const StagedSite* site = nullptr;
+    /// Whether `nodes` are the reference path's, and not the shortest walk's.
+    bool by_reference = false;
+    /// The bases of `nodes` between the bounds.
+    size_t bases = 0;
 };
 
 /// Return the crossing of the site with no call that a walk enters at a node, as the node is read on
@@ -446,6 +450,14 @@ using CrossUncalled = function<optional<UncalledCrossing>(const handle_t&)>;
 /// graph's edges. No path of the graph is looked at.
 optional<UncalledCrossing> cross_shortest(const HandleGraph& graph, const handle_t& start, const handle_t& end,
                                           size_t max_bases);
+
+/// Return the crossing of a site with no call from `start` to `end`, its bounds: the way the path `reference`
+/// goes, where it is given and goes from the one to the other, and else `cross_shortest`. Nothing where the way
+/// taken has more than `max_bases` bases: what the reference has there is then too long to stand for a strand. The shortest walks of
+/// many sites in a row, as in a tandem repeat, can spell what no haplotype has.
+optional<UncalledCrossing> cross_uncalled(const PathPositionHandleGraph& graph,
+                                          const optional<path_handle_t>& reference, const handle_t& start,
+                                          const handle_t& end, size_t max_bases);
 
 /// What follows a site on its chain (`next_on_chain`).
 struct ChainStep {
@@ -775,7 +787,7 @@ enum class WalkEnd { visitor, sequence, no_walk };
 /// the first such step, and set too where neither has one and `cross` gives a crossing of the site. A site
 /// with no call is crossed as `cross` says, and `off_walk` is not set for it:
 /// what stands there is unlike the strand by no more than the site, and all beyond it is the strand's.
-/// Nothing here is taken from the reference.
+/// Nothing else here is taken from the reference.
 WalkEnd walk_on(const HandleGraph& graph, const AlleleSplicer& splicer,
                 const unordered_map<handle_t, pair<const StagedSite*, bool>>& entered,
                 const unordered_map<nid_t, vector<const StagedSite*>>& edits_on, handle_t from, int strand,
@@ -1152,9 +1164,9 @@ private:
     ScaffoldedAllele as_called(const Parts& parts, const Window& window) const;
 
     /// Report a flank of `site` that does not go on along strand `strand`'s own walk, or that crosses sites
-    /// with no call, `uncalled` of them, and the bases it has.
+    /// with no call, those of `uncalled`, and the bases it has.
     void note_flank(const StagedSite& site, int strand, const char* side, WalkEnd ends, bool off_walk,
-                    size_t uncalled, size_t guide, size_t flank) const;
+                    const UncalledNotes& uncalled, size_t guide, size_t flank) const;
 
     /// Return the window of strand `strand` at `site`, or nothing where the strand does not
     /// cross the site.
@@ -1224,7 +1236,7 @@ private:
 
     /// Return the bases a strand is called as across `window`, between its bounds, with an N for each
     /// base of a node where the call says nothing of the strand: one of a site with no call, whose
-    /// record key is in `crossed`, which the walk crosses by its shortest walk, or one with an
+    /// record key is in `crossed`, which nothing says how the strand crosses, or one with an
     /// unphased change.
     string surely_called(const Parts& parts, const Selected& selected,
                          const unordered_set<size_t>& crossed, const Window& window) const;
