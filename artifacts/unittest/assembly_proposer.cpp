@@ -1618,6 +1618,19 @@ TEST_CASE("What both paths of a pair take is found on each allele, whichever way
     REQUIRE((shared[0].stretch[0] == pair<size_t, size_t>(100, 300) && shared[0].stretch[1] == pair<size_t, size_t>(50, 250)));
 }
 
+TEST_CASE("Where an allele goes on from one unitig to another is found", "[assembly_proposer]") {
+    auto taken = [](size_t from, size_t to, const string& source, int64_t source_from) {
+        return ScaffoldInterval{.from = from, .to = to, .from_contig = true, .source = source,
+                                .source_from = source_from, .source_to = source_from + (int64_t)(to - from)};
+    };
+    const ScaffoldInterval called{.from = 300, .to = 350, .source = "called"};
+    // Not where it is filled in as called, nor where one stretch of a unitig is given in two.
+    REQUIRE(between_unitigs({taken(0, 100, "a+", 5), taken(100, 300, "a+", 105), called, taken(350, 400, "a+", 350)}).empty());
+    REQUIRE(between_unitigs({taken(0, 100, "a+", 5), taken(100, 300, "b-", 20), called, taken(350, 400, "c+", 0),
+                             taken(400, 500, "c+", 10)}) == vector<size_t>{100, 400});
+    REQUIRE(between_unitigs({}).empty());
+}
+
 TEST_CASE("Reads that no unit of the call has are links to a partner outside it",
           "[assembly_proposer][pool_links]") {
     // "in" is a read of the second unit, and "own" of the first itself.

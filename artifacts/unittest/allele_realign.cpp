@@ -541,7 +541,7 @@ TEST_CASE("Reads with errors do not link a pair of alleles across a wrong join",
         reads.emplace_back(from, read);
     }
     // The site is from 5 kb to 55 kb.
-    auto fit = [&](const array<string, 2>& alleles, const vector<PhaseBreak>* shared) {
+    auto fit = [&](const array<string, 2>& alleles, const PathJoins* joins) {
         array<RealignedReads, 2> realigned;
         for (int a = 0; a < 2; ++a) {
             realigned[a].length = length;
@@ -574,7 +574,7 @@ TEST_CASE("Reads with errors do not link a pair of alleles across a wrong join",
                 realigned[a].by_read.emplace(std::to_string(k), alignment);
             }
         }
-        return pair_fit({&realigned[0], &realigned[1]}, [](const string&) { return true; }, shared);
+        return pair_fit({&realigned[0], &realigned[1]}, [](const string&) { return true; }, joins);
     };
     auto crossed_at = [&](size_t at) {
         return array<string, 2>{strands[0].substr(0, at) + strands[1].substr(at),
@@ -587,11 +587,11 @@ TEST_CASE("Reads with errors do not link a pair of alleles across a wrong join",
         REQUIRE((at.stretch[0].first >= 28'000 && at.stretch[0].second <= 32'000));
     }
     // Of paths, what both take is a break and no other place within, whatever the reads say of it.
-    const vector<PhaseBreak> shared{PhaseBreak{{{{20'000, 21'000}, {20'000, 21'000}}}, {0, 0}}};
+    const PathJoins shared{.shared = {PhaseBreak{{{{20'000, 21'000}, {20'000, 21'000}}}, {0, 0}}}};
     PairFit paths = fit(crossed_at(30'000), &shared);
     REQUIRE(paths.breaks == vector<PhaseBreak>{PhaseBreak{{{{20'000, 21'000}, {20'000, 21'000}}}, {20'500, 20'500}}});
     REQUIRE(paths.unlinked_ends == array<bool, 2>{false, false});
-    const vector<PhaseBreak> none;
+    const PathJoins none;
     REQUIRE(fit(strands, &none).breaks.empty());
     // A flank of the other strand is not linked to the site: at its start, and at its end.
     paths = fit(crossed_at(5'000), &none);
@@ -601,6 +601,21 @@ TEST_CASE("Reads with errors do not link a pair of alleles across a wrong join",
     paths = fit(crossed_at(55'000), &none);
     REQUIRE(paths.unlinked_ends == array<bool, 2>{false, true});
     REQUIRE(paths.breaks.size() == 1);
+    // Two unitigs that each could go on to either of two others: the paths may be put together the wrong
+    // way there, and share nothing.
+    const PathJoins between{.between = {{{30'000}, {30'000}}}};
+    paths = fit(crossed_at(30'000), &between);
+    REQUIRE(paths.breaks.size() == 1);
+    REQUIRE((paths.breaks[0].stretch[0].first >= 28'000 && paths.breaks[0].stretch[0].second <= 32'000));
+    REQUIRE(paths.unlinked_joins == 2);
+    REQUIRE(paths.unlinked_ends == array<bool, 2>{false, false});
+    // Where reads go across they are linked, and with too few of them they are not, right as they are.
+    REQUIRE(fit(strands, &between).breaks.empty());
+    std::erase_if(reads, [&](const auto& read) { return read.first < 30'000 && read.first + read_length > 30'000; });
+    paths = fit(strands, &between);
+    REQUIRE(paths.breaks.size() == 1);
+    REQUIRE((paths.breaks[0].stretch[0].first <= 30'000 && paths.breaks[0].stretch[0].second >= 30'000));
+    REQUIRE(fit(strands, &none).breaks.empty());
 }
 
 TEST_CASE("A pair of alleles is replaced only where the reads find it at fault and another less so",

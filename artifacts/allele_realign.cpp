@@ -475,7 +475,7 @@ static vector<pair<size_t, size_t>> linked_by(const Alignment& own, const Alignm
 }
 
 PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
-                 const function<bool(const string&)>& counted, const vector<PhaseBreak>* shared) {
+                 const function<bool(const string&)>& counted, const PathJoins* joins) {
     PairFit fit;
     array<vector<pair<size_t, size_t>>, 2> unlinked;
     AllelePlaces alike;
@@ -616,14 +616,18 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
             }
             unlinked[strand].back().second = at + 1;
         }
-        if (shared != nullptr) {
-            // Only what is at an end that has a flank to go on to.
+        if (joins != nullptr) {
+            // Only what is at an end that has a flank to go on to, or where one unitig goes on to another.
             std::erase_if(unlinked[strand], [&](const pair<size_t, size_t>& stretch) {
                 const bool start = stretch.first == own.site_from && own.site_from > 0;
                 const bool end = stretch.second == own.site_to && own.site_to < own.length;
                 fit.unlinked_ends[0] = fit.unlinked_ends[0] || start;
                 fit.unlinked_ends[1] = fit.unlinked_ends[1] || end;
-                return !start && !end;
+                const auto between = std::ranges::count_if(joins->between[strand], [&](size_t at) {
+                    return at >= stretch.first && at <= stretch.second;
+                });
+                fit.unlinked_joins += (size_t)between;
+                return !start && !end && between == 0;
             });
         }
         for (size_t at = std::max(own.site_from, THROUGH_MARGIN);
@@ -647,7 +651,7 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
         }
     }
     fit.breaks = join_breaks(unlinked, std::move(alike), {by_allele[0]->length, by_allele[1]->length},
-                             shared != nullptr ? *shared : vector<PhaseBreak>());
+                             joins != nullptr ? joins->shared : vector<PhaseBreak>());
     fit.placed = placed_reads.size();
     return fit;
 }
