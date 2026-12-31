@@ -532,8 +532,10 @@ struct BoundCandidate {
  * bases) to the next site, whose end bound node is the next place, and on; from its start bound,
  * backwards, each site's start bound node. `position` gives a place's pair from its side (0
  * before the run, 1 after it) and node, or nothing where a strand's guide does not reach the
- * node. A side's list stops there, where the chain cannot be followed, and at a node `stops`
- * holds, which adds one to `stopped`.
+ * node, or spells it otherwise. A side's list stops there, unless `pass_over`: then such a node is
+ * passed over, until the junctions gone along since the last place have more than `max_bases` bases.
+ * It stops too where the chain cannot be followed, and at a node `stops` holds, which adds one to
+ * `stopped`.
  */
 array<vector<BoundCandidate>, 2> bound_candidates(
         const HandleGraph& graph, const vector<handle_t>& starts_of, const vector<handle_t>& ends_of,
@@ -541,7 +543,7 @@ array<vector<BoundCandidate>, 2> bound_candidates(
         const unordered_map<handle_t, size_t>& flipped_ends, size_t head, size_t tail,
         size_t max_bases, const function<bool(const handle_t&)>& stops,
         const function<optional<ScaffoldBoundPair>(int, const handle_t&)>& position,
-        size_t& stopped);
+        size_t& stopped, bool pass_over = false);
 
 /// The guides of a unit's two strands with its bounds moved outward, and the places its start bound
 /// and its end bound moved to, where they did.
@@ -1086,11 +1088,12 @@ private:
 
     /// Return the places the bounds of the site or run of the top-level sites `members`, with
     /// `windows`, may move to (`bound_candidates`), stopping at the bounds of the other sites
-    /// selected, which adds to `stopped`.
+    /// selected, which adds to `stopped`. With `pass_over`, a place that a strand's guide does not
+    /// spell is passed over, as a called edit on a bound node is no reason not to grow past it.
     array<vector<BoundCandidate>, 2> candidates_of(const Parts& parts, const Selected& selected,
                                                    const vector<size_t>& members,
                                                    const array<optional<Window>, 2>& windows,
-                                                   size_t& stopped) const;
+                                                   size_t& stopped, bool pass_over = false) const;
 
     /// Scaffold `contigs` along the guides of `windows`, those of the site or run `label` of the
     /// top-level sites `members` of `selected`, with the bound pairs `bound_candidates` gives,

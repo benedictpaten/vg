@@ -2185,14 +2185,16 @@ array<vector<BoundCandidate>, 2> bound_candidates(
         const unordered_map<handle_t, size_t>& flipped_ends, size_t head, size_t tail,
         size_t max_bases, const function<bool(const handle_t&)>& stops,
         const function<optional<ScaffoldBoundPair>(int, const handle_t&)>& position,
-        size_t& stopped) {
+        size_t& stopped, bool pass_over) {
     array<vector<BoundCandidate>, 2> found;
     for (int side = 0; side < 2; ++side) {
         // After the run the chain is read forwards, from end bound to start bound; before it,
         // backwards, from start bound to end bound.
         const unordered_map<handle_t, size_t>& next_of = side == 1 ? starts : flipped_ends;
         size_t at = side == 1 ? tail : head;
-        while (found[side].size() < starts_of.size()) {
+        // The bases of the junctions since the last place, which no strand's guide has fewer of.
+        size_t passed = 0;
+        for (size_t hops = 0; hops < starts_of.size() && passed <= max_bases; ++hops) {
             const handle_t from = side == 1 ? ends_of[at] : graph.flip(starts_of[at]);
             vector<handle_t> nodes;
             size_t bases = 0;
@@ -2217,10 +2219,13 @@ array<vector<BoundCandidate>, 2> bound_candidates(
                 break;
             }
             const optional<ScaffoldBoundPair> pair = position(side, bound);
-            if (!pair) {
+            if (!pair && !pass_over) {
                 break;
             }
-            found[side].push_back(BoundCandidate{next, *pair});
+            passed = pair ? 0 : passed + bases;
+            if (pair) {
+                found[side].push_back(BoundCandidate{next, *pair});
+            }
             at = next;
         }
     }
@@ -3892,7 +3897,7 @@ struct AssemblyProposer::Scaffolding {
 
 array<vector<BoundCandidate>, 2> AssemblyProposer::candidates_of(
         const Parts& parts, const Selected& selected, const vector<size_t>& members,
-        const array<optional<Window>, 2>& windows, size_t& stopped) const {
+        const array<optional<Window>, 2>& windows, size_t& stopped, bool pass_over) const {
     const PathPositionHandleGraph& graph = *parts.graph;
     // A bound may move to the outer bound node of a top-level site of the chain beyond it, where
     // each strand's guide has the node, up to the bound of another site or run the proposer
@@ -3926,7 +3931,7 @@ array<vector<BoundCandidate>, 2> AssemblyProposer::candidates_of(
     return bound_candidates(graph, selected.starts_of, selected.ends_of,
                                        selected.starts, selected.flipped_ends, members.front(),
                                        members.back(), flank_bases, stops, position,
-                                       stopped);
+                                       stopped, pass_over);
 }
 
 AssemblyProposer::Scaffolding AssemblyProposer::scaffold(const Parts& parts,
@@ -4774,7 +4779,7 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
                                                       : vector<size_t>{one.unit->top_members.front()};
         size_t stopped = 0;
         array<vector<BoundCandidate>, 2> candidates =
-            candidates_of(parts, selected, members, *one.unit->pool_windows, stopped);
+            candidates_of(parts, selected, members, *one.unit->pool_windows, stopped, true);
         for (vector<BoundCandidate>& side : candidates) {
             std::erase_if(side, [&](const BoundCandidate& at) {
                 return at.pair[0] < one.cut[0] || at.pair[1] < one.cut[1];
@@ -4910,7 +4915,7 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
     array<vector<BoundCandidate>, 2> candidates;
     size_t stopped = 0;
     if (windows[0] && windows[1]) {
-        candidates = candidates_of(parts, selected, members, windows, stopped);
+        candidates = candidates_of(parts, selected, members, windows, stopped, true);
     }
     if (with_pool) {
         paths = *unit.pool_paths;

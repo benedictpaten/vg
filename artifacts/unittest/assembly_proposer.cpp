@@ -753,9 +753,10 @@ TEST_CASE("A bound of a site may move to the outer bound of a site of its chain,
     unordered_set<nid_t> assembled;
     auto stops = [&](const handle_t& node) { return assembled.contains(graph.get_id(node)); };
     size_t stopped = 0;
-    auto candidates = [&]() {
-        return bound_candidates(graph, starts_of, ends_of, starts, flipped_ends, 1, 1, 1000,
-                                stops, position, stopped);
+    size_t max_bases = 1000;
+    auto candidates = [&](bool pass_over = false) {
+        return bound_candidates(graph, starts_of, ends_of, starts, flipped_ends, 1, 1, max_bases,
+                                stops, position, stopped, pass_over);
     };
     SECTION("Each site of the chain beyond a bound offers its outer bound, nearest first") {
         const array<vector<BoundCandidate>, 2> found = candidates();
@@ -782,6 +783,29 @@ TEST_CASE("A bound of a site may move to the outer bound of a site of its chain,
         REQUIRE(found[0].empty());
         REQUIRE(found[1].empty());
         REQUIRE(stopped == 0);
+    }
+    SECTION("A bound node with a called substitution on one strand is passed over only where asked") {
+        // The guide of that strand does not spell the node 10, so it has no place; 13 has one.
+        after.erase(10);
+        REQUIRE(candidates()[1].empty());
+        const array<vector<BoundCandidate>, 2> found = candidates(true);
+        REQUIRE(found[0].size() == 1);
+        REQUIRE(found[1].size() == 1);
+        REQUIRE(found[1][0].site == 3);
+        REQUIRE(found[1][0].pair == ScaffoldBoundPair{26, 29});
+        REQUIRE(stopped == 0);
+        // Not beyond another assembled site, passed over or not.
+        assembled.insert(10);
+        REQUIRE(candidates(true)[1].empty());
+        REQUIRE(stopped == 1);
+    }
+    SECTION("Places are looked for no further than the bases allowed after the last one") {
+        // Each junction is one node of 5 bases.
+        after.erase(10);
+        max_bases = 5;
+        REQUIRE(candidates(true)[1].size() == 1);
+        after.erase(13);
+        REQUIRE(candidates(true)[1].empty());
     }
 }
 
