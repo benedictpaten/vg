@@ -9,7 +9,7 @@ PATH=../bin:$PATH # for vg
 # FORMAT field shifts every later one, which broke four assertions here that were not
 # testing field order at all -- one of them silently compared BL against a GQ threshold.
 
-plan tests 278
+plan tests 279
 
 # Toy example of hand-made pileup (and hand inspected truth) to make sure some
 # obvious (and only obvious) SNPs are detected by vg call
@@ -1667,6 +1667,47 @@ EOF
       pool.sorted.gaf.gz pool.sorted.gaf.gz.tbi pool.vcf pool.err pool.near.vcf pool.near.err pool.out \
       pool.runs
   rm -rf pool.bin
+  # Two bubbles of 20 kb that are one unit, and between them one of 37 bases on the reference and 1 beside it, which
+  # has no call, as the reads across it have mapping quality 0.
+  awk -v gfa=ref.gfa -v fa=ref.reads.fa -v want=ref.fa '
+  function base() { seed = (seed * 16807) % 2147483647; return substr("ACGT", int(seed / 65536) % 4 + 1, 1) }
+  function bases(n,   s) { s = ""; while (n-- > 0) s = s base(); return s }
+  BEGIN {
+    seed = 7; n = 100; print "H\tVN:Z:1.1\tRS:Z:GRCh" > gfa
+    for (i = 0; i <= n; i++) {
+      s = bases(999); id = 3 * i + 1; print "S\t" id "\t" s > gfa
+      h0 = h0 s; h1 = h1 s; walk0 = walk0 ">" id; walk1 = walk1 ">" id; len += 999
+      if (i < n) {
+        big = i == 47 || i == 51
+        a = big ? bases(20000) : i == 49 ? bases(37) : "A"; c = big ? bases(20000) : "C"
+        print "S\t" id + 1 "\t" a > gfa; print "S\t" id + 2 "\t" c > gfa
+        print "L\t" id "\t+\t" id + 1 "\t+\t0M" > gfa; print "L\t" id "\t+\t" id + 2 "\t+\t0M" > gfa
+        print "L\t" id + 1 "\t+\t" id + 3 "\t+\t0M" > gfa; print "L\t" id + 2 "\t+\t" id + 3 "\t+\t0M" > gfa
+        h0 = h0 a; h1 = h1 (big ? substr(c, 1, 10000) bases(5000) substr(c, 10001) : i == 49 ? a : c)
+        walk0 = walk0 ">" id + 1; walk1 = walk1 ">" id + 2; len += length(c)
+      }
+    }
+    print h0 > want
+    print "W\tGRCh\t0\tchr1\t0\t" length(h0) "\t" walk0 > gfa
+    print "W\tpanel\t1\tchr1\t0\t" length(h0) "\t" walk0 > gfa; print "W\tpanel\t2\tchr1\t0\t" len "\t" walk1 > gfa
+    for (at = 1; at + 14999 <= length(h1); at += 600) {
+      if (at + 14999 <= length(h0)) printf ">a%d\n%s\n", ++k, substr(h0, at, 15000) > fa
+      printf ">b%d\n%s\n", ++k, substr(h1, at + 300, 15000) > fa
+    }
+  }'
+  vg gbwt -G ref.gfa --gbz-format -g ref.gbz 2>/dev/null
+  vg autoindex -G ref.gbz -w lr-giraffe -p ref 2>/dev/null
+  # The bubble without a call is nodes 187 and 188 of the graph, whose nodes are chopped.
+  vg giraffe -b hifi -Z ref.gbz -d ref.dist -m ref.longread.withzip.min -z ref.longread.zipcodes \
+      -f ref.reads.fa -o gaf 2>/dev/null | awk -F '\t' -v OFS='\t' '!/^@/ { if ($6 ~ /[<>]18[78]([<>]|$)/) $12 = 0; print }' > ref.gaf
+  vg gamsort -G ref.gaf 2>/dev/null | bgzip > ref.sorted.gaf.gz
+  tabix -p gaf ref.sorted.gaf.gz
+  vg call ref.gbz --read-likelihood --phased --gaf-reads ref.sorted.gaf.gz --gaf-index ref.sorted.gaf.gz.tbi \
+      --preset hifi --read-consensus --assemble-alleles --progress -s samp -t 4 > ref.vcf 2> ref.err
+  is "$(grep -c 'crosses 1 sites with no call: 3997 bases between its members on the strands, 4033 on the reference' ref.err) $(grep -c 'result=taken' ref.err) $(awk 'NR == FNR { ref = $0; next } !/^#/ { n++; wrong += substr(ref, $2, length($4)) != $4 } END { print (n > 100), wrong + 0 }' ref.fa ref.vcf)" "1 1 1 0" \
+     "call: --assemble-alleles writes the reference's own bases for a unit across a site with no call, whose shortest walk is not the reference's"
+  rm -f ref.gfa ref.reads.fa ref.fa ref.gbz ref.dist ref.longread.withzip.min ref.longread.zipcodes ref.gaf \
+      ref.sorted.gaf.gz ref.sorted.gaf.gz.tbi ref.vcf ref.err
   # A chromosome with a bubble of one base every kilobase, and on 60 kb of it as many reads again of a sequence that
   # the graph does not have, 3% unlike it, as those of another chromosome's copy are.
   awk -v gfa=div.gfa -v fq=div.reads.fq '
@@ -1711,7 +1752,7 @@ EOF
   rm -f div.gfa div.reads.fq div.gbz div.dist div.longread.withzip.min div.longread.zipcodes div.gam \
       div.vcf div.err div.off.vcf div.off.err
 else
-  for i in 1 2 3 4 5 6 7 8 9 10 11; do
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
     TODO="hifiasm or minimap2 is not on PATH" is "not run" "run" "call: --assemble-alleles"
   done
 fi

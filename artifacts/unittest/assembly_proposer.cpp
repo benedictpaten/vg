@@ -426,6 +426,45 @@ TEST_CASE("A site with no call is crossed by its shortest walk, the same one eit
     }
 }
 
+TEST_CASE("The reference's nodes between two sites are its own, whichever way the sites are read",
+          "[assembly_proposer]") {
+    // The path takes the longer way, by 2, and the shortest walk is by 3. It is on 1 again after 4.
+    bdsg::HashGraph graph;
+    for (const auto& [id, bases] : vector<pair<nid_t, string>>{{1, "ACG"}, {2, "ACGTACGT"}, {3, "G"}, {4, "TT"}}) {
+        graph.create_handle(bases, id);
+    }
+    for (const auto& [from, to] : vector<pair<nid_t, nid_t>>{{1, 2}, {1, 3}, {2, 4}, {3, 4}, {4, 1}}) {
+        graph.create_edge(graph.get_handle(from), graph.get_handle(to));
+    }
+    const path_handle_t made = graph.create_path_handle("ref");
+    for (const nid_t id : {1, 2, 4, 1}) {
+        graph.append_step(made, graph.get_handle(id));
+    }
+    const bdsg::PositionOverlay positioned(&graph);
+    const path_handle_t ref = positioned.get_path_handle("ref");
+    const auto on = [&](nid_t id, bool turned = false) { return positioned.get_handle(id, turned); };
+
+    REQUIRE(cross_shortest(positioned, on(1), on(4), 100)->nodes == vector<handle_t>{on(1), on(3), on(4)});
+    REQUIRE(*path_between(positioned, ref, on(1), on(4)) == vector<handle_t>{on(1), on(2), on(4)});
+    REQUIRE(*path_between(positioned, ref, on(4, true), on(1, true))
+            == vector<handle_t>{on(4, true), on(2, true), on(1, true)});
+    REQUIRE(*path_between(positioned, ref, on(4), on(4)) == vector<handle_t>{on(4)});
+    // It does not go on the way asked, or does not visit the node.
+    REQUIRE(!path_between(positioned, ref, on(4), on(2)));
+    REQUIRE(!path_between(positioned, ref, on(1), on(4, true)));
+    REQUIRE(!path_between(positioned, ref, on(1), on(3)));
+
+    // The reference allele of a run is joined by the reference's junctions, and a strand by its own.
+    StagedSite first, last;
+    first.alleles.walks = {{on(4), on(1)}};
+    last.alleles.walks = {{on(4), on(1)}};
+    const SiteRun run{.members = {0, 1}, .junctions = {{on(1), on(3), on(4)}},
+                      .reference_junctions = {{on(1), on(2), on(4)}}};
+    const auto only = [](const StagedSite&) { return optional<int>(0); };
+    REQUIRE(*join_walks({&first, &last}, run, only) == Traversal{on(4), on(1), on(3), on(4), on(1)});
+    REQUIRE(*join_walks({&first, &last}, run, only, true) == Traversal{on(4), on(1), on(2), on(4), on(1)});
+}
+
 TEST_CASE("A strand's bases on a node carry its edits whichever way the node is reached",
           "[assembly_proposer]") {
     StagedNestedSites fixture;
