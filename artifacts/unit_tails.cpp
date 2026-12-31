@@ -108,8 +108,8 @@ void add_windows(const Joined& joined, vector<string>& windows) {
 }
 
 bool TailOverlap::taken() const {
-    return across[0] >= TAIL_READS && across[1] >= TAIL_READS
-           && std::ranges::all_of(rivals, [](const Rival& rival) { return rival.join > rival.link; });
+    return other_lengths == 0 && across[0] >= TAIL_READS && across[1] >= TAIL_READS
+           && std::ranges::all_of(rivals, [](const Rival& rival) { return rival.join >= TAIL_READS; });
 }
 
 WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, const PathAligner& align_reads,
@@ -299,8 +299,9 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
         }
         least = links[flip(y)].empty() ? 0 : least;
         const size_t most = std::min(cut[x].second.size(), cut[y].second.size()) - 1;
-        // The one with the fewest differences, and of those the longest.
+        // The one with the fewest differences, and of those the longest; and the lengths of all.
         optional<pair<size_t, size_t>> best;
+        vector<size_t> lengths;
         for (const auto& [bases, differences] : overlaps) {
             for (const auto& [as_long, other_differences] : other->second) {
                 if (bases + options.end_slack < least || bases > most
@@ -309,13 +310,21 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
                 }
                 const pair<size_t, size_t> one(std::max(differences, other_differences), most - bases);
                 best = best ? std::min(*best, one) : one;
+                lengths.push_back(bases);
             }
         }
         if (best) {
             const size_t bases = most - best->second;
-            const size_t others = std::ranges::count_if(overlaps, [&](const auto& one) {
-                return std::max(one.first, bases) - std::min(one.first, bases) > options.end_slack;
-            });
+            // Alignments that end within the slack of each other are of one length.
+            std::ranges::sort(lengths);
+            size_t others = 0, last = 0;
+            for (const size_t length : lengths) {
+                if (std::max(length, bases) - std::min(length, bases) > options.end_slack
+                    && (others == 0 || length - last > options.end_slack)) {
+                    ++others;
+                    last = length;
+                }
+            }
             candidates.push_back({x, y, bases, best->first, others});
             overlapping.insert({x, flip(y)});
         }
@@ -421,6 +430,8 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
                 continue;
             }
             string& left = found.graph.unitigs[end / 2].second;
+            found.graph.cut.resize(graph.unitigs.size());
+            found.graph.cut[end / 2][end % 2 == 0 ? 1 : 0] = tail[end];
             left = end % 2 == 0 ? left.substr(0, left.size() - tail[end]) : left.substr(tail[end]);
         }
     }
@@ -446,7 +457,7 @@ string tail_lines(const WithoutTails& found, const string& about) {
         for (const TailOverlap::Rival& rival : overlap.rivals) {
             lines << ' ' << rival.from << ' ' << rival.to << ' ' << rival.bases << ": " << rival.join << ' ' << rival.link << ',';
         }
-        lines << (overlap.rivals.empty() ? " none" : "") << ": " << (overlap.taken() ? "taken" : "left") << endl;
+        lines << (overlap.rivals.empty() ? " none" : "") << ": " << (overlap.taken() ? "taken" : overlap.other_lengths > 0 ? "left, ambiguous" : "left") << endl;
     }
     return lines.str();
 }

@@ -72,6 +72,8 @@ struct UnitigGraph {
     };
     /// These are steps, as links are not, and no other overlap of an end without its tail is.
     vector<TailJoin> tail_joins;
+    /// The bases left off the start and the end of each unitig, or empty where none are.
+    vector<array<size_t, 2>> cut;
 };
 
 /// An alignment of a query to the forward strand of a target.
@@ -110,8 +112,9 @@ constexpr const char* PATH_ALIGNER_PROGRAM = "minimap2";
 /// Return an aligner that runs minimap2 on `threads` threads, in `directory`.
 PathAligner minimap2_aligner(const string& directory, int threads);
 
-/// Return one like it for queries that are reads. It gives a read's hits that are nearly as good as its best.
-PathAligner minimap2_read_aligner(const string& directory, int threads);
+/// Return one like it for queries that are reads, HiFi ones or ONT ones. It gives a read's hits that are nearly
+/// as good as its best.
+PathAligner minimap2_read_aligner(const string& directory, int threads, bool hifi);
 
 /// The set values of `trace_unit`.
 struct UnitPathOptions {

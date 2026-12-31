@@ -755,17 +755,25 @@ static string overlap_lines(const vector<UnlinkedOverlap>& unlinked, const strin
 }
 
 /// Return `graph` without the tails of its unitigs that keep two from being joined (`without_tails`), with
-/// what was looked at written to `report`, each line after `about`. It is `graph` as it is where that fails.
+/// what was looked at, and the time it took by the clock, written to `report`, each line after `about`. It is
+/// `graph` as it is where that fails.
 static UnitigGraph tails_left_off(const UnitigGraph& graph, const PathAligner& align, const string& directory,
-                                  const UnitPathOptions& how, const string& about, ostream& report) {
+                                  const UnitPathOptions& how, bool hifi, const string& about, ostream& report) {
+    const auto start = std::chrono::steady_clock::now();
+    WithoutTails found{.graph = graph};
     try {
-        WithoutTails found = without_tails(graph, align, minimap2_read_aligner(directory, omp_get_max_threads()), how);
+        found = without_tails(graph, align, minimap2_read_aligner(directory, omp_get_max_threads(), hifi), how);
         report << tail_lines(found, about);
-        return std::move(found.graph);
     } catch (const std::exception& error) {
         report << about << ": its tails are not looked at: " << reason_of(error) << endl;
-        return graph;
     }
+    if (how.joining_reads) {
+        std::ostringstream line;
+        line << std::fixed << std::setprecision(1) << about << ": tails looked at in "
+             << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() << " s" << endl;
+        report << line.str();
+    }
+    return std::move(found.graph);
 }
 
 /// Return the contigs of the contig GFA `file`, each its name there and its bases, in the order of
@@ -4386,12 +4394,12 @@ map<string, ContigUse> contig_uses(const ScaffoldResult& result,
             const string name = piece.source.substr(0, piece.source.size() - 1);
             ContigUse& use = uses[name];
             use.bases += piece.to - piece.from;
-            int64_t from = piece.source_from;
-            int64_t to = piece.source_to;
+            int64_t from = piece.source_from + piece.source_cut;
+            int64_t to = piece.source_to + piece.source_cut;
             if (const auto length = lengths.find(name);
                 piece.source.back() == '-' && length != lengths.end()) {
-                from = int64_t(length->second) - piece.source_to;
-                to = int64_t(length->second) - piece.source_from;
+                from = int64_t(length->second) - piece.source_to - piece.source_cut;
+                to = int64_t(length->second) - piece.source_from - piece.source_cut;
             }
             use.pieces.emplace_back(from, to);
         }
@@ -4803,7 +4811,7 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
     const UnitPathOptions how = path_options(options, assemblies.front().directory);
     UnitigGraph graph = assembled.unitigs;
     if (together.size() > 1) {
-        graph = tails_left_off(assembled.unitigs, align, pool.front()->directory, how,
+        graph = tails_left_off(assembled.unitigs, align, pool.front()->directory, how, options.hifi,
                                "[vg call] assembly: pool of " + together.front().unit->name, report);
     }
     // Grow a unit to where the assembly has what is called next to it, and return whether it did.
@@ -4977,7 +4985,7 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
         try {
             const UnitPathOptions how = path_options(options, unit.assemblies.front().directory);
             const UnitigGraph graph = tails_left_off(unit.assemblies.front().result.unitigs, align, unit.directory,
-                                                     how, "[vg call] assembly unit " + unit.name, report);
+                                                     how, options.hifi, "[vg call] assembly unit " + unit.name, report);
             paths = trace_unit(graph, named, guides, align, how);
             try {
                 if (optional<GrownGuides> grown = grown_to_assembly(graph, named, guides, candidates, align)) {
@@ -5359,8 +5367,8 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
                     for (const ScaffoldInterval& stretch : allele->provenance) {
                         provenance << label << '\t' << stretch.from << '\t' << stretch.to << '\t'
                                    << (stretch.from_contig ? "contig" : "fill") << '\t'
-                                   << stretch.source << '\t' << stretch.source_from << '\t'
-                                   << stretch.source_to << '\t' << allele->start << '\t'
+                                   << stretch.source << '\t' << stretch.source_from + stretch.source_cut << '\t'
+                                   << stretch.source_to + stretch.source_cut << '\t' << allele->start << '\t'
                                    << allele->end << '\n';
                     }
                 }

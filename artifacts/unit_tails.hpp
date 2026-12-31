@@ -34,8 +34,8 @@ struct TailOverlap {
     size_t to_tail = 0;
     size_t bases = 0;
     size_t differences = 0;
-    /// How many other lengths the same two ends overlap by, as they do in a tandem repeat. The one with the
-    /// fewest differences is taken for the overlap, and nothing here says that it is the right one.
+    /// How many other lengths the same two ends overlap by, as they do in a tandem repeat, each as good as an
+    /// overlap has to be. Nothing here says which is the right one, so there is no join where there are any.
     size_t other_lengths = 0;
     /// The reads that fit the two joined as well as they do anything, and run on both sides of where the
     /// second starts on the first, and of where the first ends on the second. They need not go across the
@@ -54,14 +54,15 @@ struct TailOverlap {
     };
     vector<Rival> rivals;
 
-    /// Whether the overlap is a join: `TAIL_READS` reads or more at each end of it, and for each rival
-    /// more reads that fit only the join than reads that fit only the rival.
+    /// Whether the overlap is a join: it is the only one of the two ends, `TAIL_READS` reads or more are at
+    /// each end of it, and as many fit it better than each rival. How many fit the rival better does not
+    /// count: where the strands meet in one unitig both are right, and each has about half of the reads.
     bool taken() const;
 };
 
 /// The most bases at a unitig's end that one read alone may hold without them being a tail.
 constexpr size_t MOST_TAIL = 1'000;
-/// The least reads at each end of an overlap for it to be a join.
+/// The least reads at each end of an overlap, and that fit it better than each rival, for it to be a join.
 constexpr size_t TAIL_READS = 3;
 
 /// A graph of unitigs without the tails that reads join it past, and what was looked at.

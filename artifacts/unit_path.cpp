@@ -163,8 +163,8 @@ PathAligner minimap2_aligner(const string& directory, int threads) {
     return minimap2_with(directory, threads, {"-cx", "asm5", "--eqx", "--for-only", "-N", "100", "-p", "0.02"});
 }
 
-PathAligner minimap2_read_aligner(const string& directory, int threads) {
-    return minimap2_with(directory, threads, {"-cx", "map-ont", "--eqx", "--for-only", "-N", "30", "-p", "0.8"});
+PathAligner minimap2_read_aligner(const string& directory, int threads, bool hifi) {
+    return minimap2_with(directory, threads, {"-cx", hifi ? "map-hifi" : "map-ont", "--eqx", "--for-only", "-N", "30", "-p", "0.8"});
 }
 
 namespace {
@@ -428,6 +428,7 @@ private:
     const UnitPathOptions& options;
     const vector<UnitigLink>& links;
     const vector<UnitigGraph::TailJoin>& tail_joins;
+    const vector<array<size_t, 2>>& cut;
     const vector<size_t>& reads;
     const vector<double>& share;
     /// The starts of one haplotype's reads a base.
@@ -461,7 +462,7 @@ UnitTracer::UnitTracer(const UnitigGraph& graph, const vector<NamedBases>& conti
       unitigs(assembled->unitigs), contigs(assembled->contigs), steps(assembled->steps),
       longest(assembled->longest), shortest(assembled->shortest), on_contigs(assembled->on_contigs),
       gap(assembled->gap), guides(guides), align(align), options(options), links(graph.links),
-      tail_joins(graph.tail_joins), reads(graph.reads), share(graph.share), read_starts(graph.read_starts),
+      tail_joins(graph.tail_joins), cut(graph.cut), reads(graph.reads), share(graph.share), read_starts(graph.read_starts),
       in_flanks(graph.unitigs.size()) {
 }
 
@@ -469,7 +470,7 @@ UnitTracer::UnitTracer(const UnitTracer& other, const array<ScaffoldGuide, 2>& g
     : assembled(other.assembled), unitigs(assembled->unitigs), contigs(assembled->contigs),
       steps(assembled->steps), longest(assembled->longest), shortest(assembled->shortest),
       on_contigs(assembled->on_contigs), gap(assembled->gap), guides(guides), align(other.align),
-      options(other.options), links(other.links), tail_joins(other.tail_joins), reads(other.reads), share(other.share),
+      options(other.options), links(other.links), tail_joins(other.tail_joins), cut(other.cut), reads(other.reads), share(other.share),
       read_starts(other.read_starts), in_flanks(other.in_flanks.size()) {
 }
 
@@ -1392,14 +1393,18 @@ optional<ScaffoldedAllele> UnitTracer::spell(const Path& path, int strand, vecto
         size_t to;
         /// `ScaffoldInterval::place`.
         size_t place = 0;
+        /// `ScaffoldInterval::source_cut`.
+        size_t cut = 0;
     };
+    // What is left off the start of an oriented unitig. A gap has nothing left off.
+    auto cut_before = [&](size_t x) { return x / 2 < cut.size() ? cut[x / 2][x % 2] : 0; };
     vector<Stretch> stretches;
     if (path.start->contig) {
         stretches.push_back({&contigs[*path.start->contig], path.start->contig_from, path.start->contig_to});
     }
     size_t place = 1;
     stretches.push_back({&unitigs[path.start->unitig], path.start->at,
-                         unitigs[path.start->unitig].second.size(), place});
+                         unitigs[path.start->unitig].second.size(), place, cut_before(path.start->unitig)});
     // Take `bases` off the end, over as many stretches as that is. The start is not passed.
     auto take_off = [&](size_t bases) {
         while (bases > 0 && !stretches.empty()) {
@@ -1419,7 +1424,7 @@ optional<ScaffoldedAllele> UnitTracer::spell(const Path& path, int strand, vecto
             stretches.push_back({&contigs[*step.contig], step.contig_from, step.contig_to});
         }
         stretches.push_back({gap && step.to / 2 == *gap / 2 ? &unitigs[*gap] : &next, step.overlap,
-                             next.second.size(), ++place});
+                             next.second.size(), ++place, cut_before(step.to)});
     }
     const NamedBases& last = unitigs[path.stop->unitig];
     if (!take_off(last.second.size() - path.stop->at)) {
@@ -1443,7 +1448,8 @@ optional<ScaffoldedAllele> UnitTracer::spell(const Path& path, int strand, vecto
         allele.bases.append(one.source->second, one.from, one.to - one.from);
         allele.provenance.push_back(ScaffoldInterval{
             .from = at, .to = allele.bases.size(), .from_contig = true, .source = one.source->first,
-            .source_from = (int64_t)one.from, .source_to = (int64_t)one.to, .place = one.place});
+            .source_from = (int64_t)one.from, .source_to = (int64_t)one.to, .place = one.place,
+            .source_cut = (int64_t)one.cut});
         if (!allele.contigs.empty()) {
             allele.junctions.push_back(ScaffoldJunction::dovetail);
         }

@@ -1073,20 +1073,60 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
             REQUIRE((overlap.bases >= 12'000 && overlap.bases < 12'020));
             REQUIRE((overlap.differences == 0 && overlap.to_tail == 0 && overlap.other_lengths == 0));
             REQUIRE(overlap.rivals.size() == 1);
-            REQUIRE(overlap.rivals[0].join > overlap.rivals[0].link);
+            REQUIRE(overlap.rivals[0].join >= TAIL_READS);
             REQUIRE(overlap.taken());
             REQUIRE(found.graph.tail_joins.size() == 1);
             REQUIRE(found.graph.unitigs[0].second.size() == x.size() - overlap.from_tail);
+            REQUIRE(found.graph.cut[0] == array<size_t, 2>{x_reversed ? overlap.from_tail : 0,
+                                                           x_reversed ? 0 : overlap.from_tail});
             REQUIRE((found.graph.unitigs[1] == graph.unitigs[1] && found.graph.unitigs[2] == graph.unitigs[2]));
             REQUIRE(right(found.graph, reads));
         }
     }
-    SECTION("Nothing changes where no more reads fit the two joined than the link that is there") {
+    SECTION("It is left off where the other strand has more reads") {
+        const WithoutTails found = without(graph_of(false, false), reads_of({2'000, 1'000}, false));
+        INFO(tail_lines(found, "unit"));
+        REQUIRE(found.overlaps.size() == 1);
+        REQUIRE(found.overlaps[0].rivals[0].join < found.overlaps[0].rivals[0].link);
+        REQUIRE(found.overlaps[0].taken());
+        REQUIRE(right(found.graph, reads_of({2'000, 1'000}, false)));
+    }
+    SECTION("Nothing changes where the ends overlap by another length as well") {
+        TailOverlap overlap{.bases = 12'000, .across = {9, 9}};
+        REQUIRE(overlap.taken());
+        overlap.other_lengths = 1;
+        REQUIRE(!overlap.taken());
+        // From 60,000 to 76,000 there are only copies of 2,000 bases. One unitig has them to 74,000, and the
+        // other from 62,000.
+        const string copy = sequences.make(2'000);
+        string copies;
+        for (int i = 0; i < 10; ++i) {
+            copies += copy;
+        }
+        UnitigGraph graph = graph_of(false, false);
+        graph.links.clear();
+        graph.unitigs[0].second = before + copies.substr(0, 14'000) + junk;
+        graph.unitigs[1].second = copies.substr(0, 14'000) + y;
+        const string strand = before + copies.substr(0, 16'000) + y;
+        const ReadSource reads = [&](const function<void(const string&)>& visit) {
+            visit(graph.unitigs[0].second.substr(67'000));
+            for (size_t at = 0; at + 15'000 <= strand.size(); at += 1'000) {
+                visit(strand.substr(at, 15'000));
+            }
+        };
+        const WithoutTails found = without(graph, reads);
+        INFO(tail_lines(found, "unit"));
+        REQUIRE(found.overlaps.size() == 1);
+        REQUIRE(found.overlaps[0].other_lengths > 0);
+        REQUIRE((found.graph.tail_joins.empty() && found.graph.unitigs == graph.unitigs));
+        REQUIRE(tail_lines(found, "unit").find(": left, ambiguous\n") != string::npos);
+    }
+    SECTION("Nothing changes where hardly any reads fit the two joined better than the link that is there") {
         const WithoutTails found = without(graph_of(false, false), reads_of({3'000, 1'000}, false));
         INFO(tail_lines(found, "unit"));
         REQUIRE(found.overlaps.size() == 1);
         REQUIRE((found.overlaps[0].across[0] >= TAIL_READS && found.overlaps[0].across[1] >= TAIL_READS));
-        REQUIRE(found.overlaps[0].rivals[0].join <= found.overlaps[0].rivals[0].link);
+        REQUIRE(found.overlaps[0].rivals[0].join < TAIL_READS);
         REQUIRE(!found.overlaps[0].taken());
         REQUIRE(as_it_was(found));
         REQUIRE(tail_lines(found, "unit").find(": left\n") != string::npos);

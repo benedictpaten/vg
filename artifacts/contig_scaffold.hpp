@@ -66,6 +66,9 @@ struct ScaffoldInterval {
     size_t crossing = 0;
     /// Of a unitig of a path, which of the path's it is, counted from 1.
     size_t place = 0;
+    /// The bases left off the start of the source, as it is taken, before `source_from` counts
+    /// (`UnitigGraph::cut`). What is reported of the source has them added.
+    int64_t source_cut = 0;
 };
 
 /// A strand's allele, and how it was built.
