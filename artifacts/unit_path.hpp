@@ -60,6 +60,18 @@ struct UnitigGraph {
     /// The share of each unitig that the unit has to account for, where the reads are of more units
     /// than it: leaving a unitig out costs this much of what it would. Empty where it is all of each.
     vector<double> share;
+    /// How many bases at the start and at the end of each unitig it is laid out over one read alone. That
+    /// leaves out reads that lie within another. Empty where it is not known.
+    vector<array<size_t, 2>> lone;
+    /// An overlap that reads vouch for, of a unitig's end whose tail has been left off (`without_tails`).
+    struct TailJoin {
+        UnitigLink link;
+        size_t differences = 0;
+        /// Whether the second one's start is without a tail too.
+        bool to_tail = false;
+    };
+    /// These are steps, as links are not, and no other overlap of an end without its tail is.
+    vector<TailJoin> tail_joins;
 };
 
 /// An alignment of a query to the forward strand of a target.
@@ -97,6 +109,9 @@ constexpr const char* PATH_ALIGNER_PROGRAM = "minimap2";
 
 /// Return an aligner that runs minimap2 on `threads` threads, in `directory`.
 PathAligner minimap2_aligner(const string& directory, int threads);
+
+/// Return one like it for queries that are reads. It gives a read's hits that are nearly as good as its best.
+PathAligner minimap2_read_aligner(const string& directory, int threads);
 
 /// The set values of `trace_unit`.
 struct UnitPathOptions {

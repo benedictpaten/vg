@@ -1,0 +1,101 @@
+#ifndef VG_ARTIFACTS_UNIT_TAILS_HPP_INCLUDED
+#define VG_ARTIFACTS_UNIT_TAILS_HPP_INCLUDED
+
+/** \file
+ * The ends of unitigs that one read alone holds, left off where reads join what is before them to
+ * another unitig.
+ *
+ * An assembler lays a unitig out to the end of its last read. Where that read is chimeric, or full of
+ * errors there, the unitig's last bases are of nowhere near it. No other unitig overlaps them, so the
+ * assembler links the end to nothing, though without them it would overlap the unitig that is next to
+ * it. Paths then have to go some other way, as through the other parent's.
+ */
+
+#include <array>
+#include <cstddef>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "join_reads.hpp"
+#include "unit_path.hpp"
+
+namespace vg::multipass {
+
+using namespace std;
+
+/// An overlap that the end of a unitig has only without its tail, and what the reads say of it.
+struct TailOverlap {
+    /// The two unitigs, with the way round they are: the end of the first is on the start of the second.
+    string from;
+    string to;
+    /// What is left off the end of the first, and off the start of the second.
+    size_t from_tail = 0;
+    size_t to_tail = 0;
+    size_t bases = 0;
+    size_t differences = 0;
+    /// How many other lengths the same two ends overlap by, as they do in a tandem repeat. The one with the
+    /// fewest differences is taken for the overlap, and nothing here says that it is the right one.
+    size_t other_lengths = 0;
+    /// The reads that fit the two joined as well as they do anything, and run on both sides of where the
+    /// second starts on the first, and of where the first ends on the second. They need not go across the
+    /// whole overlap, which can be longer than any.
+    array<size_t, 2> across{};
+    /// A link of the assembler's to the same end of the second unitig. The first has none, or it would have
+    /// no tail.
+    struct Rival {
+        string from;
+        string to;
+        size_t bases = 0;
+        /// Of the reads that go across this link's overlap, those that fit the two joined better, and those
+        /// that fit the link better.
+        size_t join = 0;
+        size_t link = 0;
+    };
+    vector<Rival> rivals;
+
+    /// Whether the overlap is a join: `TAIL_READS` reads or more at each end of it, and for each rival
+    /// more reads that fit only the join than reads that fit only the rival.
+    bool taken() const;
+};
+
+/// The most bases at a unitig's end that one read alone may hold without them being a tail.
+constexpr size_t MOST_TAIL = 1'000;
+/// The least reads at each end of an overlap for it to be a join.
+constexpr size_t TAIL_READS = 3;
+
+/// A graph of unitigs without the tails that reads join it past, and what was looked at.
+struct WithoutTails {
+    UnitigGraph graph;
+    /// How many ends without links the layout has one read alone at, of how many the reads bear out that
+    /// it is a tail, and how many of these overlap no other unitig without it.
+    size_t looked_at = 0;
+    size_t tails = 0;
+    size_t alone = 0;
+    vector<TailOverlap> overlaps;
+    /// Why not all of them were looked at, if so. Then no tail is left off.
+    string stopped;
+};
+
+/**
+ * Return `graph` with the tails left off that keep two unitigs from being joined.
+ *
+ * An end that the assembler links to nothing has a tail where, of the reads that `align_reads` puts
+ * there, one alone goes on for more than `MOST_TAIL` bases from the furthest that the others reach, each
+ * overlapping those before it. `align` then says which unitigs the end overlaps without its tail, as
+ * `trace_unit` finds overlaps. One that reads vouch for (`TailOverlap::taken`) is in
+ * `UnitigGraph::tail_joins`, and both unitigs are without their tails there. All else is as it was: an end
+ * that overlaps another unitig with its tail keeps it, as does one of a unitig with little else.
+ *
+ * `options.joining_reads` are the reads. Without them, or without `UnitigGraph::lone`, nothing is done.
+ */
+WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, const PathAligner& align_reads,
+                           const UnitPathOptions& options);
+
+/// Return the lines, each after `about`, that say what `found` has: how many ends were looked at, and each
+/// overlap, taken or not. There are none where there was nothing to look at.
+string tail_lines(const WithoutTails& found, const string& about);
+
+}
+
+#endif

@@ -1,0 +1,454 @@
+#include "unit_tails.hpp"
+
+#include <algorithm>
+#include <limits>
+#include <map>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <tuple>
+#include <unordered_map>
+
+#include "../src/utility.hpp"
+
+namespace vg::multipass {
+
+using namespace std;
+
+namespace {
+
+/// The bases of a unitig's end in which its reads are followed out to it, and those on either side of an
+/// overlap that a read is aligned to.
+constexpr size_t BESIDE = 60'000;
+/// The least bases of a unitig without its tail.
+constexpr size_t LEAST_LEFT = 30'000;
+/// The least bases by which a read overlaps those before it for the end to go on through it, and by which it
+/// goes on past an end of an overlap to be on both sides of it.
+constexpr size_t PAST = 1'000;
+/// The least bases of a read's alignment, and the least bases for each difference in it.
+constexpr size_t LEAST_ALIGNED = 2'000;
+constexpr size_t LIKE = 20;
+/// How many differences more than its best alignment a read's other one may have for the read to be of that
+/// place too: of a unitig, where both can be right but for what the assembler got wrong, and of one of two
+/// ways to go on.
+constexpr size_t SAME_UNITIG = 50;
+constexpr size_t SAME_WAY = 3;
+/// The least of the sampled 31-mers that a read shares with where it is looked for (`reads_sharing`), and the
+/// most bases of such reads. There are 125 in the least that a read is to have of an end. An end has 3 Mb of
+/// reads at a depth of 50, and those of a satellite can be all that there are.
+constexpr size_t SHARED = 20;
+constexpr size_t MOST_READS = 100'000'000;
+
+constexpr size_t flip(size_t at) {
+    return at ^ 1;
+}
+
+/// An alignment of a read, by its number, to a target.
+struct ReadHit {
+    size_t read = 0;
+    string target;
+    size_t length = 0;
+    size_t from = 0;
+    size_t to = 0;
+    /// The bases of the read before the alignment and after it, as the target is read, and in all.
+    size_t before = 0;
+    size_t after = 0;
+    size_t bases = 0;
+    /// The differences, and the bases of the read that are not aligned.
+    size_t cost = 0;
+
+    /// Whether nearly all of the read is on the target.
+    bool whole() const { return 10 * (before + after) <= bases; }
+};
+
+vector<ReadHit> hits_of(const vector<string>& reads, const vector<NamedBases>& targets, const PathAligner& align) {
+    vector<NamedBases> queries;
+    for (size_t r = 0; r < reads.size(); ++r) {
+        queries.emplace_back(std::to_string(r) + "+", reads[r]);
+        queries.emplace_back(std::to_string(r) + "-", reverse_complement(reads[r]));
+    }
+    vector<ReadHit> hits;
+    if (queries.empty() || targets.empty()) {
+        return hits;
+    }
+    for (const PathHit& hit : align(queries, targets)) {
+        const size_t aligned = hit.target_to - hit.target_from;
+        if (aligned < LEAST_ALIGNED || hit.differences * LIKE > aligned) {
+            continue;
+        }
+        const size_t before = hit.query_from, after = hit.query_length - hit.query_to;
+        hits.push_back({.read = std::stoul(hit.query), .target = hit.target, .length = hit.target_length,
+                        .from = hit.target_from, .to = hit.target_to, .before = before, .after = after,
+                        .bases = hit.query_length, .cost = hit.differences + before + after});
+    }
+    return hits;
+}
+
+/// Two unitigs joined by an overlap, with `BESIDE` bases or fewer before and after it.
+struct Joined {
+    string bases;
+    /// Where the second starts, and the first ends.
+    array<size_t, 2> ends{};
+};
+
+Joined joined_by(const string& first, const string& second, size_t overlap) {
+    const size_t before = std::min(first.size(), overlap + BESIDE);
+    return {.bases = first.substr(first.size() - before) + second.substr(overlap, BESIDE),
+            .ends = {before - overlap, before}};
+}
+
+/// Add to `windows` what is beside each end of the overlap of `joined`.
+void add_windows(const Joined& joined, vector<string>& windows) {
+    for (const size_t end : joined.ends) {
+        const size_t from = end - std::min(end, 2 * PAST);
+        windows.push_back(joined.bases.substr(from, end + 2 * PAST - from));
+    }
+}
+
+}
+
+bool TailOverlap::taken() const {
+    return across[0] >= TAIL_READS && across[1] >= TAIL_READS
+           && std::ranges::all_of(rivals, [](const Rival& rival) { return rival.join > rival.link; });
+}
+
+WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, const PathAligner& align_reads,
+                           const UnitPathOptions& options) {
+    WithoutTails found{.graph = graph};
+    if (!options.joining_reads || graph.lone.size() != graph.unitigs.size()) {
+        return found;
+    }
+    // Each unitig forwards and then reversed. An end is that of the one that ends with it.
+    vector<NamedBases> whole;
+    unordered_map<string, size_t> named;
+    for (const auto& [name, bases] : graph.unitigs) {
+        named.emplace(name + "+", whole.size());
+        whole.emplace_back(name + "+", bases);
+        named.emplace(name + "-", whole.size());
+        whole.emplace_back(name + "-", reverse_complement(bases));
+    }
+    // The links from each end, both ways round.
+    vector<vector<pair<size_t, size_t>>> links(whole.size());
+    for (const UnitigLink& link : graph.links) {
+        const auto from = named.find(link.from + (link.from_reverse ? "-" : "+"));
+        const auto to = named.find(link.to + (link.to_reverse ? "-" : "+"));
+        if (from != named.end() && to != named.end()) {
+            links[from->second].emplace_back(to->second, link.overlap);
+            links[flip(to->second)].emplace_back(flip(from->second), link.overlap);
+        }
+    }
+    // The ends without links at which the layout has one read alone. It leaves out reads that others hold,
+    // so only the reads themselves say whether that is so.
+    vector<size_t> ends;
+    for (size_t x = 0; x < whole.size(); ++x) {
+        const string& name = graph.unitigs[x / 2].first;
+        // hifiasm names a circle with a `c`, which has no ends.
+        if (links[x].empty() && !name.ends_with("c") && graph.lone[x / 2][x % 2 == 0 ? 1 : 0] > MOST_TAIL
+            && whole[x].second.size() > LEAST_LEFT) {
+            ends.push_back(x);
+        }
+    }
+    found.looked_at = ends.size();
+    if (ends.empty()) {
+        return found;
+    }
+
+    // How far the reads reach at each of them.
+    vector<size_t> tail(whole.size(), 0);
+    {
+        vector<string> windows;
+        for (const size_t x : ends) {
+            const string& bases = whole[x].second;
+            windows.push_back(bases.substr(bases.size() - std::min(BESIDE, bases.size())));
+        }
+        const optional<vector<string>> reads = reads_sharing(windows, options.joining_reads, SHARED, MOST_READS);
+        if (!reads) {
+            found.stopped = "the ends have more reads than are looked at";
+            return found;
+        }
+        const vector<ReadHit> hits = hits_of(*reads, graph.unitigs, align_reads);
+        vector<size_t> least(reads->size(), numeric_limits<size_t>::max());
+        for (const ReadHit& hit : hits) {
+            least[hit.read] = std::min(least[hit.read], hit.cost);
+        }
+        // Each read on an end: from where to where, and which.
+        map<size_t, vector<tuple<size_t, size_t, size_t>>> on;
+        for (const ReadHit& hit : hits) {
+            // A read is of a unitig that it fits about as well as any, or that it goes on past.
+            if (hit.cost > least[hit.read] + SAME_UNITIG && std::max(hit.before, hit.after) < PAST) {
+                continue;
+            }
+            const size_t x = named.at(hit.target + "+");
+            on[x].emplace_back(hit.from, hit.to, hit.read);
+            on[flip(x)].emplace_back(hit.length - hit.to, hit.length - hit.from, hit.read);
+        }
+        for (const size_t x : ends) {
+            const size_t size = whole[x].second.size();
+            const size_t start = size - std::min(BESIDE, size);
+            vector<tuple<size_t, size_t, size_t>>& reaching = on[x];
+            if (reaching.empty()) {
+                continue;
+            }
+            std::ranges::sort(reaching);
+            const size_t furthest = std::get<2>(*std::ranges::max_element(reaching, {}, [](const auto& read) {
+                return std::get<1>(read);
+            }));
+            size_t reach = start;
+            for (const auto& [from, to, read] : reaching) {
+                if (read != furthest && from <= std::max(start, reach - std::min(reach, PAST)) && to > reach) {
+                    reach = to;
+                }
+            }
+            // The other end's links have to be on what is left.
+            size_t held = LEAST_LEFT;
+            for (const auto& [_, overlap] : links[flip(x)]) {
+                held = std::max(held, overlap);
+            }
+            if (reach > start && size - reach > MOST_TAIL && reach > held) {
+                tail[x] = size - reach;
+            }
+        }
+        for (size_t x = 0; x < whole.size(); x += 2) {
+            // With both tails off there may be next to nothing left.
+            if (tail[x] + tail[flip(x)] + LEAST_LEFT > whole[x].second.size()) {
+                tail[x] = tail[flip(x)] = 0;
+            }
+        }
+    }
+
+    // Which unitigs the ends overlap, as `trace_unit` finds it.
+    vector<NamedBases> cut;
+    for (size_t x = 0; x < whole.size(); ++x) {
+        const string& bases = whole[x].second;
+        cut.emplace_back(whole[x].first, bases.substr(tail[flip(x)], bases.size() - tail[flip(x)] - tail[x]));
+    }
+    auto tip = [&](const string& bases) { return bases.substr(bases.size() - std::min(options.tip, bases.size())); };
+    // The bases of the overlap, and the differences, by the end and the unitig that starts there.
+    using EndsOn = map<pair<size_t, size_t>, vector<pair<size_t, size_t>>>;
+    auto ends_on = [&](const vector<NamedBases>& tips, const vector<NamedBases>& targets) {
+        EndsOn on;
+        if (tips.empty() || targets.empty()) {
+            return on;
+        }
+        for (const PathHit& hit : align(tips, targets)) {
+            const size_t beyond = hit.query_length - hit.query_to;
+            const size_t x = named.at(hit.query), y = named.at(hit.target);
+            if (hit.target_to - hit.target_from >= options.min_overlap && beyond <= options.end_slack
+                && std::min(hit.query_from, hit.target_from) <= options.end_slack && x / 2 != y / 2) {
+                on[{x, y}].emplace_back(hit.target_to + beyond, hit.differences);
+            }
+        }
+        return on;
+    };
+    // An end that overlaps another with its tail has none.
+    vector<NamedBases> tips;
+    for (const size_t x : ends) {
+        if (tail[x] > 0) {
+            tips.emplace_back(whole[x].first, tip(whole[x].second));
+        }
+    }
+    for (const auto& [which, _] : ends_on(tips, whole)) {
+        const size_t x = which.first;
+        const string& bases = whole[x].second;
+        tail[x] = 0;
+        cut[x].second = bases.substr(tail[flip(x)]);
+        cut[flip(x)].second = reverse_complement(cut[x].second);
+    }
+    tips.clear();
+    for (const size_t x : ends) {
+        if (tail[x] > 0) {
+            ++found.tails;
+            tips.emplace_back(cut[x].first, tip(cut[x].second));
+        }
+    }
+    const EndsOn there = ends_on(tips, cut);
+    // The same overlaps from the other unitig's end.
+    set<size_t> back_from, back_to;
+    for (const auto& [which, _] : there) {
+        back_from.insert(flip(which.second));
+        back_to.insert(flip(which.first));
+    }
+    tips.clear();
+    vector<NamedBases> targets;
+    for (const size_t x : back_from) {
+        tips.emplace_back(cut[x].first, tip(cut[x].second));
+    }
+    for (const size_t x : back_to) {
+        targets.push_back(cut[x]);
+    }
+    const EndsOn back = ends_on(tips, targets);
+    struct Candidate {
+        size_t from;
+        size_t to;
+        size_t bases;
+        size_t differences;
+        size_t other_lengths;
+    };
+    vector<Candidate> candidates;
+    set<size_t> overlapping;
+    for (const auto& [which, overlaps] : there) {
+        const auto& [x, y] = which;
+        const auto other = back.find({flip(y), flip(x)});
+        // Where both are ends with tails it is here both ways round.
+        if (other == back.end() || (tail[flip(y)] > 0 && which > pair(flip(y), flip(x)))) {
+            continue;
+        }
+        size_t least = numeric_limits<size_t>::max();
+        for (const auto& [_, overlap] : links[flip(y)]) {
+            least = std::min(least, overlap);
+        }
+        least = links[flip(y)].empty() ? 0 : least;
+        const size_t most = std::min(cut[x].second.size(), cut[y].second.size()) - 1;
+        // The one with the fewest differences, and of those the longest.
+        optional<pair<size_t, size_t>> best;
+        for (const auto& [bases, differences] : overlaps) {
+            for (const auto& [as_long, other_differences] : other->second) {
+                if (bases + options.end_slack < least || bases > most
+                    || std::max(bases, as_long) - std::min(bases, as_long) > options.end_slack) {
+                    continue;
+                }
+                const pair<size_t, size_t> one(std::max(differences, other_differences), most - bases);
+                best = best ? std::min(*best, one) : one;
+            }
+        }
+        if (best) {
+            const size_t bases = most - best->second;
+            const size_t others = std::ranges::count_if(overlaps, [&](const auto& one) {
+                return std::max(one.first, bases) - std::min(one.first, bases) > options.end_slack;
+            });
+            candidates.push_back({x, y, bases, best->first, others});
+            overlapping.insert({x, flip(y)});
+        }
+    }
+    found.alone = std::ranges::count_if(ends, [&](size_t x) { return tail[x] > 0 && !overlapping.contains(x); });
+    if (candidates.empty()) {
+        return found;
+    }
+
+    // What reads say of each, and of the assembler's links at the same ends.
+    vector<string> windows;
+    vector<NamedBases> ways;
+    vector<Joined> joins;
+    map<tuple<size_t, size_t, size_t>, size_t> rival_place;
+    vector<Joined> rivals;
+    vector<vector<size_t>> beside(candidates.size());
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        const auto& [x, y, bases, differences, others] = candidates[i];
+        joins.push_back(joined_by(cut[x].second, cut[y].second, bases));
+        add_windows(joins.back(), windows);
+        ways.emplace_back("join" + std::to_string(i), joins.back().bases);
+        TailOverlap overlap{.from = cut[x].first, .to = cut[y].first, .from_tail = tail[x], .to_tail = tail[flip(y)],
+                            .bases = bases, .differences = differences, .other_lengths = others};
+        // The first unitig's end has no links, or it would have no tail.
+        for (const auto& [to, linked] : links[flip(y)]) {
+            const size_t from = flip(to);
+            if (linked >= std::min(cut[from].second.size(), cut[y].second.size())) {
+                continue;
+            }
+            const auto [place, fresh] = rival_place.try_emplace({from, y, linked}, rivals.size());
+            if (fresh) {
+                rivals.push_back(joined_by(cut[from].second, cut[y].second, linked));
+                add_windows(rivals.back(), windows);
+                ways.emplace_back("link" + std::to_string(place->second), rivals.back().bases);
+            }
+            beside[i].push_back(place->second);
+            overlap.rivals.push_back({.from = cut[from].first, .to = cut[y].first, .bases = linked});
+        }
+        found.overlaps.push_back(std::move(overlap));
+    }
+    ways.insert(ways.end(), graph.unitigs.begin(), graph.unitigs.end());
+    const optional<vector<string>> reads = reads_sharing(windows, options.joining_reads, SHARED, MOST_READS);
+    if (!reads) {
+        found.stopped = "the overlaps have more reads than are looked at";
+        return found;
+    }
+    constexpr size_t none = numeric_limits<size_t>::max() / 2;
+    map<string, vector<ReadHit>> on;
+    vector<size_t> least(reads->size(), none);
+    for (ReadHit& hit : hits_of(*reads, ways, align_reads)) {
+        least[hit.read] = std::min(least[hit.read], hit.cost);
+        on[hit.target].push_back(std::move(hit));
+    }
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        TailOverlap& overlap = found.overlaps[i];
+        const vector<ReadHit>& here = on["join" + std::to_string(i)];
+        map<size_t, size_t> cost;
+        array<set<size_t>, 2> across;
+        for (const ReadHit& hit : here) {
+            size_t& cheapest = cost.try_emplace(hit.read, hit.cost).first->second;
+            cheapest = std::min(cheapest, hit.cost);
+            for (int end = 0; end < 2; ++end) {
+                if (hit.whole() && hit.cost <= least[hit.read] + SAME_WAY && hit.from + PAST <= joins[i].ends[end]
+                    && hit.to >= joins[i].ends[end] + PAST) {
+                    across[end].insert(hit.read);
+                }
+            }
+        }
+        overlap.across = {across[0].size(), across[1].size()};
+        for (size_t k = 0; k < beside[i].size(); ++k) {
+            const Joined& link = rivals[beside[i][k]];
+            // The reads across the link's overlap, and what each costs there.
+            map<size_t, size_t> crossing;
+            for (const ReadHit& hit : on["link" + std::to_string(beside[i][k])]) {
+                if (hit.whole() && hit.from + PAST / 2 <= link.ends[0] && hit.to >= link.ends[1] + PAST / 2) {
+                    size_t& cheapest = crossing.try_emplace(hit.read, hit.cost).first->second;
+                    cheapest = std::min(cheapest, hit.cost);
+                }
+            }
+            for (const auto& [read, by_link] : crossing) {
+                const auto joined = cost.find(read);
+                const size_t by_join = joined == cost.end() ? none : joined->second;
+                overlap.rivals[k].join += by_join + SAME_WAY < by_link;
+                overlap.rivals[k].link += by_link + SAME_WAY < by_join;
+            }
+        }
+    }
+
+    // Only the tails that keep a join out are left off, each once, however many joins it keeps out.
+    set<size_t> trimmed;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        if (!found.overlaps[i].taken()) {
+            continue;
+        }
+        const auto& [x, y, bases, differences, others] = candidates[i];
+        const bool to_tail = tail[flip(y)] > 0;
+        found.graph.tail_joins.push_back(
+            {.link = {.from = graph.unitigs[x / 2].first, .from_reverse = x % 2 == 1,
+                      .to = graph.unitigs[y / 2].first, .to_reverse = y % 2 == 1, .overlap = bases},
+             .differences = differences, .to_tail = to_tail});
+        for (const size_t end : {x, flip(y)}) {
+            if (tail[end] == 0 || !trimmed.insert(end).second) {
+                continue;
+            }
+            string& left = found.graph.unitigs[end / 2].second;
+            left = end % 2 == 0 ? left.substr(0, left.size() - tail[end]) : left.substr(tail[end]);
+        }
+    }
+    return found;
+}
+
+string tail_lines(const WithoutTails& found, const string& about) {
+    if (found.looked_at == 0) {
+        return "";
+    }
+    ostringstream lines;
+    lines << about << ": ends without links that one read alone is laid out to " << found.looked_at
+          << ", with a tail " << found.tails << ", overlapping nothing without it " << found.alone
+          << ", overlaps " << found.overlaps.size() << ", taken "
+          << std::ranges::count_if(found.overlaps, &TailOverlap::taken)
+          << (found.stopped.empty() ? "" : "; stopped: " + found.stopped) << endl;
+    for (const TailOverlap& overlap : found.overlaps) {
+        lines << about << ": tail overlap " << overlap.from << ' ' << overlap.to << ' ' << overlap.bases
+              << " bases, without " << overlap.from_tail << " and " << overlap.to_tail
+              << " bases, differences at its ends " << overlap.differences << ", other lengths "
+              << overlap.other_lengths << ", reads across its ends "
+              << overlap.across[0] << ' ' << overlap.across[1] << ", reads for it and for each link there";
+        for (const TailOverlap::Rival& rival : overlap.rivals) {
+            lines << ' ' << rival.from << ' ' << rival.to << ' ' << rival.bases << ": " << rival.join << ' ' << rival.link << ',';
+        }
+        lines << (overlap.rivals.empty() ? " none" : "") << ": " << (overlap.taken() ? "taken" : "left") << endl;
+    }
+    return lines.str();
+}
+
+}

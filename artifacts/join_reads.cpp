@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace vg::multipass {
 
@@ -171,6 +172,57 @@ ReadSource reads_of_file(const string& path) {
             visit(bases);
         }
     };
+}
+
+optional<vector<string>> reads_sharing(const vector<string>& windows, const ReadSource& reads, size_t least,
+                                       size_t most) {
+    // The 31-mers looked at are those whose product with an odd number, which is as good as random, has no
+    // bits in its first four.
+    auto looked_at = [](uint64_t code) { return code * 0x9e3779b97f4a7c15 >> 60 == 0; };
+    std::unordered_set<uint64_t> held;
+    for (const string& window : windows) {
+        for_each_code(window, [&](size_t, uint64_t code, bool) {
+            if (looked_at(code)) {
+                held.insert(code);
+            }
+        });
+    }
+    vector<string> sharing, batch;
+    size_t bases = 0, waiting = 0;
+    auto look = [&]() {
+        vector<char> shares(batch.size(), 0);
+#pragma omp parallel for schedule(dynamic, 16)
+        for (size_t i = 0; i < batch.size(); ++i) {
+            size_t places = 0;
+            for_each_code(batch[i], [&](size_t, uint64_t code, bool) {
+                places += looked_at(code) && held.contains(code);
+            });
+            shares[i] = places >= least;
+        }
+        for (size_t i = 0; i < batch.size() && bases <= most; ++i) {
+            if (shares[i]) {
+                bases += batch[i].size();
+                sharing.push_back(std::move(batch[i]));
+            }
+        }
+        batch.clear();
+        waiting = 0;
+    };
+    reads([&](const string& read) {
+        if (bases > most) {
+            return;
+        }
+        batch.push_back(read);
+        waiting += read.size();
+        if (waiting >= BATCH) {
+            look();
+        }
+    });
+    look();
+    if (bases > most) {
+        return std::nullopt;
+    }
+    return sharing;
 }
 
 vector<OverlapReads> reads_across(const vector<pair<string, string>>& sequences,

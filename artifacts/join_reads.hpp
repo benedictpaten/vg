@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -21,6 +22,12 @@ using ReadSource = function<void(const function<void(const string&)>& visit)>;
 /// Return a source of the reads in the FASTQ or FASTA file `path`, of one line of bases a read.
 /// It throws `std::runtime_error` where the file cannot be read.
 ReadSource reads_of_file(const string& path);
+
+/// Return the bases of each of `reads` that shares `least` places or more, one after another, with any of
+/// `windows`: places with a 31-mer, either way round, that one of them has. One in 16 of the 31-mers is
+/// looked at. Return nothing where these reads are more than `most` bases in all.
+optional<vector<string>> reads_sharing(const vector<string>& windows, const ReadSource& reads, size_t least,
+                                       size_t most);
 
 /// The overlap of the end of one sequence with the start of another.
 struct EndOverlap {

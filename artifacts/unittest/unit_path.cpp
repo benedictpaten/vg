@@ -11,6 +11,7 @@
 #include "../../src/unittest/catch.hpp"
 #include "../../src/utility.hpp"
 #include "../unit_path.hpp"
+#include "../unit_tails.hpp"
 
 namespace vg::unittest {
 
@@ -996,6 +997,139 @@ TEST_CASE("Long runs of one base take the length called on the strand the allele
                 == spelled("C", 6, "G"));
         REQUIRE(counts.same + counts.taken + counts.left == 0);
     }
+}
+
+TEST_CASE("A unitig's tail of one read alone is left off where reads join what is before it to another",
+          "[assembly_proposer][unit_path][unit_tails]") {
+    Sequences sequences;
+    // The strands differ before 60,000 and are the same after it, where they have one unitig, `y`. That of
+    // strand 1 is linked to it. That of strand 0 goes on past 72,000 for 8,000 bases of a chimeric read.
+    const string before = sequences.make(60'000), y = sequences.make(60'000), junk = sequences.make(8'000);
+    const array<string, 2> strands{before + y, sequences.changed(before, 100) + y};
+    const string x = strands[0].substr(0, 72'000) + junk, z = strands[1].substr(0, 68'000);
+    array<ScaffoldGuide, 2> guides;
+    for (int strand = 0; strand < 2; ++strand) {
+        guides[strand] = ScaffoldGuide{strands[strand].substr(0, 40'000), sequences.make(1'000),
+                                       strands[strand].substr(80'000)};
+    }
+    auto graph_of = [&](bool x_reversed, bool y_reversed) {
+        UnitigGraph graph{.unitigs = {{"x", x_reversed ? reverse_complement(x) : x},
+                                      {"y", y_reversed ? reverse_complement(y) : y}, {"z", z}},
+                          .links = {{.from = "z", .to = "y", .to_reverse = y_reversed, .overlap = 8'000}},
+                          .reads = {20, 20, 20}, .read_starts = 5e-4, .lone = {{0, 9'000}, {0, 0}, {0, 0}}};
+        if (x_reversed) {
+            graph.lone[0] = {9'000, 0};
+        }
+        return graph;
+    };
+    // Reads of 15,000 bases, so many bases apart on each strand, every other one reversed, and one that the
+    // tail is of. With `held`, another read has all but the last 500 bases of it.
+    auto reads_of = [&](array<size_t, 2> apart, bool held) {
+        vector<string> reads{x.substr(65'000)};
+        if (held) {
+            reads.push_back(x.substr(64'500, 15'000));
+        }
+        for (int strand = 0; strand < 2; ++strand) {
+            for (size_t at = 0; at + 15'000 <= strands[strand].size(); at += apart[strand]) {
+                const string read = strands[strand].substr(at, 15'000);
+                reads.push_back(reads.size() % 2 == 0 ? read : reverse_complement(read));
+            }
+        }
+        return ReadSource([reads](const function<void(const string&)>& visit) {
+            for (const string& read : reads) {
+                visit(read);
+            }
+        });
+    };
+    auto without = [&](const UnitigGraph& graph, const ReadSource& reads) {
+        return without_tails(graph, align_by_diagonals, align_by_diagonals, {.joining_reads = reads});
+    };
+    auto right = [&](const UnitigGraph& graph, const ReadSource& reads) {
+        const UnitPaths paths = trace_unit(graph, {}, guides, align_by_diagonals, {.joining_reads = reads});
+        return paths.declined.empty() && paths.alleles[0] && paths.alleles[1]
+               && paths.alleles[0]->bases == strands[0].substr(40'000, 40'000)
+               && paths.alleles[1]->bases == strands[1].substr(40'000, 40'000);
+    };
+    // Whether nothing of the graph has changed.
+    auto as_it_was = [&](const WithoutTails& found) {
+        return found.graph.unitigs == graph_of(false, false).unitigs && found.graph.tail_joins.empty();
+    };
+
+    SECTION("It is left off, whichever way round the unitigs are, and the strand's path goes on") {
+        const ReadSource reads = reads_of({1'000, 3'000}, false);
+        for (const auto& [x_reversed, y_reversed] : {pair(false, false), pair(true, false), pair(false, true),
+                                                     pair(true, true)}) {
+            const UnitigGraph graph = graph_of(x_reversed, y_reversed);
+            INFO("x reversed " << x_reversed << ", y reversed " << y_reversed);
+            REQUIRE(!right(graph, reads));
+            const WithoutTails found = without(graph, reads);
+            INFO(tail_lines(found, "unit"));
+            REQUIRE((found.looked_at == 1 && found.tails == 1 && found.alone == 0 && found.stopped.empty()));
+            REQUIRE(found.overlaps.size() == 1);
+            const TailOverlap& overlap = found.overlaps[0];
+            REQUIRE(overlap.from == (x_reversed ? "x-" : "x+"));
+            REQUIRE(overlap.to == (y_reversed ? "y-" : "y+"));
+            // A base or two of the tail can be the strand's by chance.
+            REQUIRE((overlap.bases >= 12'000 && overlap.bases < 12'020));
+            REQUIRE((overlap.differences == 0 && overlap.to_tail == 0 && overlap.other_lengths == 0));
+            REQUIRE(overlap.rivals.size() == 1);
+            REQUIRE(overlap.rivals[0].join > overlap.rivals[0].link);
+            REQUIRE(overlap.taken());
+            REQUIRE(found.graph.tail_joins.size() == 1);
+            REQUIRE(found.graph.unitigs[0].second.size() == x.size() - overlap.from_tail);
+            REQUIRE((found.graph.unitigs[1] == graph.unitigs[1] && found.graph.unitigs[2] == graph.unitigs[2]));
+            REQUIRE(right(found.graph, reads));
+        }
+    }
+    SECTION("Nothing changes where no more reads fit the two joined than the link that is there") {
+        const WithoutTails found = without(graph_of(false, false), reads_of({3'000, 1'000}, false));
+        INFO(tail_lines(found, "unit"));
+        REQUIRE(found.overlaps.size() == 1);
+        REQUIRE((found.overlaps[0].across[0] >= TAIL_READS && found.overlaps[0].across[1] >= TAIL_READS));
+        REQUIRE(found.overlaps[0].rivals[0].join <= found.overlaps[0].rivals[0].link);
+        REQUIRE(!found.overlaps[0].taken());
+        REQUIRE(as_it_was(found));
+        REQUIRE(tail_lines(found, "unit").find(": left\n") != string::npos);
+    }
+    SECTION("Nothing changes where too few reads are at an end of the overlap") {
+        const WithoutTails found = without(graph_of(false, false), reads_of({7'000, 7'000}, false));
+        INFO(tail_lines(found, "unit"));
+        REQUIRE(found.overlaps.size() == 1);
+        REQUIRE(found.overlaps[0].across[0] < TAIL_READS);
+        REQUIRE(as_it_was(found));
+    }
+    SECTION("An end that a second read holds has no tail") {
+        const WithoutTails found = without(graph_of(false, false), reads_of({1'000, 3'000}, true));
+        REQUIRE((found.looked_at == 1 && found.tails == 0 && found.overlaps.empty()));
+        REQUIRE(as_it_was(found));
+    }
+    SECTION("Nothing is looked at without reads, or without what the layout says") {
+        const ReadSource reads = reads_of({1'000, 3'000}, false);
+        REQUIRE(without(graph_of(false, false), ReadSource()).looked_at == 0);
+        UnitigGraph unknown = graph_of(false, false);
+        unknown.lone.clear();
+        const WithoutTails found = without(unknown, reads);
+        REQUIRE((found.looked_at == 0 && tail_lines(found, "unit").empty()));
+        REQUIRE(as_it_was(found));
+    }
+}
+
+TEST_CASE("The reads that share enough with some sequences are found, either way round, unless they are too many",
+          "[assembly_proposer][unit_path][unit_tails]") {
+    Sequences sequences;
+    const string window = sequences.make(4'000);
+    const string on = sequences.make(5'000) + window, reversed = reverse_complement(on), off = sequences.make(9'000);
+    // About 4 of the places looked at are in 100 bases.
+    const string hardly = sequences.make(5'000) + window.substr(0, 100);
+    const ReadSource reads = [&](const function<void(const string&)>& visit) {
+        for (const string* read : {&off, &on, &hardly, &reversed}) {
+            visit(*read);
+        }
+    };
+    const auto found = reads_sharing({window}, reads, 50, 18'000);
+    REQUIRE(found.has_value());
+    REQUIRE(*found == vector<string>{on, reversed});
+    REQUIRE(!reads_sharing({window}, reads, 50, 17'999).has_value());
 }
 
 }

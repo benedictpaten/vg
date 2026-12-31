@@ -20,6 +20,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <cctype>
 #include <map>
 #include <ranges>
@@ -39,6 +40,7 @@
 #include "read_strand_table.hpp"
 #include "repeat_content.hpp"
 #include "stage_timer.hpp"
+#include "unit_tails.hpp"
 #include "../src/snarls.hpp"
 #include "../src/statistics.hpp"
 #include "../src/utility.hpp"
@@ -752,6 +754,20 @@ static string overlap_lines(const vector<UnlinkedOverlap>& unlinked, const strin
     return lines.str();
 }
 
+/// Return `graph` without the tails of its unitigs that keep two from being joined (`without_tails`), with
+/// what was looked at written to `report`, each line after `about`. It is `graph` as it is where that fails.
+static UnitigGraph tails_left_off(const UnitigGraph& graph, const PathAligner& align, const string& directory,
+                                  const UnitPathOptions& how, const string& about, ostream& report) {
+    try {
+        WithoutTails found = without_tails(graph, align, minimap2_read_aligner(directory, omp_get_max_threads()), how);
+        report << tail_lines(found, about);
+        return std::move(found.graph);
+    } catch (const std::exception& error) {
+        report << about << ": its tails are not looked at: " << reason_of(error) << endl;
+        return graph;
+    }
+}
+
 /// Return the contigs of the contig GFA `file`, each its name there and its bases, in the order of
 /// the file: none where it cannot be read.
 static vector<pair<string, string>> gfa_contigs(const string& file) {
@@ -783,6 +799,8 @@ static UnitigGraph gfa_unitigs(const string& file, vector<vector<string>>* read_
     unordered_map<string, size_t> place;
     vector<pair<double, size_t>> depths;
     size_t bases = 0, reads = 0, read_bases = 0;
+    // Of each unitig, the two least starts of its reads and the two furthest ends.
+    vector<array<size_t, 2>> starts, stops;
     ifstream in(file);
     for (string line; getline(in, line);) {
         std::istringstream fields(line);
@@ -802,6 +820,8 @@ static UnitigGraph gfa_unitigs(const string& file, vector<vector<string>>* read_
             place.emplace(name, graph.unitigs.size());
             graph.unitigs.emplace_back(name, std::move(sequence));
             graph.reads.push_back(0);
+            starts.push_back({numeric_limits<size_t>::max(), numeric_limits<size_t>::max()});
+            stops.push_back({0, 0});
             if (read_names != nullptr) {
                 read_names->emplace_back();
             }
@@ -811,6 +831,11 @@ static UnitigGraph gfa_unitigs(const string& file, vector<vector<string>>* read_
             const auto unitig = place.find(name);
             if (fields >> at >> strand >> read >> from >> to && unitig != place.end()) {
                 ++graph.reads[unitig->second];
+                array<size_t, 2>& start = starts[unitig->second];
+                start = at < start[0] ? array{at, start[0]} : array{start[0], std::min(start[1], at)};
+                array<size_t, 2>& stop = stops[unitig->second];
+                const size_t last = at + to - from;
+                stop = last > stop[0] ? array{last, stop[0]} : array{stop[0], std::max(stop[1], last)};
                 if (read_names != nullptr) {
                     (*read_names)[unitig->second].push_back(read);
                 }
@@ -827,6 +852,10 @@ static UnitigGraph gfa_unitigs(const string& file, vector<vector<string>>* read_
                 graph.links.push_back(std::move(link));
             }
         }
+    }
+    for (size_t u = 0; u < graph.unitigs.size(); ++u) {
+        const size_t length = graph.unitigs[u].second.size();
+        graph.lone.push_back({std::min(starts[u][1], length), length - std::min(stops[u][1], length)});
     }
     // The depth of half of the bases or more is that of one haplotype's reads.
     std::ranges::sort(depths);
@@ -4770,8 +4799,13 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
             named.emplace_back("hap" + std::to_string(haplotype + 1) + ":" + name, bases);
         }
     }
-    UnitigGraph graph = assembled.unitigs;
     const PathAligner align = minimap2_aligner(pool.front()->directory, omp_get_max_threads());
+    const UnitPathOptions how = path_options(options, assemblies.front().directory);
+    UnitigGraph graph = assembled.unitigs;
+    if (together.size() > 1) {
+        graph = tails_left_off(assembled.unitigs, align, pool.front()->directory, how,
+                               "[vg call] assembly: pool of " + together.front().unit->name, report);
+    }
     // Grow a unit to where the assembly has what is called next to it, and return whether it did.
     auto grow = [&](Traced& one) {
         // The candidates' places are on the whole flanks.
@@ -4807,7 +4841,6 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
         }
         return false;
     };
-    const UnitPathOptions how = path_options(options, assemblies.front().directory);
     auto search = [&](const vector<Traced>& units) {
         unordered_set<string> own;
         vector<array<ScaffoldGuide, 2>> guides;
@@ -4940,10 +4973,11 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
         for (const ScaffoldContig& contig : contigs) {
             named.emplace_back(contig.name, contig.bases);
         }
-        const UnitigGraph& graph = unit.assemblies.front().result.unitigs;
         const PathAligner align = minimap2_aligner(unit.directory, omp_get_max_threads());
         try {
             const UnitPathOptions how = path_options(options, unit.assemblies.front().directory);
+            const UnitigGraph graph = tails_left_off(unit.assemblies.front().result.unitigs, align, unit.directory,
+                                                     how, "[vg call] assembly unit " + unit.name, report);
             paths = trace_unit(graph, named, guides, align, how);
             try {
                 if (optional<GrownGuides> grown = grown_to_assembly(graph, named, guides, candidates, align)) {

@@ -92,9 +92,10 @@ pair<size_t, size_t> PathHit::alike() const {
     return best;
 }
 
-PathAligner minimap2_aligner(const string& directory, int threads) {
-    return [directory, threads](const vector<NamedBases>& queries,
-                                const vector<NamedBases>& targets) {
+/// Return an aligner that runs minimap2 with `given` before the names of the files.
+static PathAligner minimap2_with(const string& directory, int threads, const vector<string>& given) {
+    return [directory, threads, given](const vector<NamedBases>& queries,
+                                       const vector<NamedBases>& targets) {
         auto write = [&](const string& name, const vector<NamedBases>& sequences) {
             ofstream out(directory + "/" + name);
             for (const auto& [label, bases] : sequences) {
@@ -106,10 +107,14 @@ PathAligner minimap2_aligner(const string& directory, int threads) {
         };
         write("path_queries.fa", queries);
         write("path_targets.fa", targets);
+        vector<string> arguments{PATH_ALIGNER_PROGRAM};
+        arguments.insert(arguments.end(), given.begin(), given.end());
+        for (const string& last : {string("-t"), std::to_string(threads), string("path_targets.fa"),
+                                   string("path_queries.fa")}) {
+            arguments.push_back(last);
+        }
         const ExternalProgramResult ran = run_program(ExternalProgram{
-            .arguments = {PATH_ALIGNER_PROGRAM, "-cx", "asm5", "--eqx", "--for-only", "-N", "100",
-                          "-p", "0.02", "-t", std::to_string(threads), "path_targets.fa",
-                          "path_queries.fa"},
+            .arguments = arguments,
             .directory = directory, .stdout_file = "path_hits.paf",
             .stderr_file = "path_hits.log"});
         if (!ran.ok()) {
@@ -152,6 +157,14 @@ PathAligner minimap2_aligner(const string& directory, int threads) {
         }
         return hits;
     };
+}
+
+PathAligner minimap2_aligner(const string& directory, int threads) {
+    return minimap2_with(directory, threads, {"-cx", "asm5", "--eqx", "--for-only", "-N", "100", "-p", "0.02"});
+}
+
+PathAligner minimap2_read_aligner(const string& directory, int threads) {
+    return minimap2_with(directory, threads, {"-cx", "map-ont", "--eqx", "--for-only", "-N", "30", "-p", "0.8"});
 }
 
 namespace {
@@ -414,6 +427,7 @@ private:
     const PathAligner& align;
     const UnitPathOptions& options;
     const vector<UnitigLink>& links;
+    const vector<UnitigGraph::TailJoin>& tail_joins;
     const vector<size_t>& reads;
     const vector<double>& share;
     /// The starts of one haplotype's reads a base.
@@ -447,7 +461,7 @@ UnitTracer::UnitTracer(const UnitigGraph& graph, const vector<NamedBases>& conti
       unitigs(assembled->unitigs), contigs(assembled->contigs), steps(assembled->steps),
       longest(assembled->longest), shortest(assembled->shortest), on_contigs(assembled->on_contigs),
       gap(assembled->gap), guides(guides), align(align), options(options), links(graph.links),
-      reads(graph.reads), share(graph.share), read_starts(graph.read_starts),
+      tail_joins(graph.tail_joins), reads(graph.reads), share(graph.share), read_starts(graph.read_starts),
       in_flanks(graph.unitigs.size()) {
 }
 
@@ -455,7 +469,7 @@ UnitTracer::UnitTracer(const UnitTracer& other, const array<ScaffoldGuide, 2>& g
     : assembled(other.assembled), unitigs(assembled->unitigs), contigs(assembled->contigs),
       steps(assembled->steps), longest(assembled->longest), shortest(assembled->shortest),
       on_contigs(assembled->on_contigs), gap(assembled->gap), guides(guides), align(other.align),
-      options(other.options), links(other.links), reads(other.reads), share(other.share),
+      options(other.options), links(other.links), tail_joins(other.tail_joins), reads(other.reads), share(other.share),
       read_starts(other.read_starts), in_flanks(other.in_flanks.size()) {
 }
 
@@ -583,6 +597,30 @@ void UnitTracer::find_steps() {
             }
         }
     }
+    // The overlaps of ends without their tails that reads vouch for, and no others of those ends.
+    set<size_t> without_tail;
+    for (const UnitigGraph::TailJoin& join : tail_joins) {
+        const auto from = named.find(join.link.from + (join.link.from_reverse ? "-" : "+"));
+        const auto to = named.find(join.link.to + (join.link.to_reverse ? "-" : "+"));
+        if (from == named.end() || to == named.end()) {
+            continue;
+        }
+        const size_t x = from->second, y = to->second;
+        without_tail.insert(x);
+        if (join.to_tail) {
+            without_tail.insert(flip(y));
+        }
+        if (join.link.overlap >= std::min(unitigs[x].second.size(), unitigs[y].second.size())) {
+            continue;
+        }
+        Step step{.from = x, .to = y,
+                  .cost = 1.0 + passed_over(x, y, (double)join.link.overlap) + (double)join.differences,
+                  .overlap = join.link.overlap};
+        bridge(step);
+        step.from = flip(y);
+        step.to = flip(x);
+        bridge(step);
+    }
     // Those of two ends without links are steps only where the reads say so.
     vector<Step> to_ask;
     for (const auto& [ends, overlaps] : ends_on) {
@@ -591,7 +629,7 @@ void UnitTracer::find_steps() {
         // neither end one, nothing says how long one that is not a repeat's would be.
         const auto& [x, y] = ends;
         const auto back = ends_on.find({flip(y), flip(x)});
-        if (back == ends_on.end()) {
+        if (back == ends_on.end() || without_tail.contains(x) || without_tail.contains(flip(y))) {
             continue;
         }
         const size_t least = std::max(shortest[x], shortest[flip(y)]);
