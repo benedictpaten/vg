@@ -769,6 +769,10 @@ array<bool, 2> strands_to_propose(const array<optional<Placement>, 2>& placed,
 /// would have two unitigs there.
 vector<PhaseBreak> shared_stretches(const array<vector<ScaffoldInterval>, 2>& provenance);
 
+/// Return the overlaps, on each allele, at which the strands could change unitigs, of alleles with these
+/// `provenance` (`ScaffoldInterval::crossing`).
+vector<PhaseBreak> open_crossings(const array<vector<ScaffoldInterval>, 2>& provenance);
+
 /// Return how the paths through an assembly are looked for, `directory` being where its reads are written
 /// (`reads.fq`, or `reads.fa` where they have no qualities).
 UnitPathOptions path_options(const AssemblyOptions& options, const string& directory);

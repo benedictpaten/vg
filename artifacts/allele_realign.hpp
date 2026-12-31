@@ -124,6 +124,15 @@ constexpr double MOST_FIT_QUALITY = 60.0;
 /// The least share of a read's bases that is to be aligned for the read to be placed.
 constexpr double LEAST_PLACED = 0.5;
 
+/// Where a pair of alleles that are paths through unitigs may change parent, as offsets in the alleles with
+/// flanks.
+struct PathJoins {
+    /// The stretches that both take.
+    vector<PhaseBreak> shared;
+    /// The overlaps at which each of two unitigs could go on to either of two others (`open_crossings`).
+    vector<PhaseBreak> crossings;
+};
+
 /// What the reads of a site say of a pair of alleles, one for each strand (`pair_fit`).
 struct PairFit {
     /// The most places in any `UNEXPLAINED_WINDOW` bases of either allele at which its reads agree
@@ -147,12 +156,16 @@ struct PairFit {
     /// has some by its errors. Reads that run through where the alleles are alike fit both, and do not
     /// say how the strands go on. Where there is none, reads link the two flanks.
     ///
-    /// Of alleles that are paths through unitigs, these are the stretches that both paths take, and the
-    /// ends of the site that reads do not link: within a unitig that one strand takes the assembler
-    /// followed its reads, with more to go on than two alleles.
+    /// Of alleles that are paths through unitigs, these are the stretches that both paths take, and of
+    /// the places that reads do not link only the ends of the site and those where the paths could change
+    /// unitigs (`PathJoins::crossings`): elsewhere the assembler followed its reads, with more to go on
+    /// than two alleles.
     vector<PhaseBreak> breaks;
     /// Of such alleles, whether reads do not link the start of the site, and its end.
     array<bool, 2> unlinked_ends{false, false};
+    /// Of such alleles, how many of the places where the paths could change unitigs reads do not link,
+    /// along either.
+    size_t unlinked_crossings = 0;
 
     /// Return whether the reads find either of the first two at fault.
     bool flawed() const;
@@ -171,20 +184,25 @@ bool better_pair(const PairFit& other, const PairFit& pair);
  * Where the strands of a site have the alleles that they should, each read is like one of them. A
  * read is an allele's where it fits it as well as it fits the other or better. Where both have the
  * allele of one strand, the reads of the other strand are both's, and agree on each base that it
- * alone has. A place is unexplained where `UNEXPLAINED_READS` or more of the allele's reads, and
- * `UNEXPLAINED_SHARE` or more of those across it, have one base in place of the allele's. Where
- * bases are joined that are not next to each other in the sample, no read runs through the join.
+ * alone has. Those of a strand that is far from what the pair has fit neither allele, and speak of it
+ * where their records place them here. A place is unexplained where `UNEXPLAINED_READS` or more of the
+ * allele's reads, and `UNEXPLAINED_SHARE` or more of those across it, have one base in place of the
+ * allele's. Where bases are joined that are not next to each other in the sample, no read runs through
+ * the join.
  *
  * @param by_allele Each strand's reads aligned to its allele with flanks.
  * @param counted Return whether the record of the read of this name is on the site. One that is
  * only near it may be of another copy of its sequence, which is not like either allele. A read
  * that is not counted still runs through bases.
- * @param shared Of alleles that are paths through unitigs, the stretches that both take, as offsets in
- * the alleles with flanks (`PairFit::breaks`), and otherwise null.
+ * @param joins Of alleles that are paths through unitigs, where they may change parent
+ * (`PairFit::breaks`), and otherwise null.
+ * @param by_record Return whether the record of the read of this name is mapped well enough
+ * (`UNEXPLAINED_MAPQ`) to say that it is of this place, however it fits the alleles.
  */
 PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
                  const function<bool(const string&)>& counted = [](const string&) { return true; },
-                 const vector<PhaseBreak>* shared = nullptr);
+                 const PathJoins* joins = nullptr,
+                 const function<bool(const string&)>& by_record = [](const string&) { return false; });
 
 /// See `PairFit` and `pair_fit`.
 constexpr size_t UNEXPLAINED_WINDOW = 50'000;
@@ -205,8 +223,8 @@ constexpr size_t UNEXPLAINED_READS = 4;
 constexpr double UNEXPLAINED_SHARE = 0.3;
 constexpr size_t THROUGH_MARGIN = 2'000;
 
-/// The least mapping quality of a read that counts at a place, and the least share of a read's bases
-/// aligned for it to count at a place or run through a base.
+/// The least mapping quality of a read that counts at a place, of its fit or its record, and the least
+/// share of a read's bases aligned for it to count at a place or run through a base.
 constexpr int32_t UNEXPLAINED_MAPQ = 20;
 constexpr double UNEXPLAINED_ALIGNED = 0.8;
 

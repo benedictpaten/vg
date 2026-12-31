@@ -208,6 +208,20 @@ TEST_CASE("A read whose record is too uncertain counts at a site where it fits a
     REQUIRE(scored.num_reads() == 2);
     REQUIRE(scored.mismap_prob(1) == scored.mismap_prob(0));
 
+    // A read with one record above the floor and another below it counts once, and so does one with two
+    // below it.
+    Source twice;
+    twice.add(record("fits"));
+    for (const string name : {"fits", "low", "low"}) {
+        twice.below.push_back(record(name));
+        twice.below.back().set_mapping_quality(0);
+    }
+    CandidateAlleles again = alleles;
+    again.realigned = {nullptr, realigned_reads({exact_alignment("fits", READ, false, 60),
+                                                 exact_alignment("low", READ, false, 60)})};
+    GraphAlignedAlleleLikelihoodCalculator counts(site.graph, twice, qual_scorer, plain_scorer, params);
+    REQUIRE(counts.compute(materialized_of(site.graph, site.snarl, again), {}, 2).num_reads() == 2);
+
     // Not where the alignments have the mapping quality of the records.
     RealignedReads as_recorded = *alleles.realigned[1];
     as_recorded.by_fit = false;

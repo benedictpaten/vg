@@ -414,6 +414,9 @@ TEST_CASE("Reads speak against a pair of alleles that lacks one strand's", "[all
         alignment.set_score(score);
         return alignment;
     };
+    // The mapping quality of a read that differs from an allele, and whether its record is good.
+    int32_t unlike = 60;
+    bool good_record = false;
     auto fit = [&](const array<string, 2>& alleles, size_t from, size_t to, const string& leave_out) {
         array<RealignedReads, 2> reads;
         for (int a = 0; a < 2; ++a) {
@@ -423,13 +426,14 @@ TEST_CASE("Reads speak against a pair of alleles that lacks one strand's", "[all
             for (size_t k = 0; k < 20; ++k) {
                 const string name = std::to_string(k % 2) + "." + std::to_string(k);
                 const size_t at = (k / 2) * 2'000;
-                reads[a].by_read.emplace(name, aligned(alleles[a], strands[k % 2].substr(at, 10'000), at,
-                                                       k % 4 < 2));
+                Alignment read = aligned(alleles[a], strands[k % 2].substr(at, 10'000), at, k % 4 < 2);
+                read.set_mapping_quality(read.score() < 10'000 ? unlike : 60);
+                reads[a].by_read.emplace(name, read);
             }
         }
         return pair_fit({&reads[0], &reads[1]}, [&](const string& name) {
             return leave_out.empty() || !name.starts_with(leave_out);
-        });
+        }, nullptr, [&](const string&) { return good_record; });
     };
     auto places = [&](const array<string, 2>& alleles, size_t from, size_t to, const string& leave_out) {
         return fit(alleles, from, to, leave_out).unexplained;
@@ -440,6 +444,16 @@ TEST_CASE("Reads speak against a pair of alleles that lacks one strand's", "[all
     REQUIRE(places({first, first}, 0, 40'000, "") == 8);
     REQUIRE(places({second, second}, 0, 40'000, "") == 8);
     REQUIRE(places({first, first}, 12'000, 16'000, "") == 2);
+    // Reads that fit neither allele say what is lacking where their records are good, and nothing of the
+    // right pair.
+    unlike = 0;
+    REQUIRE(places({first, first}, 0, 40'000, "") == 0);
+    good_record = true;
+    REQUIRE(places({first, first}, 0, 40'000, "") == 8);
+    REQUIRE(places({first, first}, 0, 40'000, "1.") == 0);
+    REQUIRE(places(strands, 0, 40'000, "") == 0);
+    unlike = 60;
+    good_record = false;
     // Reads of another copy are not counted, and what they are like is not looked for.
     REQUIRE(places({first, first}, 0, 40'000, "1.") == 0);
     // Each of the 20 reads fits its own strand's allele at every base, and five differences or fewer
@@ -559,7 +573,7 @@ TEST_CASE("Reads with errors do not link a pair of alleles across a wrong join",
         reads.emplace_back(from, read);
     }
     // The site is from 5 kb to 55 kb.
-    auto fit = [&](const array<string, 2>& alleles, const vector<PhaseBreak>* shared) {
+    auto fit = [&](const array<string, 2>& alleles, const PathJoins* joins) {
         array<RealignedReads, 2> realigned;
         for (int a = 0; a < 2; ++a) {
             realigned[a].length = length;
@@ -592,7 +606,7 @@ TEST_CASE("Reads with errors do not link a pair of alleles across a wrong join",
                 realigned[a].by_read.emplace(std::to_string(k), alignment);
             }
         }
-        return pair_fit({&realigned[0], &realigned[1]}, [](const string&) { return true; }, shared);
+        return pair_fit({&realigned[0], &realigned[1]}, [](const string&) { return true; }, joins);
     };
     auto crossed_at = [&](size_t at) {
         return array<string, 2>{strands[0].substr(0, at) + strands[1].substr(at),
@@ -605,11 +619,11 @@ TEST_CASE("Reads with errors do not link a pair of alleles across a wrong join",
         REQUIRE((at.stretch[0].first >= 28'000 && at.stretch[0].second <= 32'000));
     }
     // Of paths, what both take is a break and no other place within, whatever the reads say of it.
-    const vector<PhaseBreak> shared{PhaseBreak{{{{20'000, 21'000}, {20'000, 21'000}}}, {0, 0}}};
+    const PathJoins shared{.shared = {PhaseBreak{{{{20'000, 21'000}, {20'000, 21'000}}}, {0, 0}}}};
     PairFit paths = fit(crossed_at(30'000), &shared);
     REQUIRE(paths.breaks == vector<PhaseBreak>{PhaseBreak{{{{20'000, 21'000}, {20'000, 21'000}}}, {20'500, 20'500}}});
     REQUIRE(paths.unlinked_ends == array<bool, 2>{false, false});
-    const vector<PhaseBreak> none;
+    const PathJoins none;
     REQUIRE(fit(strands, &none).breaks.empty());
     // A flank of the other strand is not linked to the site: at its start, and at its end.
     paths = fit(crossed_at(5'000), &none);
@@ -619,6 +633,21 @@ TEST_CASE("Reads with errors do not link a pair of alleles across a wrong join",
     paths = fit(crossed_at(55'000), &none);
     REQUIRE(paths.unlinked_ends == array<bool, 2>{false, true});
     REQUIRE(paths.breaks.size() == 1);
+    // Two unitigs that each could go on to either of two others: the paths may be put together the wrong
+    // way there, and share nothing.
+    const PathJoins between{.crossings = {PhaseBreak{{{{29'000, 30'000}, {29'000, 30'000}}}, {0, 0}}}};
+    paths = fit(crossed_at(30'000), &between);
+    REQUIRE(paths.breaks.size() == 1);
+    REQUIRE(paths.breaks[0].stretch == between.crossings[0].stretch);
+    REQUIRE(paths.unlinked_crossings == 1);
+    REQUIRE(paths.unlinked_ends == array<bool, 2>{false, false});
+    // Where reads go across they are linked, and with too few of them they are not, right as they are.
+    REQUIRE(fit(strands, &between).breaks.empty());
+    std::erase_if(reads, [&](const auto& read) { return read.first < 30'000 && read.first + read_length > 30'000; });
+    paths = fit(strands, &between);
+    REQUIRE(paths.breaks.size() == 1);
+    REQUIRE(paths.breaks[0].stretch == between.crossings[0].stretch);
+    REQUIRE(fit(strands, &none).breaks.empty());
 }
 
 TEST_CASE("A pair of alleles is replaced only where the reads find it at fault and another less so",

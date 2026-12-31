@@ -60,6 +60,10 @@ struct ScaffoldInterval {
     string source;
     int64_t source_from = 0;
     int64_t source_to = 0;
+    /// Of a unitig of a path, a number other than 0 where the assembler links the one before it to what
+    /// the other strand goes on to at the stretch with the same number, and that one's to this
+    /// (`mark_crossings`).
+    size_t crossing = 0;
 };
 
 /// A strand's allele, and how it was built.

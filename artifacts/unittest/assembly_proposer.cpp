@@ -1793,6 +1793,31 @@ TEST_CASE("What both paths of a pair take is found on each allele, whichever way
     REQUIRE((shared[0].stretch[0] == pair<size_t, size_t>(100, 300) && shared[0].stretch[1] == pair<size_t, size_t>(50, 250)));
 }
 
+TEST_CASE("Two unitigs that each could go on to either of two others are a place the strands could cross",
+          "[assembly_proposer][unit_path]") {
+    auto path = [](const string& before, const string& after, size_t length, int64_t overlap) {
+        ScaffoldedAllele allele;
+        allele.provenance = {ScaffoldInterval{.from = 0, .to = length, .from_contig = true, .source = before,
+                                              .source_from = 0, .source_to = (int64_t)length},
+                             ScaffoldInterval{.from = length, .to = 2 * length, .from_contig = true, .source = after,
+                                              .source_from = overlap, .source_to = overlap + (int64_t)length}};
+        return allele;
+    };
+    auto crossings = [&](const vector<UnitigLink>& links) {
+        array<optional<ScaffoldedAllele>, 2> alleles{path("u1+", "u3-", 50'000, 9'000), path("u2+", "u4+", 60'000, 8'000)};
+        mark_crossings(alleles, links);
+        return open_crossings({alleles[0]->provenance, alleles[1]->provenance});
+    };
+    // One of the links is given from the other side.
+    vector<UnitigLink> links{{"u1", false, "u3", true, 9'000}, {"u2", false, "u4", false, 8'000},
+                             {"u4", true, "u1", true, 9'000}, {"u2", false, "u3", true, 8'000}};
+    const vector<PhaseBreak> found = crossings(links);
+    REQUIRE(found.size() == 1);
+    REQUIRE((found[0].stretch[0] == pair<size_t, size_t>(41'000, 50'000) && found[0].stretch[1] == pair<size_t, size_t>(52'000, 60'000)));
+    links.pop_back();
+    REQUIRE(crossings(links).empty());
+}
+
 TEST_CASE("Reads that no unit of the call has are links to a partner outside it",
           "[assembly_proposer][pool_links]") {
     // "in" is a read of the second unit, and "own" of the first itself.

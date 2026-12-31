@@ -236,6 +236,11 @@ struct UnitPaths {
 /// bases that an assembler adds to a chromosome's end.
 bool ends_in_telomere(const string& bases, const string& motif);
 
+/// Number the places where the paths of `alleles`, with their provenance, go on from two unitigs to two
+/// others and `links` allow the other way round too (`ScaffoldInterval::crossing`). The strands take no
+/// unitig there that says which goes on which way.
+void mark_crossings(array<optional<ScaffoldedAllele>, 2>& alleles, const vector<UnitigLink>& links);
+
 /**
  * Return the paths of the two strands of a unit through `graph`.
  *

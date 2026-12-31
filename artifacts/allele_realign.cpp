@@ -485,9 +485,11 @@ static vector<pair<size_t, size_t>> linked_by(const Alignment& own, const Alignm
 }
 
 PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
-                 const function<bool(const string&)>& counted, const vector<PhaseBreak>* shared) {
+                 const function<bool(const string&)>& counted, const PathJoins* joins,
+                 const function<bool(const string&)>& by_record) {
     PairFit fit;
     array<vector<pair<size_t, size_t>>, 2> unlinked;
+    vector<char> crossed(joins != nullptr ? joins->crossings.size() : 0, false);
     AllelePlaces alike;
     unordered_set<string_view> placed_reads;
     for (int strand = 0; strand < 2; ++strand) {
@@ -528,6 +530,7 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
             const Alignment read = packed.unpack();
             const bool placed = on_site && read.mapping_quality() >= UNEXPLAINED_MAPQ;
             said.placed = placed && own.by_fit;
+            const bool speaks = placed || (on_site && by_record(name));
             // A read that fits both alike is counted once.
             said.score = !on_site || (elsewhere == read.score() && strand == 1) ? 0 : read.score();
             size_t aligned = 0;
@@ -558,7 +561,7 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
                     const size_t at = position.is_reverse() ? ends - offset - from : begins + offset;
                     first = std::min(first, at);
                     last = std::max(last, at + from);
-                    if (placed && edit.to_length() == edit.from_length()) {
+                    if (speaks && edit.to_length() == edit.from_length()) {
                         for (size_t i = 0; i < edit.sequence().size(); ++i) {
                             const char base = position.is_reverse()
                                                   ? reverse_complement(edit.sequence()[i]) : edit.sequence()[i];
@@ -571,7 +574,7 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
                     offset += from;
                 }
             }
-            if (placed && first < last) {
+            if (speaks && first < last) {
                 said.across = {first, last};
             }
             if (last > first + 2 * THROUGH_MARGIN) {
@@ -628,7 +631,13 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
             }
             unlinked[strand].back().second = at + 1;
         }
-        if (shared != nullptr) {
+        for (size_t k = 0; k < crossed.size(); ++k) {
+            const auto [from, to] = joins->crossings[k].stretch[strand];
+            crossed[k] = crossed[k] || std::ranges::any_of(unlinked[strand], [&](const pair<size_t, size_t>& stretch) {
+                return stretch.first <= to && stretch.second >= from;
+            });
+        }
+        if (joins != nullptr) {
             // Only what is at an end that has a flank to go on to.
             std::erase_if(unlinked[strand], [&](const pair<size_t, size_t>& stretch) {
                 const bool start = stretch.first == own.site_from && own.site_from > 0;
@@ -658,8 +667,15 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
             fit.unexplained = std::max(fit.unexplained, past - first);
         }
     }
+    vector<PhaseBreak> known = joins != nullptr ? joins->shared : vector<PhaseBreak>();
+    for (size_t k = 0; k < crossed.size(); ++k) {
+        if (crossed[k]) {
+            known.push_back(joins->crossings[k]);
+            ++fit.unlinked_crossings;
+        }
+    }
     fit.breaks = join_breaks(unlinked, std::move(alike), {by_allele[0]->length, by_allele[1]->length},
-                             shared != nullptr ? *shared : vector<PhaseBreak>());
+                             known);
     fit.placed = placed_reads.size();
     return fit;
 }
