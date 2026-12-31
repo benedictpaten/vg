@@ -119,12 +119,12 @@ local-build-test-job:
     - THREADS=8
     - nvm version
     - make get-deps
-    - make -j${THREADS}
+    - make -j${THREADS} plegma=on
     - echo Testing
     - bin/vg test "Target to alignment extraction"
     - echo Full Testing
-    - make test
-    - make static -j${THREADS}
+    - make test plegma=on
+    - make static -j${THREADS} plegma=on
     # Also test as a backend for the tube map
     # Tube map expects vg on PATH
     - export PATH="$(pwd)/bin:${PATH}"

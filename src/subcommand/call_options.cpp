@@ -365,6 +365,11 @@ struct PresetValue {
     bool (*applies)(const CallOptions&) = nullptr;
 };
 
+/// Whether read consensus is enabled.
+static bool read_consensus_on(const CallOptions& opts) {
+    return opts.read_consensus.enabled;
+}
+
 /// Whether plegma builds the read consensus.
 static bool with_plegma(const CallOptions& opts) {
     return opts.read_consensus.consensus.method == ConsensusMethod::plegma;
@@ -544,7 +549,9 @@ static const vector<ReadLikelihoodOption>& read_likelihood_options() {
          "the reads aligned to what is called, or plegma,\n"
          "plegma's partial order alignment of the reads,\n"
          "in a vg built with plegma\n"
-         "[plegma if built with plegma, else vote]"},
+         "[plegma on ont/hifi/no-preset if available, else vote; vote on illumina]",
+         {{"ont", "plegma", NOT_LISTED, read_consensus_on},
+          {"hifi", "plegma", NOT_LISTED, read_consensus_on}}},
         {"consensus-hp-model=FILE", Tier::calling, READ_CONSENSUS_HELP, &READ_CONSENSUS,
          text(FIELD(read_consensus.consensus.hp_model_path)),
          "shasta2 CSV homopolymer model for plegma consensus\n"
@@ -1045,22 +1052,29 @@ bool apply_read_likelihood_option(CallOptions& opts, int number, const char* arg
     return true;
 }
 
-/// Apply the --preset, if any, to the options the command line did not give: to the option `only`,
-/// or to all of them where it is empty. An unknown preset is a user error, which exits.
-static void apply_preset(CallOptions& opts, const Logger& logger, const string& only = "") {
-    if (opts.preset.empty()) {
-        return;
-    }
-    if (std::ranges::find(PRESETS, opts.preset) == PRESETS.end()) {
+/// Validate `opts.preset` if non-empty.
+static void validate_preset(const CallOptions& opts, const Logger& logger) {
+    if (!opts.preset.empty() && std::ranges::find(PRESETS, opts.preset) == PRESETS.end()) {
         logger.error() << "unknown --preset '" << opts.preset << "'; known presets: "
                        << join_with_commas(PRESETS) << endl;
     }
+}
+
+/// Apply the --preset, if any, to options the command line did not give. When `only` is
+/// non-empty, apply only that option; otherwise skip any option named `skip`.
+static void apply_preset_matching(CallOptions& opts, const Logger& logger,
+                                  const string& only, const vector<string>& skip) {
+    if (opts.preset.empty()) {
+        return;
+    }
     for (const ReadLikelihoodOption& row : read_likelihood_options()) {
-        if (!only.empty() && row.name() != only) {
+        if ((!only.empty() && row.name() != only)
+            || std::ranges::find(skip, row.name()) != skip.end()
+            || opts.is_explicit(row.name())) {
             continue;
         }
         for (const PresetValue& setting : row.presets) {
-            if (setting.preset == opts.preset && !opts.is_explicit(row.name())
+            if (setting.preset == opts.preset
                 && (setting.applies == nullptr || setting.applies(opts))) {
                 row.value.set(opts, setting.value, "--" + row.name(), logger);
             }
@@ -1074,12 +1088,27 @@ void settle_read_likelihood_options(CallOptions& opts, const Logger& logger) {
     if (!opts.reads.gam.empty() || !opts.reads.gaf.empty() || !opts.reads.gaf_base.empty()) {
         opts.read_likelihood = true;
     }
+    validate_preset(opts, logger);
     // A preset can turn read consensus on, and the defaults below follow from whether it is on.
-    apply_preset(opts, logger, "read-consensus");
-    // Plegma builds the read consensus where vg has it, with defaults of its own.
+    apply_preset_matching(opts, logger, "read-consensus", {});
+    // Resolve --consensus-method first so with_plegma() is final before applying plegma defaults
+    // and preset entries conditioned on with_plegma() (such as hifi's consensus-min-gain).
     if (opts.read_consensus.enabled) {
-        if (!opts.is_explicit("consensus-method") && have_plegma()) {
-            opts.read_consensus.consensus.method = ConsensusMethod::plegma;
+        if (!opts.is_explicit("consensus-method")) {
+            if (opts.preset.empty()) {
+                if (have_plegma()) {
+                    opts.read_consensus.consensus.method = ConsensusMethod::plegma;
+                }
+            } else {
+                apply_preset_matching(opts, logger, "consensus-method", {});
+                if (with_plegma(opts) && !have_plegma()) {
+                    logger.warn() << "--preset " << opts.preset
+                                  << " selects --consensus-method plegma, but "
+                                  << plegma_unavailable_reason()
+                                  << "; falling back to vote" << endl;
+                    opts.read_consensus.consensus.method = ConsensusMethod::vote;
+                }
+            }
         }
         if (with_plegma(opts)) {
             if (!opts.is_explicit("consensus-max-reads")) {
@@ -1090,7 +1119,7 @@ void settle_read_likelihood_options(CallOptions& opts, const Logger& logger) {
             }
         }
     }
-    apply_preset(opts, logger);
+    apply_preset_matching(opts, logger, "", {"read-consensus", "consensus-method"});
 }
 
 /**

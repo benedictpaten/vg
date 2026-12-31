@@ -181,9 +181,10 @@ static void resolve_phasing_settings(CallOptions& opts, const gbwt::GBWT* gbwt_i
             || opts.read_consensus.run_min_gain <= 0.0)) {
         logger.error() << "--consensus-run-min-gain must be more than 0" << endl;
     }
-    if (opts.read_consensus.consensus.method == ConsensusMethod::plegma && !have_plegma()) {
-        logger.error() << "--consensus-method plegma needs a vg built with plegma "
-                       << "(make plegma=on)" << endl;
+    if (opts.read_consensus.enabled
+        && opts.read_consensus.consensus.method == ConsensusMethod::plegma && !have_plegma()) {
+        logger.error() << "--consensus-method plegma is unavailable: "
+                       << plegma_unavailable_reason() << endl;
     }
     if (!opts.read_consensus.consensus.hp_model_path.empty()) {
         if (opts.read_consensus.consensus.method != ConsensusMethod::plegma) {
