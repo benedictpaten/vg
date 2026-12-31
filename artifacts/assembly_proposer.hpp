@@ -432,6 +432,8 @@ struct UncalledCrossing {
     /// The nodes of the site, those of its other walks too: a read may be on any of them.
     vector<nid_t> inside;
     size_t record_key = 0;
+    /// The site, or null where it is not known.
+    const StagedSite* site = nullptr;
 };
 
 /// Return the crossing of the site with no call that a walk enters at a node, as the node is read on
@@ -978,6 +980,7 @@ private:
     struct StrandWalks;
     /// One strand's walk through and around a site.
     struct Window;
+    class UncalledNotes;
     /// The selected sites whose read windows share a node, from their reads to their alleles.
     struct Unit;
     /// An assembly of a unit's reads.
@@ -1133,6 +1136,20 @@ private:
                           const function<void(SiteProposals&)>& build, AssemblyCounts& counts,
                           ostream& report,
                           const RealignRunner& run_tasks) const;
+
+    /// Return where the guide of `window` crosses sites with no call, in order, and what the reference path has
+    /// there.
+    vector<UncalledStretch> uncalled_of(const Parts& parts, const Window& window) const;
+
+    /// Write what the reference has at the sites with no call that the fills of `alleles` cross
+    /// (`restate_uncalled`), the alleles of the strands of `windows`, or of paths found with the bounds moved
+    /// by `moves`. The guides the alleles were made along keep their stand-ins: this is only what is written.
+    void restate_fills(const Parts& parts, const array<optional<Window>, 2>& windows,
+                       array<optional<ScaffoldedAllele>, 2>& alleles,
+                       const array<optional<ScaffoldBoundPair>, 2>& moves = {}) const;
+
+    /// Return what a strand is called as across `window`, all of it a fill, likewise.
+    ScaffoldedAllele as_called(const Parts& parts, const Window& window) const;
 
     /// Report a flank of `site` that does not go on along strand `strand`'s own walk, or that crosses sites
     /// with no call, `uncalled` of them, and the bases it has.

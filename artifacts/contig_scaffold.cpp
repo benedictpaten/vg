@@ -2060,6 +2060,44 @@ ScaffoldResult Scaffolder::run() {
 
 }
 
+void restate_uncalled(ScaffoldedAllele& allele, const vector<UncalledStretch>& uncalled, int64_t shift) {
+    string bases;
+    for (ScaffoldInterval& stretch : allele.provenance) {
+        const size_t made = bases.size();
+        // How far into the stretch the bases are written.
+        size_t written = 0;
+        const size_t length = stretch.to - stretch.from;
+        if (!stretch.from_contig) {
+            const int64_t first = stretch.source_from + shift;
+            const int64_t last = first + (int64_t)length;
+            for (const UncalledStretch& site : uncalled) {
+                const bool held = site.from == site.to ? site.from > first && site.to < last
+                                                       : site.from >= first && site.to <= last;
+                if (!held || site.from < first + (int64_t)written) {
+                    continue;
+                }
+                if (!site.reference) {
+                    ++allele.uncalled_shortest;
+                    allele.uncalled_notes += " " + site.site + " by " + std::to_string(site.to - site.from) + " bases;";
+                    continue;
+                }
+                ++allele.uncalled_reference;
+                bases.append(allele.bases, stretch.from + written, (site.from - first) - written);
+                bases += *site.reference;
+                written = site.to - first;
+            }
+        }
+        bases.append(allele.bases, stretch.from + written, length - written);
+        stretch.from = made;
+        stretch.to = bases.size();
+        if (!stretch.from_contig) {
+            allele.fill_bases += stretch.to - stretch.from;
+            allele.fill_bases -= length;
+        }
+    }
+    allele.bases = std::move(bases);
+}
+
 const char* junction_name(ScaffoldJunction junction) {
     switch (junction) {
     case ScaffoldJunction::fill: return "fill";

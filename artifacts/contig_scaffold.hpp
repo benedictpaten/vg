@@ -81,10 +81,34 @@ struct ScaffoldedAllele {
     /// the bounds; not a number where there are none.
     double span_in_allele = 0;
     double allele_in_span = 0;
+    /// The sites with no call that its fills cross: those written as the reference has them, those the
+    /// reference does not cross, by `restate_uncalled`'s stand-in, and a line on each of these.
+    size_t uncalled_reference = 0;
+    size_t uncalled_shortest = 0;
+    string uncalled_notes;
     /// Of a path through the contig graph, whether reads link its two ends along it, as
     /// `AlleleProposal::links_flanks` says.
     bool one_piece = false;
 };
+
+/// A stretch of a strand's guide that crosses a site with no call, between the site's bounds, as offsets from
+/// the start of what is called, so negative before it. The guide has a stand-in there, as no read says what the
+/// strand has.
+struct UncalledStretch {
+    int64_t from = 0;
+    int64_t to = 0;
+    /// The site, for the report, and the bases the reference path has there, or nothing where it does not cross
+    /// the site.
+    string site;
+    optional<string> reference;
+};
+
+/// Write what the reference has in place of each stretch of `uncalled` that lies in a fill of `allele`, so that
+/// nothing is stated of a site that neither a contig nor a call has anything of. Where the reference does not
+/// cross the site the stand-in stays. A stretch that a contig has, or an end of it, is left alone, and so is an
+/// empty one at the edge of a fill, which is where a contig ends. The offsets that `provenance` gives on the
+/// guide are `shift` bases before those of `uncalled`.
+void restate_uncalled(ScaffoldedAllele& allele, const vector<UncalledStretch>& uncalled, int64_t shift = 0);
 
 /// A site bound moved: the pair it moved to, and the strand that asked for the move.
 struct ScaffoldBoundMove {

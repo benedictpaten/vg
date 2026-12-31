@@ -924,4 +924,45 @@ TEST_CASE("Prefix edits are those of the whole alignment table", "[contig_scaffo
 }
 
 }
+
+TEST_CASE("A fill has what the reference has at a site with no call, and a contig keeps its own there",
+          "[contig_scaffold]") {
+    // A fill of the guide's 10 to 20, a contig, and a fill of the guide's 30 to 40.
+    using namespace multipass;
+    ScaffoldedAllele allele{.bases = "AACCCCAAAAGGGGGTTTTTTTTTT",
+                            .provenance = {{0, 10, false, "called", 10, 20}, {10, 15, true, "c1+", 0, 5},
+                                           {15, 25, false, "called", 30, 40}},
+                            .contig_bases = 5, .fill_bases = 20};
+    SECTION("each stretch in a fill is the reference's, and the offsets of the allele's stretches follow") {
+        restate_uncalled(allele, {{12, 16, "a", "CG"}, {17, 17, "b", "TTT"}, {22, 25, "c", ""}, {31, 31, "d", "G"}});
+        REQUIRE(allele.bases == "AACGATTTAAAGGGGGTGTTTTTTTTT");
+        REQUIRE(allele.uncalled_reference == 3);
+        REQUIRE(allele.uncalled_shortest == 0);
+        REQUIRE(allele.fill_bases == 22);
+        REQUIRE(allele.contig_bases == 5);
+        REQUIRE(allele.provenance[0].to == 11);
+        REQUIRE(allele.provenance[1].from == 11);
+        REQUIRE(allele.provenance[1].to == 16);
+        REQUIRE(allele.provenance[2].from == 16);
+        REQUIRE(allele.provenance[2].to == allele.bases.size());
+    }
+    SECTION("the stand-in stays where the reference does not cross the site, and is counted") {
+        restate_uncalled(allele, {{12, 16, "a", std::nullopt}});
+        REQUIRE(allele.bases == "AACCCCAAAAGGGGGTTTTTTTTTT");
+        REQUIRE(allele.uncalled_reference == 0);
+        REQUIRE(allele.uncalled_shortest == 1);
+        REQUIRE(allele.uncalled_notes == " a by 4 bases;");
+    }
+    SECTION("a stretch that a contig has an end of, or that is where a fill ends, is left alone") {
+        restate_uncalled(allele, {{18, 22, "a", "G"}, {20, 20, "b", "G"}, {30, 30, "c", "G"}, {5, 12, "d", "G"}});
+        REQUIRE(allele.bases == "AACCCCAAAAGGGGGTTTTTTTTTT");
+        REQUIRE(allele.uncalled_reference == 0);
+    }
+    SECTION("the guide of a path whose bound moved starts elsewhere") {
+        // It starts 10 bases before what is called, so its 10 to 20 are the first 10 called.
+        restate_uncalled(allele, {{2, 6, "a", ""}}, -10);
+        REQUIRE(allele.bases == "AAAAAAGGGGGTTTTTTTTTT");
+    }
+}
+
 }

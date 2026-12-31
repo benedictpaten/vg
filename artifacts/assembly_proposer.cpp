@@ -115,6 +115,57 @@ struct AssemblyProposer::Window {
     size_t end_bound = 0;
     /// The bases of each step of `walk`.
     StepSequences steps;
+    /// Where the guide crosses a site with no call: the bound nodes, read as the guide goes, and the offsets of
+    /// what is between them from the start of what is called (`called_bases`), so negative before the site.
+    struct Uncalled {
+        const StagedSite* site = nullptr;
+        handle_t start;
+        handle_t end;
+        int64_t from = 0;
+        int64_t to = 0;
+    };
+    /// Those before the site, across it and after it, the last from the start of `guide_after`.
+    vector<Uncalled> uncalled_before;
+    vector<Uncalled> uncalled;
+    vector<Uncalled> uncalled_after;
+};
+
+/// Notes where a walk crosses the sites with no call, as it is followed.
+class AssemblyProposer::UncalledNotes {
+public:
+    /// `spelled` says how many bases of the guide the walk has made so far.
+    UncalledNotes(const CrossUncalled& cross, function<int64_t()> spelled)
+        : cross(cross), spelled(std::move(spelled)) {}
+
+    /// Return the crossing of the site entered at `node`, and note where it starts.
+    optional<UncalledCrossing> enter(const handle_t& node) {
+        optional<UncalledCrossing> crossing = cross ? cross(node) : std::nullopt;
+        open.reset();
+        if (crossing && crossing->site != nullptr) {
+            ++count;
+            open = Window::Uncalled{.site = crossing->site, .start = node, .end = crossing->nodes.back(),
+                                    .from = spelled()};
+        }
+        return crossing;
+    }
+
+    /// Note that the walk is at `node`, whose bases are not made yet.
+    void at(const handle_t& node) {
+        if (open && node == open->end) {
+            open->to = spelled();
+            found.push_back(*open);
+            open.reset();
+        }
+    }
+
+    /// The crossings the walk went to the end of, and how many it entered.
+    vector<Window::Uncalled> found;
+    size_t count = 0;
+
+private:
+    const CrossUncalled& cross;
+    function<int64_t()> spelled;
+    optional<Window::Uncalled> open;
 };
 
 struct AssemblyProposer::Assembly {
@@ -281,6 +332,7 @@ static CrossUncalled crossing_of(const HandleGraph& graph, const EditSnarlDecomp
                            flank_bases);
         if (crossing) {
             crossing->record_key = site->record_key;
+            crossing->site = site;
             if (backwards) {
                 std::ranges::reverse(crossing->nodes);
                 for (handle_t& at : crossing->nodes) {
@@ -460,12 +512,7 @@ optional<AssemblyProposer::Window> AssemblyProposer::window_of(const Parts& part
     // After the end bound: the nodes that start fewer than `flank` bases after it starts. The
     // guide goes on as far as the strand's called walk does.
     bool off_walk = false;
-    size_t uncalled = 0;
-    const CrossUncalled cross = [&](const handle_t& node) {
-        optional<UncalledCrossing> crossing = walks.cross(node);
-        uncalled += crossing.has_value();
-        return crossing;
-    };
+    UncalledNotes after_notes(walks.cross, [&]() { return (int64_t)window.guide_after.size(); });
     int64_t at = (int64_t)step_length(window.walk.size() - 1);
     const WalkEnd after_ends = walk_on(graph, splicer, walks.entered, walks.edits_on, window.walk.back(), strand,
             &site, [&](handle_t node, const string& bases) {
@@ -474,6 +521,7 @@ optional<AssemblyProposer::Window> AssemblyProposer::window_of(const Parts& part
                 }
                 const bool guiding = !off_walk && window.guide_after.size() < flank_bases;
                 if (guiding) {
+                    after_notes.at(node);
                     if (bound_spelled(graph.flip(node), node, bases)) {
                         window.end_starts.emplace(node, window.guide_after.size());
                     }
@@ -489,16 +537,18 @@ optional<AssemblyProposer::Window> AssemblyProposer::window_of(const Parts& part
                 }
                 at += (int64_t)bases.size();
                 return true;
-            }, &off_walk, cross);
+            }, &off_walk, [&](const handle_t& node) { return after_notes.enter(node); });
     window.path_ends = after_ends == WalkEnd::sequence && !off_walk;
-    note_flank(site, strand, "after", after_ends, off_walk, uncalled, window.guide_after.size(), window.after.size());
+    note_flank(site, strand, "after", after_ends, off_walk, after_notes.count, window.guide_after.size(), window.after.size());
     // Before the start bound: the nodes that start no more than `flank` bases before it ends.
     // The bases before it are gathered read leftwards, and turned at the end.
     off_walk = false;
-    uncalled = 0;
     at = -(int64_t)step_length(0);
     string leftwards;
     string guide_leftwards;
+    UncalledNotes before_notes(walks.cross, [&]() {
+        return (int64_t)(guide_leftwards.size() + window.start_bound);
+    });
     // The start bound nodes on the guide, read forwards, and the guide bases after their ends.
     vector<pair<handle_t, size_t>> start_ends;
     const WalkEnd before_ends = walk_on(
@@ -510,6 +560,7 @@ optional<AssemblyProposer::Window> AssemblyProposer::window_of(const Parts& part
                 const bool guiding =
                     !off_walk && guide_leftwards.size() + window.start_bound < flank_bases;
                 if (guiding) {
+                    before_notes.at(node);
                     if (bound_spelled(graph.flip(node), node, bases)) {
                         start_ends.emplace_back(graph.flip(node),
                                                 guide_leftwards.size() + window.start_bound);
@@ -527,9 +578,9 @@ optional<AssemblyProposer::Window> AssemblyProposer::window_of(const Parts& part
                 }
                 at -= (int64_t)bases.size();
                 return true;
-            }, &off_walk, cross);
+            }, &off_walk, [&](const handle_t& node) { return before_notes.enter(node); });
     window.path_starts = before_ends == WalkEnd::sequence && !off_walk;
-    note_flank(site, strand, "before", before_ends, off_walk, uncalled, window.start_bound + guide_leftwards.size(),
+    note_flank(site, strand, "before", before_ends, off_walk, before_notes.count, window.start_bound + guide_leftwards.size(),
                window.start_bound + leftwards.size());
     window.before = reverse_complement(leftwards) + window.before;
     if (window.before.size() > flank_max) {
@@ -541,6 +592,19 @@ optional<AssemblyProposer::Window> AssemblyProposer::window_of(const Parts& part
         window.guide_before.erase(0, window.guide_before.size() - flank_bases);
     }
     window.guide_after.resize(std::min(window.guide_after.size(), flank_bases));
+    // Of the crossings too, only those wholly on the guide are kept. Those before the site were noted leftwards.
+    for (const Window::Uncalled& found : after_notes.found) {
+        if (found.to <= (int64_t)window.guide_after.size()) {
+            window.uncalled_after.push_back(found);
+        }
+    }
+    for (const Window::Uncalled& found : before_notes.found | std::views::reverse) {
+        if (found.to <= (int64_t)window.guide_before.size()) {
+            window.uncalled_before.push_back({.site = found.site, .start = graph.flip(found.end),
+                                              .end = graph.flip(found.start), .from = -found.to,
+                                              .to = -found.from});
+        }
+    }
     // Only the bound nodes wholly on the guide are kept.
     for (const auto& [node, after_end] : start_ends) {
         if (after_end + graph.get_length(node) <= window.guide_before.size()) {
@@ -2166,16 +2230,24 @@ unique_ptr<AssemblyProposer::Span> AssemblyProposer::make_span(
         walked = across.walk.size() <= expected.size()
                  && std::equal(across.walk.begin(), across.walk.end(), expected.begin());
         size_t next = across.walk.size();
+        // The bases of the steps between the run's bounds, so far: all but the first.
+        int64_t spelled = 0;
+        for (size_t i = 1; i < across.steps.size(); ++i) {
+            spelled += (int64_t)across.steps[i].size();
+        }
+        UncalledNotes notes(selected.walks.cross, [&]() { return spelled; });
         walk_on(graph, splicer, selected.walks.entered, selected.walks.edits_on, across.walk.back(), strand,
                 &head, [&](handle_t node, const string& bases) {
                     if (!walked || next >= expected.size() || node != expected[next]) {
                         walked = false;
                         return false;
                     }
+                    notes.at(node);
                     across.walk.push_back(node);
                     across.steps.push_back(bases);
+                    spelled += (int64_t)bases.size();
                     return ++next < expected.size();
-                }, nullptr, selected.walks.cross);
+                }, nullptr, [&](const handle_t& node) { return notes.enter(node); });
         walked = walked && next == expected.size();
         if (!walked) {
             break;
@@ -2186,6 +2258,8 @@ unique_ptr<AssemblyProposer::Span> AssemblyProposer::make_span(
         across.guide_after = last.guide_after;
         across.path_ends = last.path_ends;
         across.end_starts = last.end_starts;
+        across.uncalled = std::move(notes.found);
+        across.uncalled_after = last.uncalled_after;
         // Its nodes are those of every site's window and of the walk, each once.
         unordered_set<nid_t> seen;
         vector<nid_t> nodes;
@@ -3620,6 +3694,59 @@ static string called_bases(const StepSequences& steps) {
     return called;
 }
 
+vector<UncalledStretch> AssemblyProposer::uncalled_of(const Parts& parts, const Window& window) const {
+    const PathPositionHandleGraph& graph = *parts.graph;
+    const int64_t called = (int64_t)called_bases(window.steps).size();
+    vector<UncalledStretch> stretches;
+    auto add = [&](const vector<Window::Uncalled>& from, int64_t shift) {
+        for (const Window::Uncalled& crossing : from) {
+            UncalledStretch stretch{.from = crossing.from + shift, .to = crossing.to + shift,
+                                    .site = crossing.site->id};
+            const ReferencePlacement& reference = crossing.site->reference;
+            if (!reference.no_reference && graph.has_path(reference.path_name)) {
+                if (const optional<vector<handle_t>> nodes = path_between(
+                        graph, graph.get_path_handle(reference.path_name), crossing.start, crossing.end)) {
+                    stretch.reference.emplace();
+                    for (size_t i = 1; i + 1 < nodes->size(); ++i) {
+                        *stretch.reference += graph.get_sequence((*nodes)[i]);
+                    }
+                }
+            }
+            stretches.push_back(std::move(stretch));
+        }
+    };
+    add(window.uncalled_before, 0);
+    add(window.uncalled, 0);
+    add(window.uncalled_after, called);
+    return stretches;
+}
+
+void AssemblyProposer::restate_fills(const Parts& parts, const array<optional<Window>, 2>& windows,
+                                     array<optional<ScaffoldedAllele>, 2>& alleles,
+                                     const array<optional<ScaffoldBoundPair>, 2>& moves) const {
+    for (int strand = 0; strand < 2; ++strand) {
+        if (!windows[strand] || !alleles[strand] || alleles[strand]->fill_bases == 0) {
+            continue;
+        }
+        // A path's guide starts at a moved bound, and its offsets are from there.
+        const int64_t shift = moves[0] ? (int64_t)(*moves[0])[strand]
+                                             - (int64_t)windows[strand]->guide_before.size()
+                                       : 0;
+        restate_uncalled(*alleles[strand], uncalled_of(parts, *windows[strand]), shift);
+    }
+}
+
+ScaffoldedAllele AssemblyProposer::as_called(const Parts& parts, const Window& window) const {
+    ScaffoldedAllele called{.bases = called_bases(window.steps)};
+    if (!called.bases.empty()) {
+        called.fill_bases = called.bases.size();
+        called.provenance.push_back({.from = 0, .to = called.bases.size(), .from_contig = false, .source = "called",
+                                     .source_from = 0, .source_to = (int64_t)called.bases.size()});
+        restate_uncalled(called, uncalled_of(parts, window));
+    }
+    return called;
+}
+
 struct AssemblyProposer::Scaffolding {
     /// The site or run scaffolded: its name in the report and the kept files, its top-level
     /// sites, and its strands' windows, whose guides the scaffolder is given.
@@ -3709,6 +3836,7 @@ AssemblyProposer::Scaffolding AssemblyProposer::scaffold(const Parts& parts,
     std::ranges::sort(done.pairs);
     done.result = scaffold_alleles(guides, contigs, done.pairs,
                                    ScaffoldOptions{.flank_partition = options.partition});
+    restate_fills(parts, windows, done.result.alleles);
     return done;
 }
 
@@ -3760,10 +3888,30 @@ optional<SpanRefusal> AssemblyProposer::file_run(
         // the changes called at the edit sites between the sites.
         for (int strand = 0; strand < 2; ++strand) {
             if (const optional<Window>& window = span.windows[strand]) {
+                const ScaffoldedAllele filed = as_called(parts, *window);
                 AlleleProposal called{.record_key = first.record_key, .strand = strand,
-                                      .allele = called_bases(window->steps),
-                                      .walk = window->walk};
-                for (size_t i = 0; i < window->walk.size(); ++i) {
+                                      .allele = filed.bases, .walk = window->walk};
+                const bool proposes = std::ranges::find(run.proposals, strand, &AlleleProposal::strand)
+                                      != run.proposals.end();
+                if (options.report && !proposes && filed.uncalled_reference + filed.uncalled_shortest > 0) {
+                    report << "[vg call] assembly unit " << unit.name << " site " << span.label << " strand "
+                           << strand << ": left as called, crossing sites with no call, "
+                           << filed.uncalled_reference << " as the reference does and " << filed.uncalled_shortest
+                           << " that it does not cross by the shortest walk" << (filed.uncalled_notes.empty() ? "" : ":")
+                           << filed.uncalled_notes << endl;
+                }
+                if (filed.uncalled_reference > 0) {
+                    // Its walk is the stand-in's, with the changes to it that make it these bases.
+                    optional<Placement> placed = place_on_called_walk(
+                        graph, window->walk, parts.sites->get_site_start(first.net),
+                        parts.sites->get_site_end(span.sites.back()->net), filed.bases);
+                    if (placed) {
+                        called.edits = std::move(placed->edits);
+                    } else {
+                        called.walk.reset();
+                    }
+                }
+                for (size_t i = 0; i < window->walk.size() && filed.uncalled_reference == 0; ++i) {
                     const string node = graph.get_sequence(window->walk[i]);
                     if (window->steps[i] != node) {
                         called.edits.push_back(AlleleEdit{.step = i, .at = 0,
@@ -3951,6 +4099,7 @@ unique_ptr<AssemblyProposer::Span> AssemblyProposer::grow(
         }
     }
     done.result = scaffold_alleles(guides, contigs, {});
+    restate_fills(parts, given, done.result.alleles);
     return nullptr;
 }
 
@@ -4697,6 +4846,7 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
     }
     const bool taken = paths.declined.empty();
     if (taken) {
+        restate_fills(parts, windows, paths.alleles, moves);
         lengths = keep_run_lengths(parts, selected, crossed, windows, paths.alleles, moves);
     }
     if (taken) {
@@ -5089,14 +5239,16 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
     // Each strand's allele and where it is placed on the strand's called walk.
     array<optional<Placement>, 2> placements;
     string alleles[2];
-    // Whether each strand's allele differs from the bases it is called as, those of its steps.
+    // What each strand is called as, and filed with where it has no proposal.
+    array<string, 2> as_filed;
+    // Whether each strand's allele differs from the bases it is called as.
     array<bool, 2> differs{false, false};
     for (int strand = 0; strand < 2; ++strand) {
         if (!both[strand]) {
             continue;
         }
         const Window& window = *both[strand];
-        const string called = called_bases(window.steps);
+        const string& called = (as_filed[strand] = as_called(parts, window).bases);
         // An allele no contig gives a base is not proposed.
         const optional<ScaffoldedAllele>& built = scaffolded[strand];
         const bool assembled = built && built->contig_bases > 0;
@@ -5124,7 +5276,14 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
             report << " contig-bases " << (built ? built->contig_bases : 0) << " fill-bases "
                  << (built ? built->fill_bases : 0) << " allele "
                  << (assembled ? std::to_string(built->bases.size()) : string("none")) << ' '
-                 << (placed ? "placed" : "refused") << endl;
+                 << (placed ? "placed" : "refused");
+            if (built && built->uncalled_reference + built->uncalled_shortest > 0) {
+                report << "; its fills cross sites with no call, " << built->uncalled_reference
+                       << " as the reference does and " << built->uncalled_shortest
+                       << " that it does not cross by the shortest walk" << (built->uncalled_notes.empty() ? "" : ":")
+                       << built->uncalled_notes;
+            }
+            report << endl;
         }
         if (!placed) {
             ++counts.refused;
@@ -5198,7 +5357,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
             for (int strand = 0; strand < 2 && aligned; ++strand) {
                 if (!by_paths[strand] && both[strand]) {
                     const vector<shared_ptr<RealignedReads>> called = realigned_to(
-                        both, region, {{strand, called_bases(both[strand]->steps)}}, run_tasks, about,
+                        both, region, {{strand, as_filed[strand]}}, run_tasks, about,
                         report);
                     if (!called.empty()) {
                         by_paths[strand] = called.front();
@@ -5217,7 +5376,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                 array<size_t, 2> before;
                 for (int strand = 0; strand < 2; ++strand) {
                     const auto proposal = std::ranges::find(proposals, strand, &AlleleProposal::strand);
-                    alleles[strand] = proposal != proposals.end() ? proposal->allele : called_bases(both[strand]->steps);
+                    alleles[strand] = proposal != proposals.end() ? proposal->allele : as_filed[strand];
                     before[strand] = both[strand]->before.size();
                 }
                 const auto breaks = make_shared<const PairBreaks>(breaks_of(fit.breaks, alleles, before));
@@ -5238,7 +5397,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                     for (int strand = 0; strand < 2; ++strand) {
                         alleles.emplace_back(strand, others[strand] && others[strand]->contig_bases > 0
                                                          ? others[strand]->bases
-                                                         : called_bases(both[strand]->steps));
+                                                         : as_filed[strand]);
                     }
                     const vector<shared_ptr<RealignedReads>> reads = realigned_to(both, region, alleles,
                                                                                   run_tasks, about, report);
