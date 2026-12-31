@@ -1096,6 +1096,9 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         REQUIRE(overlap.taken());
         overlap.other_lengths = 1;
         REQUIRE(!overlap.taken());
+        overlap.other_lengths = 0;
+        overlap.partners = 3;
+        REQUIRE(!overlap.taken());
         // From 60,000 to 76,000 there are only copies of 2,000 bases. One unitig has them to 74,000, and the
         // other from 62,000.
         const string copy = sequences.make(2'000);
@@ -1121,6 +1124,22 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         REQUIRE((found.graph.tail_joins.empty() && found.graph.unitigs == graph.unitigs));
         REQUIRE(tail_lines(found, "unit").find(": left, ambiguous\n") != string::npos);
     }
+    SECTION("Nothing changes where an end overlaps more unitigs than there are strands") {
+        // Two more unitigs start as `y` does and then go on otherwise.
+        UnitigGraph graph = graph_of(false, false);
+        for (const string name : {"y2", "y3"}) {
+            graph.unitigs.emplace_back(name, y.substr(0, 20'000) + sequences.make(40'000));
+            graph.reads.push_back(20);
+            graph.lone.push_back({0, 0});
+        }
+        const WithoutTails found = without(graph, reads_of({1'000, 3'000}, false));
+        INFO(tail_lines(found, "unit"));
+        REQUIRE(found.overlaps.size() == 3);
+        for (const TailOverlap& overlap : found.overlaps) {
+            REQUIRE((overlap.partners == 3 && overlap.other_lengths == 0 && !overlap.taken()));
+        }
+        REQUIRE((found.graph.unitigs == graph.unitigs && found.graph.tail_joins.empty()));
+    }
     SECTION("Nothing changes where hardly any reads fit the two joined better than the link that is there") {
         const WithoutTails found = without(graph_of(false, false), reads_of({3'000, 1'000}, false));
         INFO(tail_lines(found, "unit"));
@@ -1142,6 +1161,22 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         const WithoutTails found = without(graph_of(false, false), reads_of({1'000, 3'000}, true));
         REQUIRE((found.looked_at == 1 && found.tails == 0 && found.overlaps.empty()));
         REQUIRE(as_it_was(found));
+    }
+    SECTION("The reads are not looked at where the end overlaps nothing without a tail, or something with it") {
+        size_t looked = 0;
+        const ReadSource reads = [&](const function<void(const string&)>&) { ++looked; };
+        UnitigGraph nothing = graph_of(false, false);
+        nothing.unitigs[1].second = sequences.make(60'000);
+        UnitigGraph something = graph_of(false, false);
+        something.unitigs[1].second = x.substr(62'000) + sequences.make(40'000);
+        for (const UnitigGraph& graph : {nothing, something}) {
+            const WithoutTails found = without(graph, reads);
+            INFO(tail_lines(found, "unit"));
+            REQUIRE((found.looked_at == 1 && found.near == 0 && found.tails == 0 && looked == 0));
+            REQUIRE((found.graph.unitigs == graph.unitigs && found.graph.tail_joins.empty()));
+        }
+        REQUIRE(without(graph_of(false, false), reads).near == 1);
+        REQUIRE(looked > 0);
     }
     SECTION("Nothing is looked at without reads, or without what the layout says") {
         const ReadSource reads = reads_of({1'000, 3'000}, false);

@@ -109,7 +109,7 @@ void add_windows(const Joined& joined, vector<string>& windows) {
 }
 
 bool TailOverlap::taken() const {
-    return other_lengths == 0 && across[0] >= TAIL_READS && across[1] >= TAIL_READS
+    return clear() && across[0] >= TAIL_READS && across[1] >= TAIL_READS
            && std::ranges::all_of(rivals, [](const Rival& rival) { return rival.join >= TAIL_READS; });
 }
 
@@ -150,6 +150,35 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
         }
     }
     found.looked_at = ends.size();
+    if (ends.empty()) {
+        return found;
+    }
+
+    // Of those, the ones that may overlap another unitig without a tail, which is no longer than what the
+    // layout has one read alone at. An end that overlaps another with its tail has none.
+    vector<size_t> lone(whole.size(), 0);
+    vector<NamedBases> tips;
+    for (const size_t x : ends) {
+        lone[x] = graph.lone[x / 2][x % 2 == 0 ? 1 : 0];
+        const string& bases = whole[x].second;
+        tips.emplace_back(whole[x].first, bases.substr(bases.size() - std::min(options.tip + lone[x], bases.size())));
+    }
+    set<size_t> with_tail, without_tail;
+    for (const PathHit& hit : align(tips, whole)) {
+        const size_t x = named.at(hit.query), y = named.at(hit.target), beyond = hit.query_length - hit.query_to;
+        if (x / 2 == y / 2 || hit.target_to - hit.target_from < options.min_overlap) {
+            continue;
+        }
+        if (beyond <= options.end_slack && std::min(hit.query_from, hit.target_from) <= options.end_slack) {
+            with_tail.insert(x);
+        }
+        if (beyond <= options.end_slack + lone[x]
+            && (hit.query_from <= options.end_slack || hit.target_from <= options.end_slack + lone[flip(y)])) {
+            without_tail.insert(x);
+        }
+    }
+    std::erase_if(ends, [&](size_t x) { return with_tail.contains(x) || !without_tail.contains(x); });
+    found.near = ends.size();
     if (ends.empty()) {
         return found;
     }
@@ -241,20 +270,6 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
         }
         return on;
     };
-    // An end that overlaps another with its tail has none.
-    vector<NamedBases> tips;
-    for (const size_t x : ends) {
-        if (tail[x] > 0) {
-            tips.emplace_back(whole[x].first, tip(whole[x].second));
-        }
-    }
-    for (const auto& [which, _] : ends_on(tips, whole)) {
-        const size_t x = which.first;
-        const string& bases = whole[x].second;
-        tail[x] = 0;
-        cut[x].second = bases.substr(tail[flip(x)]);
-        cut[flip(x)].second = reverse_complement(cut[x].second);
-    }
     tips.clear();
     for (const size_t x : ends) {
         if (tail[x] > 0) {
@@ -335,20 +350,35 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
         return found;
     }
 
-    // What reads say of each, and of the assembler's links at the same ends.
+    // The unitigs at each end that is overlapped, by the assembler's links as well.
+    map<size_t, set<size_t>> partners;
+    for (const Candidate& candidate : candidates) {
+        partners[candidate.from].insert(candidate.to);
+        partners[flip(candidate.to)].insert(flip(candidate.from));
+        for (const auto& [to, _] : links[flip(candidate.to)]) {
+            partners[flip(candidate.to)].insert(to);
+        }
+    }
+
+    // What reads say of each that is clear, and of the assembler's links at the same ends.
     vector<string> windows;
     vector<NamedBases> ways;
-    vector<Joined> joins;
+    vector<Joined> joins(candidates.size());
     map<tuple<size_t, size_t, size_t>, size_t> rival_place;
     vector<Joined> rivals;
     vector<vector<size_t>> beside(candidates.size());
     for (size_t i = 0; i < candidates.size(); ++i) {
         const auto& [x, y, bases, differences, others] = candidates[i];
-        joins.push_back(joined_by(cut[x].second, cut[y].second, bases));
-        add_windows(joins.back(), windows);
-        ways.emplace_back("join" + std::to_string(i), joins.back().bases);
         TailOverlap overlap{.from = cut[x].first, .to = cut[y].first, .from_tail = tail[x], .to_tail = tail[flip(y)],
-                            .bases = bases, .differences = differences, .other_lengths = others};
+                            .bases = bases, .differences = differences, .other_lengths = others,
+                            .partners = std::max(partners[x].size(), partners[flip(y)].size())};
+        if (!overlap.clear()) {
+            found.overlaps.push_back(std::move(overlap));
+            continue;
+        }
+        joins[i] = joined_by(cut[x].second, cut[y].second, bases);
+        add_windows(joins[i], windows);
+        ways.emplace_back("join" + std::to_string(i), joins[i].bases);
         // The first unitig's end has no links, or it would have no tail.
         for (const auto& [to, linked] : links[flip(y)]) {
             const size_t from = flip(to);
@@ -365,6 +395,9 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
             overlap.rivals.push_back({.from = cut[from].first, .to = cut[y].first, .bases = linked});
         }
         found.overlaps.push_back(std::move(overlap));
+    }
+    if (ways.empty()) {
+        return found;
     }
     ways.insert(ways.end(), graph.unitigs.begin(), graph.unitigs.end());
     const optional<vector<string>> reads = reads_sharing(windows, options.joining_reads, SHARED, MOST_READS);
@@ -445,6 +478,7 @@ string tail_lines(const WithoutTails& found, const string& about) {
     }
     ostringstream lines;
     lines << about << ": ends without links that one read alone is laid out to " << found.looked_at
+          << ", that may overlap another without it " << found.near
           << ", with a tail " << found.tails << ", overlapping nothing without it " << found.alone
           << ", overlaps " << found.overlaps.size() << ", taken "
           << std::ranges::count_if(found.overlaps, &TailOverlap::taken)
@@ -453,12 +487,12 @@ string tail_lines(const WithoutTails& found, const string& about) {
         lines << about << ": tail overlap " << overlap.from << ' ' << overlap.to << ' ' << overlap.bases
               << " bases, without " << overlap.from_tail << " and " << overlap.to_tail
               << " bases, differences at its ends " << overlap.differences << ", other lengths "
-              << overlap.other_lengths << ", reads across its ends "
+              << overlap.other_lengths << ", unitigs at an end " << overlap.partners << ", reads across its ends "
               << overlap.across[0] << ' ' << overlap.across[1] << ", reads for it and for each link there";
         for (const TailOverlap::Rival& rival : overlap.rivals) {
             lines << ' ' << rival.from << ' ' << rival.to << ' ' << rival.bases << ": " << rival.join << ' ' << rival.link << ',';
         }
-        lines << (overlap.rivals.empty() ? " none" : "") << ": " << (overlap.taken() ? "taken" : overlap.other_lengths > 0 ? "left, ambiguous" : "left") << endl;
+        lines << (overlap.rivals.empty() ? " none" : "") << ": " << (overlap.taken() ? "taken" : !overlap.clear() ? "left, ambiguous" : "left") << endl;
     }
     return lines.str();
 }

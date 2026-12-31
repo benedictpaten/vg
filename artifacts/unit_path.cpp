@@ -164,7 +164,10 @@ PathAligner minimap2_aligner(const string& directory, int threads) {
 }
 
 PathAligner minimap2_read_aligner(const string& directory, int threads, bool hifi) {
-    return minimap2_with(directory, threads, {"-cx", hifi ? "map-hifi" : "map-ont", "--eqx", "--for-only", "-N", "30", "-p", "0.8"});
+    // Among 30 places a seed that has more than 100 says next to nothing of which, and in a satellite those
+    // take nearly all of the time.
+    return minimap2_with(directory, threads, {"-cx", hifi ? "map-hifi" : "map-ont", "-U", "10,100", "--eqx", "--for-only",
+                                              "-N", "30", "-p", "0.8"});
 }
 
 namespace {

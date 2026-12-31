@@ -37,6 +37,10 @@ struct TailOverlap {
     /// How many other lengths the same two ends overlap by, as they do in a tandem repeat, each as good as an
     /// overlap has to be. Nothing here says which is the right one, so there is no join where there are any.
     size_t other_lengths = 0;
+    /// How many unitigs the first's end overlaps or is linked to, or the second's start where those are more.
+    /// There are two strands to go on along, so with more than two it is a repeat's, whose copies the reads
+    /// tell apart too poorly for any of them to be a join.
+    size_t partners = 1;
     /// The reads that fit the two joined as well as they do anything, and run on both sides of where the
     /// second starts on the first, and of where the first ends on the second. They need not go across the
     /// whole overlap, which can be longer than any.
@@ -54,7 +58,11 @@ struct TailOverlap {
     };
     vector<Rival> rivals;
 
-    /// Whether the overlap is a join: it is the only one of the two ends, `TAIL_READS` reads or more are at
+    /// Whether nothing but reads can say if it is a join: it is the only overlap of the two ends, and
+    /// neither has more partners than there are strands.
+    bool clear() const { return other_lengths == 0 && partners <= 2; }
+
+    /// Whether the overlap is a join: it is `clear`, `TAIL_READS` reads or more are at
     /// each end of it, and as many fit it better than each rival. How many fit the rival better does not
     /// count: where the strands meet in one unitig both are right, and each has about half of the reads.
     bool taken() const;
@@ -68,9 +76,11 @@ constexpr size_t TAIL_READS = 3;
 /// A graph of unitigs without the tails that reads join it past, and what was looked at.
 struct WithoutTails {
     UnitigGraph graph;
-    /// How many ends without links the layout has one read alone at, of how many the reads bear out that
-    /// it is a tail, and how many of these overlap no other unitig without it.
+    /// How many ends without links the layout has one read alone at, how many of these may overlap another
+    /// unitig without it and do not with it, of how many of those the reads bear out that it is a tail, and
+    /// how many of these overlap no other unitig without it.
     size_t looked_at = 0;
+    size_t near = 0;
     size_t tails = 0;
     size_t alone = 0;
     vector<TailOverlap> overlaps;
@@ -81,6 +91,7 @@ struct WithoutTails {
 /**
  * Return `graph` with the tails left off that keep two unitigs from being joined.
  *
+ * Only ends that may then overlap another unitig are looked at with the reads, of which there are many.
  * An end that the assembler links to nothing has a tail where, of the reads that `align_reads` puts
  * there, one alone goes on for more than `MOST_TAIL` bases from the furthest that the others reach, each
  * overlapping those before it. `align` then says which unitigs the end overlaps without its tail, as
