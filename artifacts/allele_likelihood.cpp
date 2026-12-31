@@ -3464,6 +3464,12 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
     };
     const bool defer = sequences.aligned && anchor_evidence == nullptr;
     vector<Pending> pending;
+    // The names of the reads that are scored, where records below the floor are looked at too. A read is
+    // realigned once, whichever of its records is asked for, so another one would count it again.
+    const bool by_fit = std::ranges::any_of(site.alleles.realigned, [](const auto& reads) {
+        return reads != nullptr && reads->by_fit;
+    });
+    unordered_set<string> scored;
 
     auto score_read = [&](const SiteRead& read, bool below_floor) {
         Alignment flipped;
@@ -3578,6 +3584,9 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
         if (below_floor && !(realigned && realigned->on_alignment)) {
             return;
         }
+        if (by_fit) {
+            scored.insert(read.aln->name());
+        }
         if (spans && params.span_loss_cap > 0.0) {
             // The read loses what its best allele's score between the bounds is below the score
             // of a read that an allele spells base for base there, up to the cap.
@@ -3634,10 +3643,14 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
         }
     };
     visit_reads(ranges, [&](const SiteRead& read) { score_read(read, false); });
-    if (std::ranges::any_of(site.alleles.realigned, [](const auto& reads) { return reads != nullptr && reads->by_fit; })) {
+    if (by_fit) {
         // A record can be too uncertain to count for want of the sequence in the graph that a new
         // allele has. Its read counts where it fits that one best.
-        read_source.for_each_read_below_floor(ranges, [&](const SiteRead& read) { score_read(read, true); });
+        read_source.for_each_read_below_floor(ranges, [&](const SiteRead& read) {
+            if (!scored.contains(read.aln->name())) {
+                score_read(read, true);
+            }
+        });
     }
 
     // Align the pending reads, as tasks of the threads that are free, and add their rows.
