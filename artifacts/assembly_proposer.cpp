@@ -5530,7 +5530,7 @@ optional<size_t> AssemblyProposer::best_with_open(const Parts& parts, const Sele
                                                   const array<optional<Window>, 2>& windows,
                                                   const FoundPaths& without, const vector<optional<FoundPaths>>& with,
                                                   const RealignRunner& run_tasks, const string& about,
-                                                  ostream& report) const {
+                                                  ostream& report) const try {
     // Each pair that differs: which of `with` it is of, or nothing for that without them, and its alleles.
     struct Pair {
         optional<size_t> of;
@@ -5662,6 +5662,10 @@ optional<size_t> AssemblyProposer::best_with_open(const Parts& parts, const Sele
     }
     report << "so none are taken, decided by "
            << (better.empty() ? "the reads against no joins" : "a tie between sets") << endl;
+    return nullopt;
+} catch (const std::exception& error) {
+    // The paths without them are still good.
+    report << "none are taken, as they could not be compared: " << reason_of(error) << endl;
     return nullopt;
 }
 
