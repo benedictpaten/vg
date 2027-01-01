@@ -12,7 +12,7 @@ PATH=../bin:$PATH # for vg
 
 # Never index a FORMAT sub-field by position; find it by name in column 9 first.
 
-plan tests 401
+plan tests 404
 
 ## Read-level genotyping (--read-likelihood)
 # Uses the same HGSVC fixture: the GAM is already present, so no new test data.
@@ -1786,8 +1786,7 @@ HAP_SLOTS=$(awk -F'\t' '
 # Reachability first: a zero mismatch count from an empty comparison looks exactly like a pass, and
 # on x.gbz that is precisely what it was.
 
-# The anchor file's gqn column and the VCF's GQN must agree, for haploid genotypes too, and on
-# records that linkage moved, where both must be the margin of the genotype moved to.
+# The anchor file's gqn column and the VCF's GQN must agree, for haploid genotypes too.
 #
 # Reachability first: a zero mismatch count over an empty join looks exactly like a pass.
 GQN_JOIN=$(awk -F'\t' '
@@ -1810,6 +1809,17 @@ is $(if [ $(echo "$GQN_JOIN" | cut -d' ' -f1) -gt 0 ]; then echo 1; else echo 0;
    "the nested fixture offers snarls to join gqn against GQN"
 is $(echo "$GQN_JOIN" | cut -d' ' -f2) "0" \
    "the anchor and the flat records of a site give the same GQN"
+# Where linkage moves the site, and its alleles are not one each of its records', no GL is left to
+# compute GQN from, and it is '.' there. The anchor has the site's.
+vg sim -x nest.gbz -n 200 -l 40 -a -s 31 --path "p2#0#chr1#0" > nest_hap_moved.gam 2>/dev/null
+vg sim -x nest.gbz -n 300 -l 40 -a -s 37 --path "p2#1#chr1#0" >> nest_hap_moved.gam 2>/dev/null
+vg call nest.gbz --read-likelihood --gam nest_hap_moved.gam -t 1 -s samp --nested --phased --progress \
+    --anchors-out nest_hap_moved.tsv 2>nest_hap_moved.err > nest_hap_moved.vcf
+is "$(grep -c 'level 0: .* 1 genotypes moved by linkage' nest_hap_moved.err) $(awk -F'\t' '
+  !/^#/ && $3 ~ /^>1>6_/ { split($9, k, ":"); split($10, v, ":"); for (i in k) if (k[i] == "GQN") print v[i] }' nest_hap_moved.vcf \
+  | sort -u) $(awk -F'\t' '$1 == "A" && $3 == ">1>6" && $6 != "." { n = 1 } END { print n + 0 }' nest_hap_moved.tsv)" "1 . 1" \
+   "a record that linkage moved and that has no GL has no GQN, and its site's anchor does"
+rm -f nest_hap_moved.gam nest_hap_moved.err nest_hap_moved.vcf nest_hap_moved.tsv
 
 # reliability is a DERIVED column -- the mean of the site's own R-row scores -- so it must agree
 # with them exactly, or a consumer that filters on it is filtering on something else. Checked
@@ -2357,6 +2367,33 @@ is "$(grep -c '1 nested sites a strand crosses against their orientation' fx.err
    "a nested site crossed against its orientation is inside one row across its top-level site"
 is "$(awk -F'\t' '/^H\t/ {print $3 "/" $4}' fx.mosaic.tsv | sort -u | tr '\n' ' ')" "0/0 1/0 " \
    "so each strand is one fragment, through the inversion too"
+
+# A sample that is pD#1 before the parent snarl and pE inside it, on both strands: each run ends where
+# the walk enters the first child.
+FX_SIM='vg sim -n 1200 -l 40 -a -s 17 --path T#0#chr1#0'
+cp fx.gfa fx_sim.gfa
+printf 'W\tT\t0\tchr1\t0\t396\t>1>3>4>6>7>8>10>11>13>20>14>30>31>33>16>17>19\n' >> fx_sim.gfa
+vg gbwt -G fx_sim.gfa --gbz-format -g fx_sim.gbz --set-reference REF 2>/dev/null >/dev/null
+$FX_SIM -x fx_sim.gbz > fx.turn.gam 2>/dev/null
+vg call fx.gbz --read-likelihood --mismap-max 0.7 --gam fx.turn.gam -t 1 -s samp --phased --linkage-scale 40 \
+    --mosaic-out fx.turn.tsv --progress >/dev/null 2>fx.turn.err
+is "$(grep -c ': 2 boundaries where the walk enters a child snarl' fx.turn.err) $(awk '/^H\t/ { print $8 }' fx.turn.tsv | sort -u | tr '\n' ' ')" "1 16 40 " \
+   "a run boundary where the walk ENTERS a child snarl is at the child's start node"
+# A sample with the alleles of hQ, which has the inversion, but not inverted. Followed along hQ, the
+# first row reaches the site in the inversion backwards, and the row of that site, on hR, can only be
+# walked forwards.
+grep -v 'pD.1.chr1' fx.gfa > fx.turn.gfa
+printf 'W\thQ\t0\tchr1\t0\t396\t>1>3>4>6>7>8>9>11>12>20>14<33<32<30>16>17>19\n' >> fx.turn.gfa
+cp fx.turn.gfa fx_sim.gfa
+printf 'W\tT\t0\tchr1\t0\t396\t>1>3>4>6>7>8>9>11>12>20>14>30>32>33>16>18>19\n' >> fx_sim.gfa
+vg gbwt -G fx.turn.gfa --gbz-format -g fx.turn.gbz --set-reference REF 2>/dev/null >/dev/null
+vg gbwt -G fx_sim.gfa --gbz-format -g fx_sim.gbz --set-reference REF 2>/dev/null >/dev/null
+$FX_SIM -x fx_sim.gbz > fx.turn.gam 2>/dev/null
+vg call fx.turn.gbz --read-likelihood --mismap-max 0.7 --gam fx.turn.gam -t 1 -s samp --phased --linkage-scale 40 \
+    --mosaic-out fx.turn.tsv --progress >/dev/null 2>fx.turn.err
+is "$(grep -c ': 2 rows walked against the carried direction' fx.turn.err) $(awk '/^H\t/ && $3 == 0 { print $4 ":" $7 ">" $8 }' fx.turn.tsv | tr '\n' ' ')" "1 0:2>61 1:60>66 1:66>38 " \
+   "a row that can only be walked against the carried direction starts a new fragment"
+rm -f fx.turn.gfa fx.turn.gbz fx.turn.gam fx.turn.tsv fx.turn.err
 
 # --- what a consumer relies on ----------------------------------------------
 # A join is the thing x.gbz cannot test: one segment per thread there, so no junction exists.
