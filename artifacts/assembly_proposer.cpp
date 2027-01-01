@@ -650,6 +650,25 @@ void AssemblyProposer::finish_pool(const Parts& parts, const vector<StagedSite*>
     for (Unit* unit : pool) {
         unit->trimmed = trimmed;
     }
+    // An assembly that failed is reported, counted and kept once, whatever the units it was for.
+    for (const Assembly& assembly : first.assemblies) {
+        if (assembly.result.error.empty()) {
+            continue;
+        }
+        ++failures;
+        report << "[vg call] assembly unit " << first.name;
+        if (pool.size() > 1) {
+            report << ", assembled together with";
+            for (size_t p = 1; p < pool.size(); ++p) {
+                report << (p > 1 ? ", " : " ") << pool[p]->name;
+            }
+            report << ",";
+        }
+        report << " failed: " << assembly.result.error << "\nIts files are "
+               << (options.keep_directory.empty() ? keep_failed_run(assembly.directory)
+                                                  : "kept in " + options.keep_directory + "/" + first.name)
+               << endl;
+    }
     auto charge = [](Unit& unit) {
         for (Assembly& assembly : unit.assemblies) {
             assembly.result.unitigs.share = own_shares(assembly.result.unitig_reads, unit.own_reads);
@@ -2028,14 +2047,7 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
     unit.alleles.clear();
     for (const Assembly& assembly : unit.assemblies) {
         if (!assembly.result.error.empty()) {
-            // The unit's sites have no allele from this assembly.
-            ++failures;
-            report << "[vg call] assembly unit " << unit.name << " failed: "
-                   << assembly.result.error << "\nIts files are "
-                   << (options.keep_directory.empty()
-                           ? keep_failed_run(assembly.directory)
-                           : "kept in " + options.keep_directory + "/" + unit.name)
-                   << endl;
+            // The unit's sites have no allele from this assembly, as `finish_pool` has reported.
             continue;
         }
         ran = true;
@@ -2412,6 +2424,7 @@ optional<AssemblyProposer::OpenSet> AssemblyProposer::best_with_open(
     }
     const auto aligning = std::chrono::steady_clock::now();
     const vector<ReadRecord> region = region_of(parts, scored, windows);
+    // What could not be aligned, whose lines follow the one that compares the pairs.
     std::ostringstream failed;
     auto fit = [&](Pair& pair) -> optional<PairFit> {
         // The reads are held as aligned to one pair at a time, as they take much memory.
@@ -2464,7 +2477,7 @@ optional<AssemblyProposer::OpenSet> AssemblyProposer::best_with_open(
     if (next) {
         report << ", by " << *next << " reads' mean score more than the next";
     }
-    report << endl;
+    report << endl << failed.str();
     OpenSet chosen{.best = *differing[first + *choice.best].of};
     for (const size_t i : choice.near) {
         chosen.near.push_back(*differing[first + i].of);

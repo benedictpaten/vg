@@ -9,7 +9,7 @@ PATH=../bin:$PATH # for vg
 # FORMAT field shifts every later one, which broke four assertions here that were not
 # testing field order at all -- one of them silently compared BL against a GQ threshold.
 
-plan tests 290
+plan tests 291
 
 # Toy example of hand-made pileup (and hand inspected truth) to make sure some
 # obvious (and only obvious) SNPs are detected by vg call
@@ -1717,12 +1717,18 @@ EOF
      "and an aligner that fails gives an exit status and a last line of its own, with the whole output written"
   is "$(grep -c 'paths of 2 units together, .*: minimap2: ' pool.err) $(grep -c ': overlap .* bases, .*: taken' pool.err) $(grep -c 'cannot read' pool.err) $(grep -c 'result=taken' pool.err)" "1 8 0 2" \
      "and each unit of a pool traced alone has the pool's reads for that"
+  # An assembler that fails, for the two units of the one assembly.
+  printf '#!/bin/sh\nexit 7\n' > pool.bin/hifiasm
+  mkdir pool.tmp
+  TMPDIR=$PWD/pool.tmp PATH=$PWD/pool.bin:$PATH pool_call 2> pool.err > pool.near.vcf
+  is "$? $(grep -c ', assembled together with .*, failed: hifiasm' pool.err) $(tail -n 1 pool.err | grep -c 'but 1 assembly runs failed') $(ls -d pool.tmp/vg-failed-* | wc -l | tr -d ' ')" "3 1 1 1" \
+     "and an assembly of a pool that fails is reported, counted and kept once"
   pool_call -p GRCh#0#chr1 2>&1 > /dev/null | grep -c 'partner outside this call: ' > pool.out
   is "$(cat pool.out)" "1" "and a call of one of the chromosomes says that a unit has a partner outside it"
   rm -f pool.gfa pool.reads.fa pool.gbz pool.dist pool.longread.withzip.min pool.longread.zipcodes pool.gaf \
       pool.sorted.gaf.gz pool.sorted.gaf.gz.tbi pool.vcf pool.err pool.near.vcf pool.near.err pool.out \
       pool.runs
-  rm -rf pool.bin tail.bin
+  rm -rf pool.bin pool.tmp tail.bin
   # Two bubbles of 20 kb that are one unit, and between them one of 37 bases on the reference and 1 beside it, which
   # has no call, as the reads across it have mapping quality 0.
   ref_graph() {
@@ -1896,7 +1902,7 @@ EOF
   rm -f div.gfa div.reads.fq div.gbz div.dist div.longread.withzip.min div.longread.zipcodes div.gam \
       div.vcf div.err div.off.vcf div.off.err
 else
-  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19; do
     TODO="hifiasm or minimap2 is not on PATH" is "not run" "run" "call: --assemble-alleles"
   done
 fi
