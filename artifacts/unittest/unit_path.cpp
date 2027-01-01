@@ -1270,6 +1270,30 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         }
         REQUIRE(after_x == set<string>{"y", "z"});
     }
+    SECTION("A join that reads leave open is not tried where one that they go across is at the same end") {
+        // `z` starts as `y` does, and then goes on otherwise.
+        UnitigGraph graph = graph_of(false, false);
+        graph.links.clear();
+        const string tip = y.substr(0, 12'000), other = sequences.make(48'000);
+        graph.unitigs[2].second = tip + other;
+        // Reads go on along both, and most along `y`.
+        const ReadSource reads = [&](const function<void(const string&)>& visit) {
+            reads_of({500, 500}, false)(visit);
+            const string strand = before + graph.unitigs[2].second;
+            for (size_t at = 46'000; at <= 60'000; at += 1'000) {
+                visit(strand.substr(at, 15'000));
+            }
+        };
+        const WithoutTails found = without(graph, reads);
+        INFO(tail_lines(found, "unit"));
+        REQUIRE(found.overlaps.size() == 2);
+        const auto to_z = std::ranges::find(found.overlaps, string("z+"), &TailOverlap::to);
+        REQUIRE(to_z != found.overlaps.end());
+        REQUIRE((to_z->open() && to_z->kept_out && to_z->reads.across >= 2));
+        REQUIRE((found.open == 0 && found.with_open.empty() && found.graph.tail_joins.size() == 1));
+        REQUIRE(found.graph.tail_joins[0].link.to == "y");
+        REQUIRE(tail_lines(found, "unit").find(": not tried, as a join that is taken is at the same end\n") != string::npos);
+    }
     SECTION("A read is not charged for where it goes on past a unitig's end") {
         // `x` starts at 40,000, and most of the reads, of 50,000 bases, before that, where `z` goes on.
         UnitigGraph graph = graph_of(false, false);
@@ -1462,6 +1486,21 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         REQUIRE((found.looked_at == 0 && tail_lines(found, "unit").empty()));
         REQUIRE(as_it_was(found));
     }
+}
+
+TEST_CASE("The sets of joins that go together are the largest ones, unless they are too many",
+          "[assembly_proposer][unit_path][unit_tails]") {
+    using Sets = vector<vector<size_t>>;
+    const auto sets = [](size_t joins, size_t at_an_end) {
+        return sets_of_joins(joins, [=](size_t i, size_t j) { return i / at_an_end == j / at_an_end; });
+    };
+    REQUIRE(sets(0, 2) == Sets{});
+    REQUIRE(sets(3, 1) == Sets{{0, 1, 2}});
+    REQUIRE(sets(3, 2) == Sets{{0, 2}, {1, 2}});
+    // Four ends with two ways on each are as many sets as are looked at, and five are too many.
+    REQUIRE(sets(8, 2)->size() == MOST_OPEN_SETS);
+    REQUIRE(!sets(10, 2));
+    REQUIRE(sets(40, 1)->size() == 1);
 }
 
 TEST_CASE("The strands could cross where an end without its tail goes on to the unitigs that another is linked to",

@@ -671,16 +671,35 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
         }
     }
     found.graph = joined_by_reads(taken);
-    found.open = open.size();
     auto at_one_end = [&](size_t i, size_t j) {
         const Candidate &one = candidates[i], &other = candidates[j];
         return one.from == other.from || one.to == other.to || one.from == flip(other.to) || flip(one.to) == other.from;
     };
-    // The largest sets that go together with each other and with those taken.
-    vector<vector<size_t>> sets{{}};
-    for (const size_t i : open) {
-        if (std::ranges::any_of(taken, [&](size_t j) { return at_one_end(i, j); })) {
-            continue;
+    std::erase_if(open, [&](size_t i) {
+        return found.overlaps[i].kept_out = std::ranges::any_of(taken, [&](size_t j) { return at_one_end(i, j); });
+    });
+    found.open = open.size();
+    const auto sets = sets_of_joins(open.size(), [&](size_t i, size_t j) { return at_one_end(open[i], open[j]); });
+    if (!sets) {
+        found.stopped = "the joins that reads leave open go together in too many ways";
+        return found;
+    }
+    for (const vector<size_t>& together : *sets) {
+        vector<size_t> with = taken;
+        for (const size_t i : together) {
+            with.push_back(open[i]);
+        }
+        found.with_open.push_back(joined_by_reads(with));
+    }
+    return found;
+}
+
+optional<vector<vector<size_t>>> sets_of_joins(size_t joins, const function<bool(size_t, size_t)>& at_one_end,
+                                               size_t most) {
+    vector<vector<size_t>> sets;
+    for (size_t i = 0; i < joins; ++i) {
+        if (sets.empty()) {
+            sets.emplace_back();
         }
         set<vector<size_t>> next;
         for (const vector<size_t>& before : sets) {
@@ -701,19 +720,11 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
                 sets.push_back(one);
             }
         }
-        if (sets.size() > MOST_OPEN_SETS) {
-            found.stopped = "the joins that reads leave open go together in too many ways";
-            return found;
+        if (sets.size() > most) {
+            return nullopt;
         }
     }
-    for (const vector<size_t>& together : sets) {
-        if (!together.empty()) {
-            vector<size_t> with = taken;
-            with.insert(with.end(), together.begin(), together.end());
-            found.with_open.push_back(joined_by_reads(with));
-        }
-    }
-    return found;
+    return sets;
 }
 
 string tail_lines(const WithoutTails& found, const string& about) {
@@ -726,6 +737,7 @@ string tail_lines(const WithoutTails& found, const string& about) {
           << ", with a tail " << found.tails << ", overlapping nothing without it " << found.alone
           << ", overlaps " << found.overlaps.size() << ", taken "
           << std::ranges::count_if(found.overlaps, &TailOverlap::taken) << ", open " << found.open
+          << ", not tried " << std::ranges::count_if(found.overlaps, &TailOverlap::kept_out)
           << (found.stopped.empty() ? "" : "; stopped: " + found.stopped) << endl;
     for (const TailOverlap& overlap : found.overlaps) {
         lines << about << ": tail overlap " << overlap.from << ' ' << overlap.to << ' ' << overlap.bases
@@ -741,7 +753,8 @@ string tail_lines(const WithoutTails& found, const string& about) {
                   << overlap.reads.other_after << " after and " << overlap.reads.other_before << " before"
                   << (overlap.reads.tested ? "" : ", untested");
         }
-        lines << ": " << (overlap.taken() ? "taken" : overlap.open() ? "open" : !overlap.clear() ? "left, ambiguous"
+        lines << ": " << (overlap.taken() ? "taken" : overlap.kept_out ? "not tried, as a join that is taken is at the same end"
+                          : overlap.open() ? "open" : !overlap.clear() ? "left, ambiguous"
                           : overlap.borne_out() ? "left, as reads go another way" : "left") << endl;
     }
     return lines.str();

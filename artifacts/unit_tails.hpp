@@ -77,6 +77,8 @@ struct TailOverlap {
     /// also there where the two end in copies of a repeat. It is not open where they say that it is none
     /// (`OverlapReads::refuted`).
     bool open() const { return borne_out() && !reads.vouched() && !reads.refuted(); }
+    /// Whether it is open and in no graph, as a join that is taken is at one of its ends.
+    bool kept_out = false;
 };
 
 /// The most bases at a unitig's end that one read alone may hold without them being a tail.
@@ -87,6 +89,11 @@ constexpr size_t TAIL_READS = 3;
 /// The most sets of open joins that are looked at. Where there are more, none are, and it is reported.
 constexpr size_t MOST_OPEN_SETS = 16;
 
+/// Return the largest sets of the joins numbered from 0 to `joins` in which no two are `at_one_end` of a unitig, as
+/// an end goes on to one other at most, each in order. Return nothing where there are more than `most` of them.
+optional<vector<vector<size_t>>> sets_of_joins(size_t joins, const function<bool(size_t, size_t)>& at_one_end,
+                                               size_t most = MOST_OPEN_SETS);
+
 /// A graph of unitigs without the tails that keep joins out.
 struct TailGraphs {
     /// With the joins that reads go across (`TailOverlap::taken`).
@@ -94,6 +101,7 @@ struct TailGraphs {
     /// With those that they leave open too (`TailOverlap::open`): one graph for each of the largest sets of them
     /// in which no two are at one end of a unitig, as an end goes on to one other at most.
     vector<UnitigGraph> with_open;
+    /// How many such joins there are, without those that are `TailOverlap::kept_out`.
     size_t open = 0;
 };
 
