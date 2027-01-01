@@ -147,6 +147,8 @@ struct PairFit {
     /// then says nothing at any place. None are counted where the
     /// alignments do not have the mapping quality of their fit.
     size_t placed = 0;
+    /// Whether any of the alleles' bases are of an assembly. Whoever has the alleles says where none are.
+    bool assembled = true;
     /// The sum over the reads of the score of each one's better alignment, 0 for one with none.
     int64_t score = 0;
     /// Where reads do not link what is before to what is after along each allele, as offsets in the
@@ -193,7 +195,8 @@ struct PairChoice {
 /// alleles, as where one parent's is on both strands. No base without a read says so, as each base that
 /// it has is right for one parent. So the bases that no read runs through do not count then, and the
 /// other is taken where it has half as many unexplained places or fewer. What it has filled in as called
-/// counts among those bases, which would keep the pair for that alone.
+/// counts among those bases, which would keep the pair for that alone. One that is all filled in is the
+/// call as it was, which is not taken for this: that it has more reads is no reason to drop an assembly.
 PairChoice choose_pair(const PairFit& other, const PairFit& pair);
 
 /// Return whether `choose_pair` takes `other`.

@@ -694,6 +694,12 @@ TEST_CASE("A pair that leaves reads over is not kept for the bases of another th
     REQUIRE(by(pair(150, 100'000, 1'000, 1'000), twice) == "other: fewer-reads");
     // Whatever the reads' score, which is less for one that has bases no read runs through.
     REQUIRE(by(pair(150, 100'000, 800, 1'000), twice) == "other: fewer-reads");
+    // Not where nothing of the other is assembled: it is what was called, and no read says it is better.
+    PairFit called = pair(150, 100'000, 1'000, 1'000);
+    called.assembled = false;
+    REQUIRE(by(called, twice) == "pair: bases");
+    called.score = 2'000;
+    REQUIRE(by(called, twice) == "other: score");
     // Not for a few reads, nor where the other has more than half as many places.
     REQUIRE(by(pair(150, 100'000, 1'000, 920), twice) == "pair: bases");
     REQUIRE(by(pair(300, 100'000, 1'000, 1'000), twice) == "pair: bases+not-half");

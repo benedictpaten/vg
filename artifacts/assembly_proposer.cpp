@@ -5602,6 +5602,9 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                                                                                   run_tasks, about, report);
                     if (reads.size() == 2) {
                         PairFit other = fit_of({reads[0], reads[1]});
+                        other.assembled = std::ranges::any_of(others, [](const optional<ScaffoldedAllele>& allele) {
+                            return allele && allele->contig_bases > 0;
+                        });
                         for (int strand = 0; strand < 2; ++strand) {
                             other.unspanned += others[strand] && others[strand]->contig_bases > 0
                                                    ? others[strand]->fill_bases

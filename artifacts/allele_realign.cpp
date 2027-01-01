@@ -403,7 +403,7 @@ PairChoice choose_pair(const PairFit& other, const PairFit& pair) {
         return {true, "score"};
     }
     const bool half_places = pair.unexplained > MOST_UNEXPLAINED && 2 * other.unexplained <= pair.unexplained;
-    if ((double)pair.placed < (1.0 - PLACED_MARGIN) * (double)other.placed && half_places) {
+    if (other.assembled && (double)pair.placed < (1.0 - PLACED_MARGIN) * (double)other.placed && half_places) {
         return {true, "fewer-reads"};
     }
     PairChoice choice;
