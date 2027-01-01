@@ -3943,6 +3943,8 @@ struct AssemblyProposer::Scaffolding {
     /// Where traced, what was counted of it and which of the marks is its own, to take back where
     /// its alleles are not used.
     bool one_path = false;
+    /// Whether there are paths only with joins that reads leave open (`PathCheck::unopposed`).
+    bool unopposed = false;
     double unused = 0;
     RunLengthCounts run_lengths;
     optional<size_t> mark;
@@ -4238,7 +4240,7 @@ unique_ptr<AssemblyProposer::Span> AssemblyProposer::grow(
         PathCheck check{.scaffolded = [&]() {
             return scaffold(parts, selected, contigs, grown->label, grown->run.members, grown->windows)
                 .result.alleles;
-        }};
+        }, .unopposed = done.unopposed};
         if (const optional<SpanRefusal> refused = file_run(parts, unit, *grown, result, proposed,
                                                            build, counts, report, run_tasks, nullptr,
                                                            done.traced ? &check : nullptr)) {
@@ -5069,10 +5071,12 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
             paths.declined = "not_aligned";
         }
     }
+    bool unopposed = false;
     if (!with_open.empty()) {
         if (const optional<size_t> best = best_with_open(parts, selected, members, windows, chosen, with_open, run_tasks,
                                                          "[vg call] assembly unit " + unit.name + " site " + label,
                                                          report)) {
+            unopposed = !paths.declined.empty();
             chosen = std::move(*with_open[*best]);
         }
     }
@@ -5162,6 +5166,7 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
         }
     }
     traced.one_path = paths.one_path;
+    traced.unopposed = unopposed;
     traced.unused = paths.unused;
     traced.run_lengths = lengths;
     if (counts.unused.size() > marks) {
@@ -5293,7 +5298,7 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
             PathCheck check{.scaffolded = [&]() {
                 return scaffolded(contigs, span.label, span.run.members, crossed, span.windows)
                     .result.alleles;
-            }};
+            }, .unopposed = across->unopposed};
             why = grown ? nullopt
                         : file_run(parts, unit, span, across->result, proposed, build, counts,
                                    report, run_tasks, &refused,
@@ -5362,7 +5367,7 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
         PathCheck check{.scaffolded = [&]() {
             return scaffolded(site_contigs[k], done[k].label, done[k].members, {},
                               unit.windows[k]).result.alleles;
-        }};
+        }, .unopposed = done[k].unopposed};
         vector<AlleleProposal> proposals = propose_strands(
             parts, unit.name, site.id, site.record_key, {&site},
             parts.sites->get_site_start(site.net), parts.sites->get_site_end(site.net),
@@ -5498,6 +5503,11 @@ optional<size_t> AssemblyProposer::best_with_open(const Parts& parts, const Sele
         PairFit fit;
         double cost = 0;
     };
+    report << about << ": of the paths with " << with.size() << " sets of joins that reads leave open, ";
+    if (!without.paths.declined.empty() && without.paths.declined != "nopath") {
+        report << "none are taken, as without them they are " << without.paths.declined << endl;
+        return nullopt;
+    }
     vector<Pair> pairs;
     for (size_t i = 0; i <= with.size(); ++i) {
         const FoundPaths* found = i == 0 ? &without : with[i - 1] ? &*with[i - 1] : nullptr;
@@ -5515,7 +5525,6 @@ optional<size_t> AssemblyProposer::best_with_open(const Parts& parts, const Sele
     auto name = [](const Pair& pair) {
         return pair.of ? "with open joins " + std::to_string(*pair.of + 1) : string("without them");
     };
-    report << about << ": of the paths with " << with.size() << " sets of joins that reads leave open, ";
     if (pairs.empty() || (pairs.size() == 1 && !pairs[0].of)) {
         report << "none are taken, as there are none" << endl;
         return nullopt;
@@ -5750,6 +5759,8 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                 by_paths[proposal.strand] = proposal.realigned;
             }
             bool aligned = true;
+            // Whether the paths' alleles were compared with the scaffolder's, as they have to be if `unopposed`.
+            bool compared = check == nullptr || !check->unopposed;
             string why_ended;
             for (int strand = 0; strand < 2 && aligned; ++strand) {
                 if (!by_paths[strand] && both[strand]) {
@@ -5804,7 +5815,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                      << " places in " << UNEXPLAINED_WINDOW << " bases, " << fit.unspanned
                      << " bases no read runs through or filled in, " << breaks->breaks.size()
                      << " places no read links across, " << fit.placed << " reads placed";
-                if (fit.flawed() && check != nullptr) {
+                if (check != nullptr && (fit.flawed() || check->unopposed)) {
                     timed.next("unit " + unit_name + ": the scaffolder's alleles");
                     const array<optional<ScaffoldedAllele>, 2> others = check->scaffolded();
                     vector<pair<int, string>> alleles;
@@ -5827,6 +5838,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                         }
                         const PairChoice choice = choose_pair(other, fit);
                         check->worse = choice.other;
+                        compared = true;
                         line << "; score " << fit.score << " against the scaffolder's " << other.score
                              << ", which has " << other.unexplained << " places and "
                              << other.unspanned << " bases and " << other.placed << " reads placed, so "
@@ -5837,6 +5849,11 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                 if (!breaks->breaks.empty()) {
                     why_ended = ended_text(*breaks, are_paths ? optional<size_t>(joins.shared.size()) : nullopt, fit);
                 }
+            }
+            if (!compared) {
+                check->worse = true;
+                report << about << ": there are paths only with joins that reads leave open, and they could not be"
+                       << " compared with the scaffolder's alleles, so they are left to those" << endl;
             }
             if (check != nullptr && check->worse) {
                 proposals.clear();

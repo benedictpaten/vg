@@ -1128,6 +1128,9 @@ private:
     struct PathCheck {
         /// Return the scaffolder's alleles.
         function<array<optional<ScaffoldedAllele>, 2>()> scaffolded;
+        /// Whether the paths are there only with joins that reads leave open (`best_with_open`). Then the
+        /// scaffolder's alleles are made whatever the reads say of the paths', as it is between these two.
+        bool unopposed = false;
         /// Whether the paths' alleles are worse.
         bool worse = false;
     };
@@ -1285,8 +1288,10 @@ private:
     /// Return which of `with`, the paths of a unit with each set of the joins that reads leave open
     /// (`TailGraphs::with_open`), to take in place of those `without` them, if any, for the site or run of the
     /// top-level sites `members` with `windows`, and report why, after `about`. One is taken only where the reads,
-    /// aligned to each pair of alleles, say that it is better than that without them, if there is one, and
-    /// than each other that is (`choose_pair`), or that it is as good and its paths cost less.
+    /// aligned to each pair of alleles, say that it is better than that without them, and
+    /// than each other that is (`choose_pair`), or that it is as good and its paths cost less. Where there is
+    /// no path without them (`nopath`) there is none for it to be better than, and the caller has to compare it
+    /// with the scaffolder's. Where `without` is declined for anything else, none is taken.
     optional<size_t> best_with_open(const Parts& parts, const Selected& selected, const vector<size_t>& members,
                                     const array<optional<Window>, 2>& windows, const FoundPaths& without,
                                     const vector<optional<FoundPaths>>& with, const RealignRunner& run_tasks,
