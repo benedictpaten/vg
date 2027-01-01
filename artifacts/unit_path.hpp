@@ -90,15 +90,27 @@ struct PathHit {
     size_t differences = 0;
     /// Where on the query each of them is, in order.
     vector<size_t> differences_at;
-    /// Where on the query each insertion or deletion of them is, in order, and how many bases it has.
-    vector<pair<size_t, size_t>> gaps;
+    /// An insertion or deletion of them: where on the query it is, how many bases it has, and whether the
+    /// query has them, from there on, and the target does not.
+    struct Gap {
+        size_t at = 0;
+        size_t bases = 0;
+        bool on_query = false;
+    };
+    /// These in order.
+    vector<Gap> gaps;
 
     /// How many differences there are from `from` to before `to` on the query, where each `FLANK_LIKE` bases
     /// that one of the two has and the other lacks are one more.
     size_t charged(size_t from, size_t to) const;
 
+    /// How many bases of the query from `from` to before `to` the target has too, less `FLANK_LIKE` for each
+    /// difference there, as `charged` counts them, or 0 where that is less.
+    size_t like(size_t from, size_t to) const;
+
     /// The stretch of the query, from its first base to one past its last, that is like the target: the
-    /// one with the most bases less `FLANK_LIKE` for each difference in it, as `charged` counts them.
+    /// one with the most bases less `FLANK_LIKE` for each difference in it, as `charged` counts them. Bases that
+    /// the target does not have are not like it.
     pair<size_t, size_t> alike() const;
 };
 

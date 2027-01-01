@@ -101,13 +101,24 @@ TEST_CASE("The stretch of a sequence that is like another has few differences fo
     REQUIRE(hit.alike() == pair<size_t, size_t>(4'951, 20'900));
 
     // Bases that one of the two lacks are as many differences as would have cost as much.
-    PathHit gapped{.query_from = 1'000, .query_to = 21'000, .differences_at = {14'000}, .gaps = {{14'000, 300}}};
+    PathHit gapped{.query_from = 1'000, .query_to = 21'000, .differences_at = {14'000}, .gaps = {{.at = 14'000, .bases = 300}}};
     REQUIRE(gapped.charged(1'000, 21'000) == 1);
     REQUIRE(gapped.alike() == pair<size_t, size_t>(1'000, 21'000));
-    gapped.gaps[0].second = 8'000;
+    gapped.gaps[0].bases = 8'000;
     REQUIRE(gapped.charged(1'000, 21'000) == 17);
     REQUIRE((gapped.charged(1'000, 14'000) == 0 && gapped.charged(14'001, 21'000) == 0));
     REQUIRE(gapped.alike() == pair<size_t, size_t>(1'000, 14'000));
+    // Those that the query has are not like the target, and the stretch does not start among them.
+    PathHit inserted{.query_from = 1'000, .query_to = 31'000, .differences_at = {11'000},
+                     .gaps = {{.at = 11'000, .bases = 12'000, .on_query = true}}};
+    REQUIRE(inserted.charged(1'000, 31'000) == 25);
+    REQUIRE((inserted.like(1'000, 31'000) == 30'000 - 12'000 - 12'500 && inserted.like(1'000, 11'000) == 10'000));
+    REQUIRE(inserted.alike() == pair<size_t, size_t>(1'000, 11'000));
+    inserted.query_from = 5'000;
+    REQUIRE(inserted.alike() == pair<size_t, size_t>(23'000, 31'000));
+    // One of few bases is gone past.
+    inserted.gaps[0].bases = 300;
+    REQUIRE(inserted.alike() == pair<size_t, size_t>(5'000, 31'000));
 }
 
 TEST_CASE("A flank is not placed on a copy of the end of it where the unitig has all of it elsewhere",

@@ -1746,7 +1746,7 @@ TEST_CASE("A unit grows to where its assembly has what is called next to it", "[
                     && hit.query_from <= hits.back().query_to + 20 && hit.target_from > hits.back().target_to) {
                     PathHit& last = hits.back();
                     last.differences_at.push_back(hit.query_from);
-                    last.gaps.emplace_back(hit.query_from, hit.target_from - last.target_to);
+                    last.gaps.push_back({.at = hit.query_from, .bases = hit.target_from - last.target_to});
                     last.differences = last.differences_at.size();
                     last.query_to = hit.query_to;
                     last.target_to = hit.target_to;

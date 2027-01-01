@@ -4638,7 +4638,7 @@ static array<array<optional<size_t>, 2>, 2> flanks_unlike(const vector<NamedBase
             continue;
         }
         const int side = hit.query[0] - '0', strand = hit.query[1] - '0';
-        const size_t alike = to - from - std::min(to - from, FLANK_LIKE * hit.charged(from, to));
+        const size_t alike = hit.like(from, to);
         const size_t beyond = side == 0 ? hit.query_length - to : from;
         const size_t out = beyond <= options.end_slack ? 0 : beyond;
         if (alike > most[side][strand] || (alike == most[side][strand] && out < unlike[side][strand].value_or(out))) {

@@ -72,17 +72,26 @@ vector<pair<size_t, uint64_t>> sampled_kmers(const string& bases) {
 size_t PathHit::charged(size_t from, size_t to) const {
     auto within = [&](size_t at) { return at >= from && at < to; };
     size_t all = std::ranges::count_if(differences_at, within);
-    for (const auto& [at, bases] : gaps) {
+    for (const auto& [at, bases, _] : gaps) {
         all += within(at) ? bases / FLANK_LIKE : 0;
     }
     return all;
+}
+
+size_t PathHit::like(size_t from, size_t to) const {
+    size_t shared = to - from;
+    for (const Gap& gap : gaps) {
+        shared -= gap.on_query && gap.at >= from && gap.at < to ? std::min(gap.bases, to - gap.at) : 0;
+    }
+    return shared - std::min(shared, FLANK_LIKE * charged(from, to));
 }
 
 pair<size_t, size_t> PathHit::alike() const {
     pair<size_t, size_t> best(query_from, query_from);
     int64_t most = -1, now = 0;
     size_t start = query_from, at = query_from, gap = 0;
-    // Up to each difference, and then on from it unless it costs all that is before it.
+    // Up to each difference, and then on from it, past the bases that the target lacks there, unless it costs
+    // all that is before it.
     for (size_t i = 0; i <= differences_at.size(); ++i) {
         const size_t next = i < differences_at.size() ? differences_at[i] : query_to;
         now += (int64_t)(next - at);
@@ -92,12 +101,18 @@ pair<size_t, size_t> PathHit::alike() const {
             best = {start, next};
         }
         now -= (int64_t)FLANK_LIKE;
-        if (gap < gaps.size() && i < differences_at.size() && gaps[gap].first == next) {
-            now -= (int64_t)(gaps[gap++].second / FLANK_LIKE * FLANK_LIKE);
+        size_t past = std::min(next + 1, query_to);
+        if (gap < gaps.size() && i < differences_at.size() && gaps[gap].at == next) {
+            now -= (int64_t)(gaps[gap].bases / FLANK_LIKE * FLANK_LIKE);
+            if (gaps[gap].on_query) {
+                at = std::min(next + gaps[gap].bases, query_to);
+                past = at;
+            }
+            ++gap;
         }
         if (now < 0) {
             now = 0;
-            start = std::min(next + 1, query_to);
+            start = past;
             at = start;
         }
     }
@@ -156,7 +171,7 @@ static PathAligner minimap2_with(const string& directory, int threads, const vec
                         }
                     } else if ((c == 'I' || c == 'D') && length >= 5) {
                         hit.differences_at.push_back(at);
-                        hit.gaps.emplace_back(at, length);
+                        hit.gaps.push_back({.at = at, .bases = length, .on_query = c == 'I'});
                     }
                     at += c == 'D' ? 0 : length;
                     length = 0;
@@ -786,7 +801,7 @@ static vector<double> flank_costs(const vector<PathHit>& hits, int side, size_t 
             }
         }
         costs[order[i]] = (double)hit.differences + least;
-        for (const auto& [at, bases] : hit.gaps) {
+        for (const auto& [at, bases, _] : hit.gaps) {
             costs[order[i]] += (double)(bases / FLANK_LIKE);
         }
     }
