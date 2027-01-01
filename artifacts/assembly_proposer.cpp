@@ -757,15 +757,17 @@ static string overlap_lines(const vector<UnlinkedOverlap>& unlinked, const strin
 }
 
 /// Return `graph` without the tails of its unitigs that keep two from being joined (`without_tails`), with
-/// what was looked at, and the time it took by the clock, written to `report`, each line after `about`. It is
-/// `graph` as it is where that fails.
-static UnitigGraph tails_left_off(const UnitigGraph& graph, const PathAligner& align, const string& directory,
+/// what was looked at, and the time it took by the clock, written to `report`, each line after `about`. Return
+/// nothing where that fails.
+static optional<UnitigGraph> tails_left_off(const UnitigGraph& graph, const PathAligner& align, const string& directory,
                                   const UnitPathOptions& how, bool hifi, const string& about, ostream& report) {
     const auto start = std::chrono::steady_clock::now();
-    WithoutTails found{.graph = graph};
+    optional<UnitigGraph> without;
     try {
-        found = without_tails(graph, align, minimap2_read_aligner(directory, omp_get_max_threads(), hifi), how);
+        WithoutTails found = without_tails(graph, align, minimap2_read_aligner(directory, omp_get_max_threads(), hifi),
+                                           how);
         report << tail_lines(found, about);
+        without = std::move(found.graph);
     } catch (const std::exception& error) {
         report << about << ": its tails are not looked at: " << reason_of(error) << endl;
     }
@@ -775,7 +777,7 @@ static UnitigGraph tails_left_off(const UnitigGraph& graph, const PathAligner& a
              << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() << " s" << endl;
         report << line.str();
     }
-    return std::move(found.graph);
+    return without;
 }
 
 /// Return the contigs of the contig GFA `file`, each its name there and its bases, in the order of
@@ -4816,7 +4818,7 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
     const UnitPathOptions how = path_options(options, assemblies.front().directory);
     UnitigGraph graph = assembled.unitigs;
     if (together.size() > 1) {
-        graph = pool.front()->trimmed->with(assembled.unitigs.share, [&]() {
+        graph = pool.front()->trimmed->of(assembled.unitigs, [&]() {
             return tails_left_off(assembled.unitigs, align, pool.front()->directory, how, options.hifi,
                                   "[vg call] assembly: pool of " + together.front().unit->name, report);
         });
@@ -4992,7 +4994,7 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
         try {
             const UnitPathOptions how = path_options(options, unit.assemblies.front().directory);
             const UnitigGraph& assembled = unit.assemblies.front().result.unitigs;
-            const UnitigGraph graph = unit.trimmed->with(assembled.share, [&]() {
+            const UnitigGraph graph = unit.trimmed->of(assembled, [&]() {
                 return tails_left_off(assembled, align, unit.directory, how, options.hifi,
                                       "[vg call] assembly unit " + unit.name, report);
             });

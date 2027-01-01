@@ -118,13 +118,14 @@ string tail_lines(const WithoutTails& found, const string& about);
 /// through it.
 class TrimmedGraph {
 public:
-    /// Return what `make` returned the first time, with `share` as its `UnitigGraph::share`.
-    UnitigGraph with(const vector<double>& share, const function<UnitigGraph()>& make) {
+    /// Return what `make` returned the first time that it returned anything, with the `UnitigGraph::share` of
+    /// `whole`, the graph with its tails. Where it returns nothing, as it failed, return `whole`.
+    UnitigGraph of(const UnitigGraph& whole, const function<optional<UnitigGraph>()>& make) {
         if (!made) {
             made = make();
         }
-        UnitigGraph graph = *made;
-        graph.share = share;
+        UnitigGraph graph = made ? *made : whole;
+        graph.share = whole.share;
         return graph;
     }
 

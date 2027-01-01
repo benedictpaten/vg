@@ -1393,15 +1393,19 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         REQUIRE((times > 4 && most <= 100'000));
         REQUIRE(tail_lines(few, "unit") == tail_lines(all, "unit"));
         REQUIRE((few.overlaps[0].taken() && few.graph.unitigs == all.graph.unitigs));
+        // The first that looks fails, and has the graph as it is. The next looks again, and the others do not.
         TrimmedGraph trimmed;
+        UnitigGraph whole = graph_of(false, false);
         size_t made = 0;
-        const auto make = [&]() {
-            ++made;
-            return all.graph;
-        };
-        REQUIRE(trimmed.with({1.0, 0.5, 0.0}, make).share == vector<double>{1.0, 0.5, 0.0});
-        const UnitigGraph again = trimmed.with({0.0, 1.0, 1.0}, make);
-        REQUIRE((made == 1 && again.share == vector<double>{0.0, 1.0, 1.0} && again.unitigs == all.graph.unitigs));
+        const auto make = [&]() { return ++made == 1 ? optional<UnitigGraph>() : optional<UnitigGraph>(all.graph); };
+        whole.share = {1.0, 0.5, 0.0};
+        UnitigGraph one = trimmed.of(whole, make);
+        REQUIRE((made == 1 && one.unitigs == whole.unitigs && one.share == whole.share));
+        one = trimmed.of(whole, make);
+        REQUIRE((made == 2 && one.unitigs == all.graph.unitigs && one.share == whole.share));
+        whole.share = {0.0, 1.0, 1.0};
+        one = trimmed.of(whole, make);
+        REQUIRE((made == 2 && one.unitigs == all.graph.unitigs && one.share == whole.share));
     }
     SECTION("Nothing is looked at without reads, or without what the layout says") {
         const ReadSource reads = reads_of({1'000, 3'000}, false);
