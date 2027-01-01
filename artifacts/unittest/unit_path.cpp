@@ -1306,13 +1306,44 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         REQUIRE((found.looked_at == 1 && found.tails == 0 && found.overlaps.empty()));
         REQUIRE(as_it_was(found));
     }
-    SECTION("The reads are not looked at where the end overlaps nothing without a tail, or something with it") {
+    SECTION("A tail that is like the inside of another unitig is one, and an overlap that it is a part of is not") {
+        // The chimeric read goes on for 30,000 bases that are of the inside of an unrelated unitig, either way
+        // round. Were 30,000 before them of it too, they would be no tail.
+        const string other = sequences.make(90'000), piece = other.substr(40'000, 30'000);
+        for (const bool reversed : {false, true}) {
+            const string tail = reversed ? reverse_complement(piece) : piece;
+            UnitigGraph graph = graph_of(false, false);
+            graph.unitigs[0].second = strands[0].substr(0, 72'000) + tail;
+            graph.lone[0][1] = 31'000;
+            graph.unitigs.emplace_back("other", other);
+            graph.reads.push_back(20);
+            graph.lone.push_back({0, 0});
+            const ReadSource reads = [&](const function<void(const string&)>& visit) {
+                visit(graph.unitigs[0].second.substr(65'000));
+                reads_of({1'000, 3'000}, false)([&, at = 0](const string& read) mutable {
+                    if (at++ > 0) {
+                        visit(read);
+                    }
+                });
+            };
+            WithoutTails found = without(graph, reads);
+            INFO(tail_lines(found, "unit"));
+            REQUIRE((found.near == 1 && found.tails == 1 && found.overlaps.size() == 1));
+            REQUIRE((found.overlaps[0].to == "y+" && found.overlaps[0].taken()));
+            REQUIRE(found.graph.unitigs[0].second.size() <= 72'020);
+            graph.unitigs[3].second = other.substr(0, 20'000) + graph.unitigs[0].second.substr(42'000) + other.substr(70'000);
+            found = without(graph, reads);
+            INFO(tail_lines(found, "unit"));
+            REQUIRE((found.tails == 0 && found.overlaps.empty() && found.graph.unitigs == graph.unitigs));
+        }
+    }
+    SECTION("The reads are not looked at where the end overlaps nothing without a tail, or something with any") {
         size_t looked = 0;
         const ReadSource reads = [&](const function<void(const string&)>&) { ++looked; };
         UnitigGraph nothing = graph_of(false, false);
         nothing.unitigs[1].second = nothing.unitigs[2].second = sequences.make(60'000);
         UnitigGraph something = graph_of(false, false);
-        something.unitigs[1].second = x.substr(62'000) + sequences.make(40'000);
+        something.unitigs[1].second = x.substr(18'000) + sequences.make(40'000);
         for (const UnitigGraph& graph : {nothing, something}) {
             const WithoutTails found = without(graph, reads);
             INFO(tail_lines(found, "unit"));

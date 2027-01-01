@@ -204,7 +204,8 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
 
     // Of those, the ones that may overlap another unitig without a tail, which is found below and is shorter than
     // `BESIDE`. The layout does not bound it: its second read is laid out to an end, and can align less far.
-    // An end that overlaps another with its tail has none.
+    // An end that overlaps another with its tail has none, but a tail can be like the inside of another by itself.
+    // So each such overlap is kept, and it counts once it is known that it goes on to before the tail.
     vector<size_t> most_tail(whole.size(), 0);
     vector<NamedBases> tips;
     // How far from its start a tip without any of its tail could start.
@@ -216,22 +217,31 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
         before_tip[x] = length - std::min(options.tip, length);
         tips.emplace_back(whole[x].first, bases.substr(bases.size() - length));
     }
-    set<size_t> with_tail, without_tail;
+    set<size_t> without_tail;
+    // For each end, how far back from it the overlaps with its tail go, and whether the other starts there.
+    vector<vector<pair<size_t, bool>>> with_tail(whole.size());
+    auto overlaps_with = [&](size_t x, size_t tail) {
+        const size_t least = std::min(whole[x].second.size(), tail + options.tip);
+        return std::ranges::any_of(with_tail[x], [&](const pair<size_t, bool>& overlap) {
+            const auto& [back, starts] = overlap;
+            return back > tail + options.end_slack && (starts || back + options.end_slack >= least);
+        });
+    };
     for (const PathHit& hit : align(tips, whole)) {
         const size_t x = named.at(hit.query), y = named.at(hit.target), beyond = hit.query_length - hit.query_to;
         if (x / 2 == y / 2 || hit.target_to - hit.target_from < options.min_overlap) {
             continue;
         }
         const bool has_tip = hit.query_from <= options.end_slack + before_tip[x];
-        if (beyond <= options.end_slack && (has_tip || hit.target_from <= options.end_slack)) {
-            with_tail.insert(x);
+        if (beyond <= options.end_slack) {
+            with_tail[x].emplace_back(hit.query_length - hit.query_from, hit.target_from <= options.end_slack);
         }
         if (beyond <= options.end_slack + most_tail[x]
             && (has_tip || hit.target_from <= options.end_slack + most_tail[flip(y)])) {
             without_tail.insert(x);
         }
     }
-    std::erase_if(ends, [&](size_t x) { return with_tail.contains(x) || !without_tail.contains(x); });
+    std::erase_if(ends, [&](size_t x) { return overlaps_with(x, most_tail[x]) || !without_tail.contains(x); });
     found.near = ends.size();
     if (ends.empty()) {
         return found;
@@ -288,7 +298,7 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
             for (const auto& [_, overlap] : links[flip(x)]) {
                 held = std::max(held, overlap);
             }
-            if (reach > start && size - reach > MOST_TAIL && reach > held) {
+            if (reach > start && size - reach > MOST_TAIL && reach > held && !overlaps_with(x, size - reach)) {
                 tail[x] = size - reach;
             }
         }
