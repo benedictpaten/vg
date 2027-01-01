@@ -448,6 +448,14 @@ PairChoice fits_better(const PairFit& other, const PairFit& pair) {
     return {!gains.empty(), gains.empty() ? "alike" : gains};
 }
 
+PairChoice choose_unopposed(const PairFit& open, const PairFit& scaffolded) {
+    PairChoice choice = fits_better(open, scaffolded);
+    if (choice.by == "alike" && open.unspanned < scaffolded.unspanned) {
+        return {true, "alike, with fewer bases filled in"};
+    }
+    return choice;
+}
+
 double reads_more(const PairFit& fit, const PairFit& other) {
     return fit.placed == 0 || fit.score <= 0 ? 0.0 : (double)(fit.score - other.score) / ((double)fit.score / (double)fit.placed);
 }

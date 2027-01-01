@@ -206,6 +206,11 @@ PairChoice choose_pair(const PairFit& other, const PairFit& pair);
 /// what stands against it, or `alike`.
 PairChoice fits_better(const PairFit& other, const PairFit& pair);
 
+/// Return whether to take `open`, a pair that is there only with joins that reads leave open, and not the `scaffolded`
+/// one: where it fits the reads better (`fits_better`), or where they find the two alike and less of it is filled in or
+/// has no read that runs through it. What is assembled goes before what is kept from the call before.
+PairChoice choose_unopposed(const PairFit& open, const PairFit& scaffolded);
+
 /// Which of the pairs of alleles with joins that reads do not go across is taken, and what decided it.
 struct OpenChoice {
     /// Its place among those given, or nothing where the pair without the joins stays.

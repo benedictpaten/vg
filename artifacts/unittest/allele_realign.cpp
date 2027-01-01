@@ -696,6 +696,14 @@ TEST_CASE("A pair fits better only where it is better in something that reads sa
     REQUIRE(by(pair(1, 1'000, 49'999, 500), without) == "not: score");
     REQUIRE(by(pair(1, 999, 53'000, 500), without) == "not: placed");
     REQUIRE(by(pair(41, 1'100, 49'000, 500), without) == "not: places+score");
+    // A pair with open joins alone is taken over a scaffolded one that fits as well only if less of it is filled in.
+    REQUIRE((choose_unopposed(pair(40, 1'000, 50'000, 499), without).other
+             && choose_unopposed(pair(40, 1'000, 50'000, 499), without).by == "alike, with fewer bases filled in"));
+    REQUIRE((!choose_unopposed(without, without).other && choose_unopposed(without, without).by == "alike"));
+    REQUIRE(!choose_unopposed(pair(40, 1'000, 50'000, 501), without).other);
+    REQUIRE(!choose_unopposed(pair(40, 1'000, 49'999, 0), without).other);
+    REQUIRE(!choose_unopposed(pair(39, 1'000, 49'999, 0), without).other);
+    REQUIRE(choose_unopposed(pair(39, 1'000, 50'000, 500), without).other);
     // Nor is it better for what is left out of it, or with more that is filled in.
     REQUIRE(by(pair(40, 1'000, 50'000, 0), without) == "not: alike");
     REQUIRE(better_pair(pair(40, 1'000, 49'000, 0), without));

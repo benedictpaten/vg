@@ -1676,9 +1676,9 @@ done
 EOF
   chmod +x tail.bin/hifiasm
   PATH=$PWD/tail.bin:$PATH pool_call > pool.near.vcf 2> pool.near.err
-  is "$(grep -c ': tail overlap .*: open$' pool.near.err) $(grep -c 'joins that reads leave open, all are the same, and there are none without them, so they are taken' pool.near.err) $(grep -c "against the scaffolder's .*, so left to it, by alike" pool.near.err) $(grep -v '^#' pool.vcf | cut -f 1-7,9- | cksum)" \
-     "4 2 2 $(grep -v '^#' pool.near.vcf | cut -f 1-7,9- | cksum)" \
-     "and joins unitigs past a tail where no read goes across if there are no paths otherwise, which are left to the scaffolder's same alleles"
+  is "$(grep -c ': tail overlap .*: open$' pool.near.err) $(grep -c 'joins that reads leave open, all are the same, and there are none without them, so they are taken' pool.near.err) $(grep -c "against the scaffolder's .*, so taken, by alike, with fewer bases filled in" pool.near.err) $(cksum < pool.vcf)" \
+     "4 2 2 $(cksum < pool.near.vcf)" \
+     "and joins unitigs past a tail where no read goes across if there are no paths otherwise, which gives the same alleles again"
   # An aligner that fails the first three times, so that the units of the pool are each traced alone.
   cat > pool.bin/minimap2 <<EOF
 #!/bin/sh

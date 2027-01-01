@@ -5914,8 +5914,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                                                    ? others[strand]->fill_bases
                                                    : alleles[strand].second.size();
                         }
-                        // Where the paths are there only with joins that reads leave open, they have to be the better.
-                        PairChoice choice = check->unopposed ? fits_better(fit, other) : choose_pair(other, fit);
+                        PairChoice choice = check->unopposed ? choose_unopposed(fit, other) : choose_pair(other, fit);
                         check->worse = choice.other != check->unopposed;
                         compared = true;
                         line << "; score " << fit.score << " against the scaffolder's " << other.score

@@ -1129,8 +1129,8 @@ private:
         /// Return the scaffolder's alleles.
         function<array<optional<ScaffoldedAllele>, 2>()> scaffolded;
         /// Whether the paths are there only with joins that reads leave open (`best_with_open`). Then the
-        /// scaffolder's alleles are made whatever the reads say of the paths', and these are the worse unless the
-        /// reads fit them better (`fits_better`).
+        /// scaffolder's alleles are made whatever the reads say of the paths', and these are the worse unless
+        /// `choose_unopposed` takes them.
         bool unopposed = false;
         /// Whether the paths' alleles are worse.
         bool worse = false;
