@@ -202,14 +202,19 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
         return found;
     }
 
-    // Of those, the ones that may overlap another unitig without a tail, which is no longer than what the
-    // layout has one read alone at. An end that overlaps another with its tail has none.
-    vector<size_t> lone(whole.size(), 0);
+    // Of those, the ones that may overlap another unitig without a tail, which is found below and is shorter than
+    // `BESIDE`. The layout does not bound it: its second read is laid out to an end, and can align less far.
+    // An end that overlaps another with its tail has none.
+    vector<size_t> most_tail(whole.size(), 0);
     vector<NamedBases> tips;
+    // How far from its start a tip without any of its tail could start.
+    vector<size_t> before_tip(whole.size(), 0);
     for (const size_t x : ends) {
-        lone[x] = graph.lone[x / 2][x % 2 == 0 ? 1 : 0];
+        most_tail[x] = BESIDE;
         const string& bases = whole[x].second;
-        tips.emplace_back(whole[x].first, bases.substr(bases.size() - std::min(options.tip + lone[x], bases.size())));
+        const size_t length = std::min(options.tip + BESIDE, bases.size());
+        before_tip[x] = length - std::min(options.tip, length);
+        tips.emplace_back(whole[x].first, bases.substr(bases.size() - length));
     }
     set<size_t> with_tail, without_tail;
     for (const PathHit& hit : align(tips, whole)) {
@@ -217,11 +222,12 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
         if (x / 2 == y / 2 || hit.target_to - hit.target_from < options.min_overlap) {
             continue;
         }
-        if (beyond <= options.end_slack && std::min(hit.query_from, hit.target_from) <= options.end_slack) {
+        const bool has_tip = hit.query_from <= options.end_slack + before_tip[x];
+        if (beyond <= options.end_slack && (has_tip || hit.target_from <= options.end_slack)) {
             with_tail.insert(x);
         }
-        if (beyond <= options.end_slack + lone[x]
-            && (hit.query_from <= options.end_slack || hit.target_from <= options.end_slack + lone[flip(y)])) {
+        if (beyond <= options.end_slack + most_tail[x]
+            && (has_tip || hit.target_from <= options.end_slack + most_tail[flip(y)])) {
             without_tail.insert(x);
         }
     }

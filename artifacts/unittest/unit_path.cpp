@@ -1271,6 +1271,22 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         REQUIRE(found.overlaps[0].across[0] < TAIL_READS);
         REQUIRE(as_it_was(found));
     }
+    SECTION("An end is looked at where the tail is longer than the layout says, or the overlap longer than a tip") {
+        // The layout has the second read to 2,000 bases from the end, and it aligns to 8,000 from it.
+        UnitigGraph graph = graph_of(false, false);
+        graph.lone[0][1] = 2'000;
+        WithoutTails found = without(graph, reads_of({1'000, 3'000}, false));
+        INFO(tail_lines(found, "unit"));
+        REQUIRE((found.near == 1 && found.tails == 1 && found.overlaps.size() == 1 && found.overlaps[0].taken()));
+        // `y` overlaps it from 27,000 on, and lacks 3 bases that are there at 50,000. The tip without the tail,
+        // from 52,000 on, is like it, and that with what the layout has one read at, from 48,000 on, is not.
+        graph.lone[0][1] = 12'000;
+        graph.links.clear();
+        graph.unitigs[1].second = before.substr(27'000, 23'000) + before.substr(50'003) + y;
+        found = without(graph, reads_of({1'000, 3'000}, false));
+        INFO(tail_lines(found, "unit"));
+        REQUIRE((found.near == 1 && found.tails == 1 && found.overlaps.size() == 1));
+    }
     SECTION("An end that a second read holds has no tail") {
         const WithoutTails found = without(graph_of(false, false), reads_of({1'000, 3'000}, true));
         REQUIRE((found.looked_at == 1 && found.tails == 0 && found.overlaps.empty()));
@@ -1280,7 +1296,7 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         size_t looked = 0;
         const ReadSource reads = [&](const function<void(const string&)>&) { ++looked; };
         UnitigGraph nothing = graph_of(false, false);
-        nothing.unitigs[1].second = sequences.make(60'000);
+        nothing.unitigs[1].second = nothing.unitigs[2].second = sequences.make(60'000);
         UnitigGraph something = graph_of(false, false);
         something.unitigs[1].second = x.substr(62'000) + sequences.make(40'000);
         for (const UnitigGraph& graph : {nothing, something}) {
