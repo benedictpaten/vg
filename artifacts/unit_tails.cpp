@@ -138,7 +138,8 @@ void add_windows(const Joined& joined, vector<string>& windows) {
 
 bool TailOverlap::taken() const {
     return clear() && across[0] >= TAIL_READS && across[1] >= TAIL_READS
-           && std::ranges::all_of(rivals, [](const Rival& rival) { return rival.join >= TAIL_READS; });
+           && (rivals.empty() ? reads.vouched()
+                              : std::ranges::all_of(rivals, [](const Rival& rival) { return rival.join >= TAIL_READS; }));
 }
 
 WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, const PathAligner& align_reads,
@@ -427,6 +428,20 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
     if (ways.empty()) {
         return found;
     }
+    // Each unitig's own reads are at either end of an overlap of two copies of a repeat. Where no link is there
+    // to compare it with, reads have to go across all of it, as for two ends that have no tails.
+    vector<EndOverlap> asked;
+    vector<size_t> asked_of;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        if (found.overlaps[i].clear() && found.overlaps[i].rivals.empty()) {
+            asked.push_back({candidates[i].from, candidates[i].to, candidates[i].bases});
+            asked_of.push_back(i);
+        }
+    }
+    const vector<OverlapReads> said = reads_across(cut, asked, options.joining_reads);
+    for (size_t k = 0; k < asked.size(); ++k) {
+        found.overlaps[asked_of[k]].reads = said[k];
+    }
     const size_t joined_ways = ways.size();
     ways.insert(ways.end(), graph.unitigs.begin(), graph.unitigs.end());
     const optional<vector<string>> reads = reads_sharing(windows, options.joining_reads, SHARED, MOST_READS);
@@ -535,7 +550,12 @@ string tail_lines(const WithoutTails& found, const string& about) {
         for (const TailOverlap::Rival& rival : overlap.rivals) {
             lines << ' ' << rival.from << ' ' << rival.to << ' ' << rival.bases << ": " << rival.join << ' ' << rival.link << ',';
         }
-        lines << (overlap.rivals.empty() ? " none" : "") << ": " << (overlap.taken() ? "taken" : !overlap.clear() ? "left, ambiguous" : "left") << endl;
+        if (overlap.clear() && overlap.rivals.empty()) {
+            lines << " none, reads across all of it " << overlap.reads.across << ", by another way "
+                  << overlap.reads.other_after << " after and " << overlap.reads.other_before << " before"
+                  << (overlap.reads.tested ? "" : ", untested");
+        }
+        lines << ": " << (overlap.taken() ? "taken" : !overlap.clear() ? "left, ambiguous" : "left") << endl;
     }
     return lines.str();
 }

@@ -1140,7 +1140,7 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         REQUIRE(right(found.graph, reads_of({2'000, 1'000}, false)));
     }
     SECTION("Nothing changes where the ends overlap by another length as well") {
-        TailOverlap overlap{.bases = 12'000, .across = {9, 9}};
+        TailOverlap overlap{.bases = 12'000, .across = {9, 9}, .rivals = {{.join = 9}}};
         REQUIRE(overlap.taken());
         overlap.other_lengths = 1;
         REQUIRE(!overlap.taken());
@@ -1208,6 +1208,35 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         REQUIRE(found.overlaps[0].rivals.size() == 1);
         REQUIRE(found.overlaps[0].rivals[0].join < TAIL_READS);
         REQUIRE(found.overlaps[0].rivals[0].link > TAIL_READS);
+        REQUIRE((found.graph.unitigs == graph.unitigs && found.graph.tail_joins.empty()));
+    }
+    SECTION("Where no link is at the other unitig, reads have to go across all of the overlap") {
+        UnitigGraph graph = graph_of(false, false);
+        graph.links.clear();
+        WithoutTails found = without(graph, reads_of({500, 500}, false));
+        INFO(tail_lines(found, "unit"));
+        REQUIRE(found.overlaps.size() == 1);
+        REQUIRE((found.overlaps[0].rivals.empty() && found.overlaps[0].reads.across >= 2));
+        REQUIRE(found.overlaps[0].taken());
+        // Two copies of a repeat, each with reads of its own beside it: what one read holds after the first is
+        // right, and the second is elsewhere.
+        const string second = sequences.make(40'000) + y;
+        graph.unitigs.pop_back();
+        graph.reads.pop_back();
+        graph.lone.pop_back();
+        const ReadSource reads = [&](const function<void(const string&)>& visit) {
+            visit(x.substr(65'000));
+            for (const string& strand : {x.substr(0, 72'000), second}) {
+                for (size_t at = 0; at + 15'000 <= strand.size(); at += 500) {
+                    visit(strand.substr(at, 15'000));
+                }
+            }
+        };
+        found = without(graph, reads);
+        INFO(tail_lines(found, "unit"));
+        REQUIRE(found.overlaps.size() == 1);
+        REQUIRE((found.overlaps[0].across[0] >= TAIL_READS && found.overlaps[0].across[1] >= TAIL_READS));
+        REQUIRE(found.overlaps[0].reads.across == 0);
         REQUIRE((found.graph.unitigs == graph.unitigs && found.graph.tail_joins.empty()));
     }
     SECTION("Nothing changes where too few reads are at an end of the overlap") {

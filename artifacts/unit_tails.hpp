@@ -57,13 +57,17 @@ struct TailOverlap {
         size_t link = 0;
     };
     vector<Rival> rivals;
+    /// Where there is none, what the reads say that go across the whole overlap, or do not.
+    OverlapReads reads;
 
     /// Whether nothing but reads can say if it is a join: it is the only overlap of the two ends, and
     /// neither has more partners than there are strands.
     bool clear() const { return other_lengths == 0 && partners <= 2; }
 
     /// Whether the overlap is a join: it is `clear`, `TAIL_READS` reads or more are at
-    /// each end of it, and as many fit it better than each rival. How many fit the rival better does not
+    /// each end of it, and as many fit it better than each rival. Where it has none, reads go across all of it,
+    /// as they have to where no tail is left off (`OverlapReads::vouched`), so there is no join where it is
+    /// longer than they are. How many fit the rival better does not
     /// count: where the strands meet in one unitig both are right, and each has about half of the reads.
     bool taken() const;
 };
