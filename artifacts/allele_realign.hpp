@@ -206,6 +206,22 @@ PairChoice choose_pair(const PairFit& other, const PairFit& pair);
 /// what stands against it, or `alike`.
 PairChoice fits_better(const PairFit& other, const PairFit& pair);
 
+/// Which of the pairs of alleles with joins that reads do not go across is taken, and what decided it.
+struct OpenChoice {
+    /// Its place among those given, or nothing where the pair without the joins stays.
+    optional<size_t> best;
+    string by;
+    /// How each was found against the pair without them (`fits_better`), where there is one.
+    vector<PairChoice> against;
+};
+
+/// Return which of `with`, what the reads say of each pair, to take in place of `without`. It has to fit better than
+/// that and than each other that does (`fits_better`): where the reads do not tell two of them apart, neither is taken.
+/// `declined` is why there is no pair without the joins, if there is none. Where that is anything but `nopath`, for
+/// no path, there may be one, and none is taken. Nor is any where one of them has no fit, as its reads could not be
+/// aligned.
+OpenChoice choose_open(const string& declined, const optional<PairFit>& without, const vector<optional<PairFit>>& with);
+
 /// Return whether `choose_pair` takes `other`.
 bool better_pair(const PairFit& other, const PairFit& pair);
 

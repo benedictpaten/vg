@@ -5536,12 +5536,12 @@ optional<size_t> AssemblyProposer::best_with_open(const Parts& parts, const Sele
         optional<size_t> of;
         array<ScaffoldedAllele, 2> alleles;
         array<string, 2> bases;
-        PairFit fit;
         double cost = 0;
     };
     report << about << ": of the paths with " << with.size() << " sets of joins that reads leave open, ";
-    if (!without.paths.declined.empty() && without.paths.declined != "nopath") {
-        report << "none are taken, as without them they are " << without.paths.declined << endl;
+    const string& declined = without.paths.declined;
+    if (!declined.empty() && declined != "nopath") {
+        report << "none are taken, decided by " << choose_open(declined, nullopt, {}).by << endl;
         return nullopt;
     }
     vector<Pair> pairs;
@@ -5603,7 +5603,8 @@ optional<size_t> AssemblyProposer::best_with_open(const Parts& parts, const Sele
     }
     const auto aligning = std::chrono::steady_clock::now();
     const vector<ReadRecord> region = region_of(parts, scored, windows);
-    for (Pair& pair : differing) {
+    std::ostringstream failed;
+    auto fit = [&](Pair& pair) -> optional<PairFit> {
         // The reads are held as aligned to one pair at a time, as they take much memory.
         vector<RealignTarget> targets;
         for (int strand = 0; strand < 2; ++strand) {
@@ -5611,58 +5612,35 @@ optional<size_t> AssemblyProposer::best_with_open(const Parts& parts, const Sele
             targets.push_back({.bases = std::move(pair.bases[strand]), .site_from = site[strand][0],
                                .site_to = size - site[strand][1]});
         }
-        std::ostringstream failed;
         const vector<shared_ptr<RealignedReads>> reads = reads_on(std::move(targets), region, run_tasks, about, failed);
         if (reads.size() != 2) {
-            report << "none are taken, as the reads could not be aligned to them" << endl << failed.str();
             return nullopt;
         }
-        pair.fit = fit_of(region, {reads[0], reads[1]});
+        PairFit found = fit_of(region, {reads[0], reads[1]});
         for (const ScaffoldedAllele& allele : pair.alleles) {
-            pair.fit.unspanned += allele.fill_bases;
+            found.unspanned += allele.fill_bases;
         }
-        report << name(pair) << " have " << pair.fit.unexplained << " places that neither allele has, "
-               << pair.fit.unspanned << " bases that no read runs through or filled in, " << pair.fit.placed
-               << " reads placed, score " << pair.fit.score << " and path cost " << pair.cost << "; ";
+        report << name(pair) << " have " << found.unexplained << " places that neither allele has, "
+               << found.unspanned << " bases that no read runs through or filled in, " << found.placed
+               << " reads placed, score " << found.score << " and path cost " << pair.cost << "; ";
+        return found;
+    };
+    // That without the joins is the first, where there is one.
+    const size_t first = differing[0].of ? 0 : 1;
+    const optional<PairFit> as_it_is = first == 1 ? fit(differing[0]) : nullopt;
+    vector<optional<PairFit>> fits;
+    for (size_t i = first; i < differing.size(); ++i) {
+        fits.push_back(fit(differing[i]));
     }
     report << "aligned in " << since(aligning) << "; ";
-    // Those better than without the joins, and of these the one that is better than each other. Two that differ
-    // in which strand goes on to what are of the same bases but for where they join, and the reads fit them alike.
-    // Then the paths' cost says, which is of what is at the joins, as it does between all other ways through a graph.
-    vector<const Pair*> better;
-    for (const Pair& pair : differing) {
-        if (!pair.of) {
-            continue;
-        }
-        if (!differing[0].of) {
-            const PairChoice choice = fits_better(pair.fit, differing[0].fit);
-            report << name(pair) << (choice.other ? " better" : " not better") << " than without by " << choice.by << "; ";
-            if (!choice.other) {
-                continue;
-            }
-        }
-        better.push_back(&pair);
+    const OpenChoice choice = choose_open(declined, as_it_is, fits);
+    for (size_t i = 0; i < choice.against.size(); ++i) {
+        report << name(differing[first + i]) << (choice.against[i].other ? " better" : " not better")
+               << " than without by " << choice.against[i].by << "; ";
     }
-    for (const Pair* pair : better) {
-        bool by_cost = false;
-        if (std::ranges::all_of(better, [&](const Pair* other) {
-                if (other == pair || fits_better(pair->fit, other->fit).other) {
-                    return true;
-                }
-                by_cost = true;
-                return !fits_better(other->fit, pair->fit).other && pair->cost < other->cost;
-            })) {
-            report << "so those " << name(*pair) << " are taken"
-                   << ", decided by "
-                   << (by_cost ? "the paths' cost between sets" : better.size() > 1 ? "the reads between sets"
-                       : differing[0].of ? "there being no paths without them" : "the reads against no joins")
-                   << endl;
-            return pair->of;
-        }
-    }
-    report << "so none are taken, decided by "
-           << (better.empty() ? "the reads against no joins" : "a tie between sets") << endl;
-    return nullopt;
+    report << "so " << (choice.best ? "those " + name(differing[first + *choice.best]) : string("none"))
+           << " are taken, decided by " << choice.by << endl << failed.str();
+    return choice.best ? differing[first + *choice.best].of : nullopt;
 } catch (const std::exception& error) {
     // The paths without them are still good.
     report << "none are taken, as they could not be compared: " << reason_of(error) << endl;

@@ -448,6 +448,37 @@ PairChoice fits_better(const PairFit& other, const PairFit& pair) {
     return {!gains.empty(), gains.empty() ? "alike" : gains};
 }
 
+OpenChoice choose_open(const string& declined, const optional<PairFit>& without, const vector<optional<PairFit>>& with) {
+    OpenChoice choice;
+    const bool unopposed = declined == "nopath";
+    if (!declined.empty() && !unopposed) {
+        choice.by = "the paths without them, which are " + declined;
+        return choice;
+    }
+    if ((!unopposed && !without) || std::ranges::any_of(with, [](const auto& fit) { return !fit; })) {
+        choice.by = "reads that could not be aligned";
+        return choice;
+    }
+    vector<size_t> better;
+    for (size_t i = 0; i < with.size(); ++i) {
+        if (!unopposed) {
+            choice.against.push_back(fits_better(*with[i], *without));
+        }
+        if (unopposed || choice.against.back().other) {
+            better.push_back(i);
+        }
+    }
+    for (const size_t i : better) {
+        if (std::ranges::all_of(better, [&](size_t j) { return j == i || fits_better(*with[i], *with[j]).other; })) {
+            choice.best = i;
+        }
+    }
+    choice.by = better.empty() || (better.size() == 1 && !unopposed) ? "the reads against no joins"
+                : better.size() == 1 ? "there being no paths without them"
+                : choice.best ? "the reads between sets" : "a tie between sets";
+    return choice;
+}
+
 bool better_pair(const PairFit& other, const PairFit& pair) {
     return choose_pair(other, pair).other;
 }

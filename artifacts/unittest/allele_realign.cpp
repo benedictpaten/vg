@@ -702,6 +702,37 @@ TEST_CASE("A pair fits better only where it is better in something that reads sa
     REQUIRE(by(pair(1, 1'100, 53'000, 501), without) == "not: bases");
 }
 
+TEST_CASE("Alleles with open joins are taken only where the reads fit them better than without, and than any others",
+          "[allele_realign]") {
+    auto pair = [](size_t unexplained, size_t placed, int64_t score) {
+        return PairFit{.unexplained = unexplained, .placed = placed, .score = score};
+    };
+    const PairFit without = pair(360, 4'710, 84'591), right = pair(1, 5'440, 89'226), rival = pair(23, 5'437, 89'195),
+                  worse = pair(360, 4'700, 85'000);
+    using Fits = vector<optional<PairFit>>;
+    auto by = [](const string& declined, const optional<PairFit>& without, const Fits& with) {
+        const OpenChoice choice = choose_open(declined, without, with);
+        return (choice.best ? std::to_string(*choice.best) : string("none")) + ": " + choice.by;
+    };
+    REQUIRE(by("", without, {right}) == "0: the reads against no joins");
+    REQUIRE(by("", without, {worse, without}) == "none: the reads against no joins");
+    REQUIRE(by("", without, {rival, worse, right}) == "2: the reads between sets");
+    REQUIRE(choose_open("", without, {rival, worse}).against.size() == 2);
+    // Two that are as good as each other, and two that are each better in something.
+    REQUIRE(by("", without, {right, right}) == "none: a tie between sets");
+    REQUIRE(by("", without, {right, pair(0, 5'439, 89'226)}) == "none: a tie between sets");
+    // Without an alignment nothing is known of it, and it could be the better one.
+    REQUIRE(by("", without, {right, nullopt}) == "none: reads that could not be aligned");
+    REQUIRE(by("", nullopt, {right}) == "none: reads that could not be aligned");
+    // Where there is no path without them there is nothing to be better than, but for another.
+    REQUIRE(by("nopath", nullopt, {worse}) == "0: there being no paths without them");
+    REQUIRE(by("nopath", nullopt, {right, rival}) == "0: the reads between sets");
+    REQUIRE(by("nopath", nullopt, {right, right}) == "none: a tie between sets");
+    for (const string declined : {"undecided", "one-path", "no-telomere", "short-arm"}) {
+        REQUIRE(by(declined, nullopt, {right}) == "none: the paths without them, which are " + declined);
+    }
+}
+
 TEST_CASE("A pair that leaves reads over is not kept for the bases of another that no read runs through",
           "[allele_realign]") {
     auto pair = [](size_t unexplained, size_t unspanned, int64_t score, size_t placed) {

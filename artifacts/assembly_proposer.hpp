@@ -1290,7 +1290,8 @@ private:
     /// (`TailGraphs::with_open`), to take in place of those `without` them, if any, for the site or run of the
     /// top-level sites `members` with `windows`, and report why, after `about`. One is taken only where the reads,
     /// aligned to each pair of alleles, say that it is better than that without them, and
-    /// than each other that is (`fits_better`), or that it is as good and its paths cost less. Where there is
+    /// than each other that is (`choose_open`). What the paths cost does not decide, as that is not what the joins
+    /// are short of, and a join that is not taken would leave nothing to show that it was as good. Where there is
     /// no path without them (`nopath`) there is none for it to be better than, and the caller has to compare it
     /// with the scaffolder's. Where `without` is declined for anything else, none is taken.
     optional<size_t> best_with_open(const Parts& parts, const Selected& selected, const vector<size_t>& members,
