@@ -44,6 +44,10 @@ using namespace vg::subcommand;
 
 /// Sites longer than this many bases, and nodes with more than this much support, are scored by
 /// their average support rather than their least.
+/// The exit status of a run whose output is complete, but for which an assembly of --assemble-alleles
+/// failed. Any other error has status 1.
+constexpr int ASSEMBLY_FAILED_STATUS = 3;
+
 const size_t avg_trav_threshold = 50;
 const size_t avg_node_threshold = 50;
 /// The bounds on the bins of the read-depth index of the Poisson caller, and its scale factor.
@@ -1665,15 +1669,21 @@ int main_call(int argc, char** argv) {
     // which would take minutes on a whole genome.
     // The GAF emitter (-G) holds its last batch of records until it is destroyed.
     alignment_emitter.reset();
-    cout.flush();
+    if (!cout.flush()) {
+        logger.error() << "cannot write the output" << endl;
+    }
     // The hard-coded limits that fired, if any did.
     report_limits(cerr);
     if (rl.caller != nullptr && rl.caller->assembly_counts().programs_failed > 0) {
         // The calls are complete but for the alleles these runs would have given.
-        logger.error() << "--assemble-alleles, or a program it runs, failed "
-                       << rl.caller->assembly_counts().programs_failed
-                       << " times, as reported above; the sites of those assemblies are called without"
-                       << " their alleles" << endl;
+        // This is the last line of standard error, and has a status of its own, so that a script can
+        // tell it from a run that did not finish.
+        logger.warn() << "the output is complete, but " << rl.caller->assembly_counts().programs_failed
+                      << " assembly runs failed, as reported above, and their sites are called without"
+                      << " what those would have given; exiting with status " << ASSEMBLY_FAILED_STATUS
+                      << endl;
+        cerr.flush();
+        exit(ASSEMBLY_FAILED_STATUS);
     }
     cerr.flush();
     exit(EXIT_SUCCESS);

@@ -167,10 +167,11 @@ static string overlap_lines(const vector<UnlinkedOverlap>& unlinked, const strin
 
 /// Return `graph` without the tails of its unitigs that keep two from being joined (`without_tails`), with
 /// what was looked at, and the time it took by the clock, written to `report`, each line after `about`. Return
-/// nothing where that fails.
+/// nothing where that fails, which `failures` counts.
 static optional<TailGraphs> tails_left_off(const UnitigGraph& graph, const PathAligner& align,
                                            const string& directory, const UnitPathOptions& how, bool hifi,
-                                           const string& about, ostream& report) {
+                                           const string& about, ostream& report,
+                                           std::atomic<size_t>& failures) {
     const auto start = std::chrono::steady_clock::now();
     optional<TailGraphs> without;
     try {
@@ -180,6 +181,7 @@ static optional<TailGraphs> tails_left_off(const UnitigGraph& graph, const PathA
         without = std::move(found);
     } catch (const std::exception& error) {
         report << about << ": its tails are not looked at: " << reason_of(error) << endl;
+        ++failures;
     }
     if (how.joining_reads) {
         std::ostringstream line;
@@ -316,6 +318,7 @@ vector<SiteProposals> AssemblyProposer::propose(const Parts& parts,
                                                   (size_t)(threads / assembler_threads
                                                            + preparing_threads))));
     crew.take_results(proposed, counted);
+    counted.programs_failed = failures;
     std::ranges::sort(proposed, {}, [](const SiteProposals& run) { return run.run.members.front(); });
     return proposed;
 }
@@ -669,7 +672,7 @@ void AssemblyProposer::finish_pool(const Parts& parts, const vector<StagedSite*>
             own.clear();
             counts = before;
             ++counts.given_up;
-            ++counts.programs_failed;
+            ++failures;
             if (!unit.directory.empty() && !unit.directory_shared) {
                 temp_file::remove(unit.directory);
             }
@@ -694,6 +697,7 @@ void AssemblyProposer::finish_pool(const Parts& parts, const vector<StagedSite*>
     } catch (const std::exception& error) {
         report << "[vg call] assembly: pool of " << first.name << ": its units are traced one by one: "
                << reason_of(error) << endl;
+        ++failures;
         for (Unit* unit : pool) {
             unit->pool_paths.reset();
         }
@@ -1622,7 +1626,7 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
     if (together.size() > 1) {
         graphs = pool.front()->trimmed->of(assembled.unitigs, [&]() {
             return tails_left_off(assembled.unitigs, align, pool.front()->directory, how, options.hifi,
-                                  "[vg call] assembly: pool of " + together.front().unit->name, report);
+                                  "[vg call] assembly: pool of " + together.front().unit->name, report, failures);
         });
     }
     UnitigGraph graph = std::move(graphs.graph);
@@ -1658,6 +1662,7 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
             }
         } catch (const std::exception& error) {
             report << "[vg call] assembly unit " << one.unit->name << ": " << reason_of(error) << endl;
+            ++failures;
         }
         return false;
     };
@@ -1677,6 +1682,7 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
                                                         + units.front().unit->name);
         } catch (const std::exception& error) {
             found.declined = reason_of(error);
+            ++failures;
         }
         const std::chrono::duration<double> took = std::chrono::steady_clock::now() - start;
         std::ostringstream line;
@@ -1778,6 +1784,7 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
             // The paths without them are still good.
             report << "[vg call] assembly: pool of " << pool.front()->name << " with its open joins: "
                    << reason_of(error) << endl;
+            ++failures;
         }
     }
     if (graphs.with_open.empty()) {
@@ -1872,6 +1879,7 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
             } catch (const std::exception& error) {
                 // The paths of the unit as it stands are still good.
                 report << about << ": not looked at grown: " << reason_of(error) << endl;
+                ++failures;
             }
             return found;
         };
@@ -1879,7 +1887,7 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
         try {
             const UnitigGraph& assembled = unit.assemblies.front().result.unitigs;
             TailGraphs graphs = unit.trimmed->of(assembled, [&]() {
-                return tails_left_off(assembled, align, unit.directory, how, options.hifi, about, report);
+                return tails_left_off(assembled, align, unit.directory, how, options.hifi, about, report, failures);
             });
             chosen = search(graphs.graph, about);
             report << overlap_lines(paths.unlinked, about);
@@ -1893,11 +1901,13 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
                     report << set << ": looked for in " << since(start) << endl;
                 } catch (const std::exception& error) {
                     report << set << ": " << reason_of(error) << endl;
+                    ++failures;
                 }
             }
         } catch (const std::exception& error) {
             report << "[vg call] assembly unit " << unit.name << ": " << reason_of(error) << endl;
             paths.declined = "not_aligned";
+            ++failures;
         }
     }
     bool unopposed = false;
@@ -2019,7 +2029,7 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
     for (const Assembly& assembly : unit.assemblies) {
         if (!assembly.result.error.empty()) {
             // The unit's sites have no allele from this assembly.
-            ++counts.programs_failed;
+            ++failures;
             report << "[vg call] assembly unit " << unit.name << " failed: "
                    << assembly.result.error << "\nIts files are "
                    << (options.keep_directory.empty()
@@ -2463,6 +2473,7 @@ optional<AssemblyProposer::OpenSet> AssemblyProposer::best_with_open(
 } catch (const std::exception& error) {
     // The paths without them are still good.
     report << "none are taken, as they could not be compared: " << reason_of(error) << endl;
+    ++failures;
     return nullopt;
 }
 
@@ -2768,6 +2779,7 @@ vector<shared_ptr<RealignedReads>> AssemblyProposer::reads_on(vector<RealignTarg
     Realigned aligned = realign_reads(targets, region, params);
     if (!aligned.error.empty()) {
         report << about << ": its reads could not be aligned to its alleles: " << aligned.error << endl;
+        ++failures;
         return {};
     }
     for (size_t k = 0; k < realigned.size(); ++k) {
@@ -2791,7 +2803,6 @@ void AssemblyProposer::realign(const array<optional<Window>, 2>& windows,
         // Without the reads aligned to them, the new alleles cannot be scored as the design
         // asks, so the site keeps none.
         ++counts.realign_failed;
-        ++counts.programs_failed;
         proposals.clear();
         return;
     }

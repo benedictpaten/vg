@@ -9,7 +9,7 @@ PATH=../bin:$PATH # for vg
 # FORMAT field shifts every later one, which broke four assertions here that were not
 # testing field order at all -- one of them silently compared BL against a GQ threshold.
 
-plan tests 289
+plan tests 290
 
 # Toy example of hand-made pileup (and hand inspected truth) to make sure some
 # obvious (and only obvious) SNPs are detected by vg call
@@ -1712,7 +1712,9 @@ echo run >> "$PWD/pool.runs"
 exec "$(command -v minimap2)" "\$@"
 EOF
   chmod +x pool.bin/minimap2
-  PATH=$PWD/pool.bin:$PATH pool_call 2> pool.err > /dev/null
+  PATH=$PWD/pool.bin:$PATH pool_call 2> pool.err > pool.near.vcf
+  is "$? $(tail -n 1 pool.err | grep -c 'the output is complete, but 3 assembly runs failed') $(cksum < pool.near.vcf)" "3 1 $(cksum < pool.vcf)" \
+     "and an aligner that fails gives an exit status and a last line of its own, with the whole output written"
   is "$(grep -c 'paths of 2 units together, .*: minimap2: ' pool.err) $(grep -c ': overlap .* bases, .*: taken' pool.err) $(grep -c 'cannot read' pool.err) $(grep -c 'result=taken' pool.err)" "1 8 0 2" \
      "and each unit of a pool traced alone has the pool's reads for that"
   pool_call -p GRCh#0#chr1 2>&1 > /dev/null | grep -c 'partner outside this call: ' > pool.out

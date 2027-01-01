@@ -363,9 +363,13 @@ of each allele is fill. vg also reports on standard error what each step did, th
 allele used, and, for each heterozygous site with assembled alleles, how many reads link it to its
 neighbours on either side.
 
-If hifiasm or giraffe fails, the sites it was run for keep the calls they had. vg writes its output,
-reports where the failed program's files are, and exits with an error. `--assemble-keep DIR` keeps
-the files of every unit: its reads, its contigs, and the alleles built from them.
+If hifiasm or giraffe fails, or a unit's reads cannot be written, its sites keep the calls they had,
+or are left to read consensus. If minimap2 fails, the paths it was run for are not found, and the
+scaffolder builds the alleles. All other units are assembled. vg writes its whole output and reports
+each failure, for hifiasm and giraffe with where their files are. The last line on standard error then
+says that the output is complete and how many runs failed, and vg exits with status 3. Any other error
+has status 1. A program that ends well and finds nothing has not failed. `--assemble-keep DIR` keeps the
+files of every unit: its reads, its contigs, and the alleles built from them.
 
 ## Settling genotypes
 

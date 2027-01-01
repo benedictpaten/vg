@@ -804,6 +804,9 @@ private:
 
     AssemblyOptions options;
     AssemblyCounts counted;
+    /// `AssemblyCounts::programs_failed`, as the units' threads count it. Not among a unit's own counts,
+    /// which are taken back where it is given up.
+    mutable std::atomic<size_t> failures{0};
 };
 
 /// Return the stretches of unitigs that both alleles of a pair take, of alleles that are paths through
