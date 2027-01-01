@@ -1151,7 +1151,7 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         REQUIRE((!found.overlaps[0].taken() && found.overlaps[0].open() && found.open == 1));
         REQUIRE((as_it_was(found) && found.with_open.size() == 1));
         REQUIRE(!right(found.graph, reads_of({2'000, 1'000}, false)));
-        REQUIRE(right(found.with_open[0], reads_of({2'000, 1'000}, false)));
+        REQUIRE(right(without_tails(graph_of(false, false), found.with_open[0]), reads_of({2'000, 1'000}, false)));
     }
     SECTION("Nothing changes where the ends overlap by another length as well") {
         TailOverlap overlap{.bases = 12'000, .across = {9, 9}, .rivals = {{.join = 9}}};
@@ -1257,7 +1257,8 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         REQUIRE((found.overlaps.size() == 3 && found.open == 3 && found.graph.tail_joins.empty()));
         REQUIRE(found.with_open.size() == 2);
         set<string> after_x;
-        for (const UnitigGraph& with : found.with_open) {
+        for (const TailJoins& joins : found.with_open) {
+            const UnitigGraph with = without_tails(graph, joins);
             REQUIRE(with.tail_joins.size() == 2);
             REQUIRE(with.unitigs[0].second.size() < graph.unitigs[0].second.size());
             REQUIRE(with.unitigs[3].second.size() < graph.unitigs[3].second.size());

@@ -4979,7 +4979,7 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
         report << "[vg call] assembly: pool of " << pool.front()->name << ": its paths are also looked for with set "
                << open + 1 << " of " << graphs.with_open.size() << " of the " << graphs.open
                << " joins of ends without tails that reads leave open" << endl;
-        graph = std::move(graphs.with_open[open]);
+        graph = without_tails(assembled.unitigs, graphs.with_open[open]);
         const auto start = std::chrono::steady_clock::now();
         try {
             search_all(together, open);
@@ -5091,12 +5091,12 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
             });
             chosen = search(graphs.graph, about);
             report << overlap_lines(paths.unlinked, about);
-            for (const UnitigGraph& graph : graphs.with_open) {
+            for (const TailJoins& joins : graphs.with_open) {
                 with_open.emplace_back();
                 const string set = about + " with open joins " + std::to_string(with_open.size());
                 const auto start = std::chrono::steady_clock::now();
                 try {
-                    with_open.back() = search(graph, set);
+                    with_open.back() = search(without_tails(assembled, joins), set);
                     report << set << ": looked for in " << since(start) << endl;
                 } catch (const std::exception& error) {
                     report << set << ": " << reason_of(error) << endl;
@@ -5603,22 +5603,21 @@ optional<size_t> AssemblyProposer::best_with_open(const Parts& parts, const Sele
     }
     const auto aligning = std::chrono::steady_clock::now();
     const vector<ReadRecord> region = region_of(parts, scored, windows);
-    vector<RealignTarget> targets;
-    for (const Pair& pair : differing) {
+    for (Pair& pair : differing) {
+        // The reads are held as aligned to one pair at a time, as they take much memory.
+        vector<RealignTarget> targets;
         for (int strand = 0; strand < 2; ++strand) {
-            targets.push_back({.bases = pair.bases[strand], .site_from = site[strand][0],
-                               .site_to = pair.bases[strand].size() - site[strand][1]});
+            const size_t size = pair.bases[strand].size();
+            targets.push_back({.bases = std::move(pair.bases[strand]), .site_from = site[strand][0],
+                               .site_to = size - site[strand][1]});
         }
-    }
-    std::ostringstream failed;
-    const vector<shared_ptr<RealignedReads>> reads = reads_on(std::move(targets), region, run_tasks, about, failed);
-    if (reads.size() != 2 * differing.size()) {
-        report << "none are taken, as the reads could not be aligned to them" << endl << failed.str();
-        return nullopt;
-    }
-    for (size_t i = 0; i < differing.size(); ++i) {
-        Pair& pair = differing[i];
-        pair.fit = fit_of(region, {reads[2 * i], reads[2 * i + 1]});
+        std::ostringstream failed;
+        const vector<shared_ptr<RealignedReads>> reads = reads_on(std::move(targets), region, run_tasks, about, failed);
+        if (reads.size() != 2) {
+            report << "none are taken, as the reads could not be aligned to them" << endl << failed.str();
+            return nullopt;
+        }
+        pair.fit = fit_of(region, {reads[0], reads[1]});
         for (const ScaffoldedAllele& allele : pair.alleles) {
             pair.fit.unspanned += allele.fill_bases;
         }

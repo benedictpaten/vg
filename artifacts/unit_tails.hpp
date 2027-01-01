@@ -95,13 +95,23 @@ constexpr size_t MOST_OPEN_SETS = 16;
 optional<vector<vector<size_t>>> sets_of_joins(size_t joins, const function<bool(size_t, size_t)>& at_one_end,
                                                size_t most = MOST_OPEN_SETS);
 
+/// Some joins, and what each unitig is without for them.
+struct TailJoins {
+    vector<UnitigGraph::TailJoin> joins;
+    vector<array<size_t, 2>> cut;
+};
+
+/// Return `graph`, as `joins` was made of, without those tails and with those joins.
+UnitigGraph without_tails(const UnitigGraph& graph, const TailJoins& joins);
+
 /// A graph of unitigs without the tails that keep joins out.
 struct TailGraphs {
     /// With the joins that reads go across (`TailOverlap::taken`).
     UnitigGraph graph;
-    /// With those that they leave open too (`TailOverlap::open`): one graph for each of the largest sets of them
-    /// in which no two are at one end of a unitig, as an end goes on to one other at most.
-    vector<UnitigGraph> with_open;
+    /// The same joins and those that they leave open too (`TailOverlap::open`): one for each of the largest sets
+    /// of them in which no two are at one end of a unitig, as an end goes on to one other at most. Each is for a
+    /// graph of its own, which is made when it is looked at, as a graph has all the unitigs' bases.
+    vector<TailJoins> with_open;
     /// How many such joins there are, without those that are `TailOverlap::kept_out`.
     size_t open = 0;
 };
@@ -160,9 +170,6 @@ public:
         }
         TailGraphs graphs = made ? *made : TailGraphs{.graph = whole};
         graphs.graph.share = whole.share;
-        for (UnitigGraph& with : graphs.with_open) {
-            with.share = whole.share;
-        }
         return graphs;
     }
 

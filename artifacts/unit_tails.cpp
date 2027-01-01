@@ -641,23 +641,19 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
 
     // Only the tails that keep a join out are left off, each once, however many joins it keeps out.
     auto joined_by_reads = [&](const vector<size_t>& with) {
-        UnitigGraph joined = graph;
-        set<size_t> trimmed;
+        TailJoins joined;
         for (const size_t i : with) {
             const auto& [x, y, bases, differences, others] = candidates[i];
             const bool to_tail = tail[flip(y)] > 0;
-            joined.tail_joins.push_back(
+            joined.joins.push_back(
                 {.link = {.from = graph.unitigs[x / 2].first, .from_reverse = x % 2 == 1,
                           .to = graph.unitigs[y / 2].first, .to_reverse = y % 2 == 1, .overlap = bases},
                  .differences = differences, .to_tail = to_tail});
             for (const size_t end : {x, flip(y)}) {
-                if (tail[end] == 0 || !trimmed.insert(end).second) {
-                    continue;
+                if (tail[end] > 0) {
+                    joined.cut.resize(graph.unitigs.size());
+                    joined.cut[end / 2][end % 2 == 0 ? 1 : 0] = tail[end];
                 }
-                string& left = joined.unitigs[end / 2].second;
-                joined.cut.resize(graph.unitigs.size());
-                joined.cut[end / 2][end % 2 == 0 ? 1 : 0] = tail[end];
-                left = end % 2 == 0 ? left.substr(0, left.size() - tail[end]) : left.substr(tail[end]);
             }
         }
         return joined;
@@ -670,7 +666,7 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
             open.push_back(i);
         }
     }
-    found.graph = joined_by_reads(taken);
+    found.graph = without_tails(graph, joined_by_reads(taken));
     auto at_one_end = [&](size_t i, size_t j) {
         const Candidate &one = candidates[i], &other = candidates[j];
         return one.from == other.from || one.to == other.to || one.from == flip(other.to) || flip(one.to) == other.from;
@@ -692,6 +688,20 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
         found.with_open.push_back(joined_by_reads(with));
     }
     return found;
+}
+
+UnitigGraph without_tails(const UnitigGraph& graph, const TailJoins& joins) {
+    UnitigGraph joined = graph;
+    joined.tail_joins = joins.joins;
+    joined.cut = joins.cut;
+    for (size_t u = 0; u < joins.cut.size(); ++u) {
+        const auto& [before, after] = joins.cut[u];
+        string& left = joined.unitigs[u].second;
+        if (before > 0 || after > 0) {
+            left = left.substr(before, left.size() - before - after);
+        }
+    }
+    return joined;
 }
 
 optional<vector<vector<size_t>>> sets_of_joins(size_t joins, const function<bool(size_t, size_t)>& at_one_end,
