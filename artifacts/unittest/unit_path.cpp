@@ -73,8 +73,11 @@ vector<PathHit> align_by_diagonals(const vector<NamedBases>& queries, const vect
                             .target_from = (size_t)((int64_t)on.front() + diagonal),
                             .target_to = (size_t)((int64_t)on.back() + diagonal) + k};
                 for (size_t q = hit.query_from; q < hit.query_to; ++q) {
-                    hit.differences += query[q] != target[(size_t)((int64_t)q + diagonal)];
+                    if (query[q] != target[(size_t)((int64_t)q + diagonal)]) {
+                        hit.differences_at.push_back(q);
+                    }
                 }
+                hit.differences = hit.differences_at.size();
                 hits.push_back(hit);
             }
         }
@@ -1194,6 +1197,18 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         REQUIRE(!found.overlaps[0].taken());
         REQUIRE(as_it_was(found));
         REQUIRE(tail_lines(found, "unit").find(": left\n") != string::npos);
+    }
+    SECTION("The other strand's reads are not for the join where they start before its unitig does") {
+        // That one starts at 55,000, and the strand's reads go on past the join's other unitig as well.
+        UnitigGraph graph = graph_of(false, false);
+        graph.unitigs[2].second = z.substr(55'000);
+        const WithoutTails found = without(graph, reads_of({7'000, 250}, false));
+        INFO(tail_lines(found, "unit"));
+        REQUIRE(found.overlaps.size() == 1);
+        REQUIRE(found.overlaps[0].rivals.size() == 1);
+        REQUIRE(found.overlaps[0].rivals[0].join < TAIL_READS);
+        REQUIRE(found.overlaps[0].rivals[0].link > TAIL_READS);
+        REQUIRE((found.graph.unitigs == graph.unitigs && found.graph.tail_joins.empty()));
     }
     SECTION("Nothing changes where too few reads are at an end of the overlap") {
         const WithoutTails found = without(graph_of(false, false), reads_of({7'000, 7'000}, false));
