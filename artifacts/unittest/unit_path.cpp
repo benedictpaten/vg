@@ -1281,7 +1281,7 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         const ReadSource reads = [&](const function<void(const string&)>& visit) {
             reads_of({500, 500}, false)(visit);
             const string strand = before + graph.unitigs[2].second;
-            for (size_t at = 46'000; at <= 60'000; at += 1'000) {
+            for (size_t at = 46'000; at <= 70'000; at += 1'000) {
                 visit(strand.substr(at, 15'000));
             }
         };
