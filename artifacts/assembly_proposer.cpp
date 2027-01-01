@@ -245,8 +245,8 @@ struct AssemblyProposer::Unit {
     const array<optional<Window>, 2>* pool_windows = nullptr;
     /// Where the bounds of its site or run moved for those paths (`grown_to_assembly`).
     array<optional<ScaffoldBoundPair>, 2> pool_moves;
-    /// The same with the joins that reads leave open, where there are any (`TailGraphs::with_open`).
-    optional<FoundPaths> pool_open;
+    /// The same with each set of the joins that reads leave open (`TailGraphs::with_open`).
+    vector<optional<FoundPaths>> pool_open;
     /// Whether it is a run of `repeat_runs`, and whether one made for its divergent reads.
     bool repeat = false;
     bool divergent = false;
@@ -4903,7 +4903,7 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
     };
     // A unit that has no paths is left out and the rest searched again, so that they are not charged for
     // what it leaves. One whose paths were not found may have some, so its reads still count.
-    auto search_all = [&](vector<Traced> together, bool open) {
+    auto search_all = [&](vector<Traced> together, optional<size_t> open) {
         bool looked = false;
         while (together.size() > 1) {
             PoolPaths found = search(together);
@@ -4950,7 +4950,7 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
                         }
                     }
                     if (open) {
-                        rest[u].unit->pool_open = FoundPaths{.paths = std::move(paths), .moves = rest[u].moves};
+                        rest[u].unit->pool_open[*open] = FoundPaths{.paths = std::move(paths), .moves = rest[u].moves};
                         continue;
                     }
                     rest[u].unit->pool_moves = rest[u].moves;
@@ -4961,13 +4961,17 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
             together = std::move(rest);
         }
     };
-    search_all(together, false);
-    if (graphs.with_open) {
-        report << "[vg call] assembly: pool of " << pool.front()->name << ": its paths are also looked for with the "
-               << graphs.open << " joins of ends without tails that reads leave open" << endl;
-        graph = std::move(*graphs.with_open);
+    search_all(together, nullopt);
+    for (Unit* unit : pool) {
+        unit->pool_open.assign(graphs.with_open.size(), nullopt);
+    }
+    for (size_t open = 0; open < graphs.with_open.size(); ++open) {
+        report << "[vg call] assembly: pool of " << pool.front()->name << ": its paths are also looked for with set "
+               << open + 1 << " of " << graphs.with_open.size() << " of the " << graphs.open
+               << " joins of ends without tails that reads leave open" << endl;
+        graph = std::move(graphs.with_open[open]);
         try {
-            search_all(together, true);
+            search_all(together, open);
         } catch (const std::exception& error) {
             // The paths without them are still good.
             report << "[vg call] assembly: pool of " << pool.front()->name << " with its open joins: "
@@ -4982,8 +4986,8 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
         const unordered_set<size_t>& crossed, const array<optional<Window>, 2>& windows,
         AssemblyCounts& counts, ostream& report, const RealignRunner& run_tasks) const {
     FoundPaths chosen;
-    // The same with the joins that reads leave open, where there are any, and how many.
-    optional<FoundPaths> with_open;
+    // The same with each set of the joins that reads leave open.
+    vector<optional<FoundPaths>> with_open;
     UnitPaths& paths = chosen.paths;
     RunLengthCounts lengths;
     const bool with_pool = unit.pool_paths && unit.pool_windows == &windows;
@@ -5038,11 +5042,13 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
             });
             chosen = search(graphs.graph, about);
             report << overlap_lines(paths.unlinked, about);
-            if (graphs.with_open) {
+            for (const UnitigGraph& graph : graphs.with_open) {
+                with_open.emplace_back();
+                const string set = about + " with open joins " + std::to_string(with_open.size());
                 try {
-                    with_open = search(*graphs.with_open, about + " with its open joins");
+                    with_open.back() = search(graph, set);
                 } catch (const std::exception& error) {
-                    report << about << " with its open joins: " << reason_of(error) << endl;
+                    report << set << ": " << reason_of(error) << endl;
                 }
             }
         } catch (const std::exception& error) {
@@ -5050,24 +5056,21 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
             paths.declined = "not_aligned";
         }
     }
-    if (with_pool) {
-        for (FoundPaths* found : {&chosen, with_open ? &*with_open : nullptr}) {
-            if (found == nullptr || found->paths.open_shared == 0) {
-                continue;
-            }
-            // Another unit could as well have a stretch of these alleles, so they do not say what
-            // is on one strand on both sides of it.
-            for (optional<ScaffoldedAllele>& allele : found->paths.alleles) {
-                if (allele) {
-                    allele->one_piece = false;
-                }
-            }
+    if (!with_open.empty()) {
+        if (const optional<size_t> best = best_with_open(parts, selected, members, windows, chosen, with_open, run_tasks,
+                                                         "[vg call] assembly unit " + unit.name + " site " + label,
+                                                         report)) {
+            chosen = std::move(*with_open[*best]);
         }
     }
-    if (with_open
-        && better_with_open(parts, selected, members, windows, chosen, *with_open, run_tasks,
-                            "[vg call] assembly unit " + unit.name + " site " + label, report)) {
-        chosen = std::move(*with_open);
+    if (with_pool && paths.open_shared > 0) {
+        // Another unit could as well have a stretch of these alleles, so they do not say what
+        // is on one strand on both sides of it.
+        for (optional<ScaffoldedAllele>& allele : paths.alleles) {
+            if (allele) {
+                allele->one_piece = false;
+            }
+        }
     }
     const bool taken = paths.declined.empty();
     if (taken) {
@@ -5468,82 +5471,136 @@ static PairFit fit_of(const vector<ReadRecord>& region, const array<shared_ptr<c
                     [&](const string& name) { return by_record.contains(name); });
 }
 
-bool AssemblyProposer::better_with_open(const Parts& parts, const Selected& selected, const vector<size_t>& members,
-                                        const array<optional<Window>, 2>& windows, const FoundPaths& without,
-                                        const FoundPaths& with, const RealignRunner& run_tasks, const string& about,
-                                        ostream& report) const {
-    report << about << ": with the joins that reads leave open ";
-    auto pair_of = [](const FoundPaths& found) {
-        return found.paths.declined.empty() && found.paths.alleles[0] && found.paths.alleles[1];
+optional<size_t> AssemblyProposer::best_with_open(const Parts& parts, const Selected& selected,
+                                                  const vector<size_t>& members,
+                                                  const array<optional<Window>, 2>& windows,
+                                                  const FoundPaths& without, const vector<optional<FoundPaths>>& with,
+                                                  const RealignRunner& run_tasks, const string& about,
+                                                  ostream& report) const {
+    // Each pair that differs: which of `with` it is of, or nothing for that without them, and its alleles.
+    struct Pair {
+        optional<size_t> of;
+        array<ScaffoldedAllele, 2> alleles;
+        array<string, 2> bases;
+        PairFit fit;
+        double cost = 0;
     };
-    if (!pair_of(with)) {
-        report << "it has no paths, so they are left" << endl;
-        return false;
-    }
-    if (!pair_of(without)) {
-        report << "it has paths, and none without them, so they are taken" << endl;
-        return true;
-    }
-    // Both pairs are put in the same stretch of the strands, as their bounds can have moved apart.
-    array<array<ScaffoldedAllele, 2>, 2> alleles;
-    bool same = true;
-    for (int way = 0; way < 2; ++way) {
-        const FoundPaths& found = way == 0 ? without : with;
-        array<optional<ScaffoldedAllele>, 2> restated = found.paths.alleles;
-        restate_fills(parts, windows, restated, found.moves);
-        for (int strand = 0; strand < 2; ++strand) {
-            alleles[way][strand] = std::move(*restated[strand]);
+    vector<Pair> pairs;
+    for (size_t i = 0; i <= with.size(); ++i) {
+        const FoundPaths* found = i == 0 ? &without : with[i - 1] ? &*with[i - 1] : nullptr;
+        if (found == nullptr || !found->paths.declined.empty() || !found->paths.alleles[0] || !found->paths.alleles[1]) {
+            continue;
+        }
+        array<optional<ScaffoldedAllele>, 2> restated = found->paths.alleles;
+        restate_fills(parts, windows, restated, found->moves);
+        pairs.push_back(Pair{.alleles = {std::move(*restated[0]), std::move(*restated[1])},
+                             .cost = found->paths.cost});
+        if (i > 0) {
+            pairs.back().of = i - 1;
         }
     }
-    vector<RealignTarget> targets(4);
+    auto name = [](const Pair& pair) {
+        return pair.of ? "with open joins " + std::to_string(*pair.of + 1) : string("without them");
+    };
+    report << about << ": of the paths with " << with.size() << " sets of joins that reads leave open, ";
+    if (pairs.empty() || (pairs.size() == 1 && !pairs[0].of)) {
+        report << "none are taken, as there are none" << endl;
+        return nullopt;
+    }
+    // The pairs are put in the same stretch of the strands, as their bounds can have moved apart.
+    array<array<size_t, 2>, 2> site;
     for (int strand = 0; strand < 2; ++strand) {
         const Window& window = *windows[strand];
         const string strand_bases = window.guide_before + called_bases(window.steps) + window.guide_after;
-        const ScaffoldedAllele &one = alleles[0][strand], &other = alleles[1][strand];
-        const size_t start = std::min(one.start, other.start), end = std::max(one.end, other.end);
+        size_t start = strand_bases.size(), end = 0;
+        for (const Pair& pair : pairs) {
+            start = std::min(start, pair.alleles[strand].start);
+            end = std::max(end, pair.alleles[strand].end);
+        }
         const size_t from = start - std::min(start, window.before.size());
         const size_t to = std::min(strand_bases.size(), end + window.after.size());
-        for (int way = 0; way < 2; ++way) {
-            const ScaffoldedAllele& allele = alleles[way][strand];
-            const string bases = strand_bases.substr(start, allele.start - start) + allele.bases
-                                 + strand_bases.substr(allele.end, end - allele.end);
-            targets[2 * way + strand] = RealignTarget{
-                .bases = strand_bases.substr(from, start - from) + bases + strand_bases.substr(end, to - end),
-                .site_from = start - from, .site_to = start - from + bases.size()};
+        site[strand] = {start - from, to - end};
+        for (Pair& pair : pairs) {
+            const ScaffoldedAllele& allele = pair.alleles[strand];
+            pair.bases[strand] = strand_bases.substr(from, allele.start - from) + allele.bases
+                                 + strand_bases.substr(allele.end, to - allele.end);
         }
-        same = same && targets[strand].bases == targets[2 + strand].bases;
     }
-    if (same) {
-        report << "it has the same alleles" << endl;
-        return false;
+    // Of pairs that are the same the first is kept, and so that without the joins.
+    vector<Pair> differing;
+    for (Pair& pair : pairs) {
+        if (std::ranges::none_of(differing, [&](const Pair& other) { return other.bases == pair.bases; })) {
+            differing.push_back(std::move(pair));
+        }
+    }
+    if (differing.size() == 1) {
+        report << (differing[0].of ? "all are the same, and there are none without them, so they are taken"
+                                   : "all are the same as without them")
+               << endl;
+        return differing[0].of;
     }
     vector<const StagedSite*> scored;
     for (const size_t member : members) {
         scored.push_back(selected.top_level[member]);
     }
     const vector<ReadRecord> region = region_of(parts, scored, windows);
-    std::ostringstream failed;
-    const vector<shared_ptr<RealignedReads>> reads = reads_on(std::move(targets), region, run_tasks, about, failed);
-    if (reads.size() != 4) {
-        report << "the reads could not be aligned to its alleles, so they are left" << endl << failed.str();
-        return false;
-    }
-    array<PairFit, 2> fits;
-    for (int way = 0; way < 2; ++way) {
-        fits[way] = fit_of(region, {reads[2 * way], reads[2 * way + 1]});
+    vector<RealignTarget> targets;
+    for (const Pair& pair : differing) {
         for (int strand = 0; strand < 2; ++strand) {
-            fits[way].unspanned += alleles[way][strand].fill_bases;
+            targets.push_back({.bases = pair.bases[strand], .site_from = site[strand][0],
+                               .site_to = pair.bases[strand].size() - site[strand][1]});
         }
     }
-    const PairChoice choice = choose_pair(fits[1], fits[0]);
-    auto text = [&](const PairFit& fit) {
-        return std::to_string(fit.unexplained) + " places that neither allele has, " + std::to_string(fit.unspanned)
-               + " bases that no read runs through or filled in, " + std::to_string(fit.placed)
-               + " reads placed and score " + std::to_string(fit.score);
-    };
-    report << "the reads have " << text(fits[1]) << ", and without them " << text(fits[0]) << ", so they are "
-           << (choice.other ? "taken" : "left") << ", by " << choice.by << endl;
-    return choice.other;
+    std::ostringstream failed;
+    const vector<shared_ptr<RealignedReads>> reads = reads_on(std::move(targets), region, run_tasks, about, failed);
+    if (reads.size() != 2 * differing.size()) {
+        report << "none are taken, as the reads could not be aligned to them" << endl << failed.str();
+        return nullopt;
+    }
+    for (size_t i = 0; i < differing.size(); ++i) {
+        Pair& pair = differing[i];
+        pair.fit = fit_of(region, {reads[2 * i], reads[2 * i + 1]});
+        for (const ScaffoldedAllele& allele : pair.alleles) {
+            pair.fit.unspanned += allele.fill_bases;
+        }
+        report << name(pair) << " have " << pair.fit.unexplained << " places that neither allele has, "
+               << pair.fit.unspanned << " bases that no read runs through or filled in, " << pair.fit.placed
+               << " reads placed, score " << pair.fit.score << " and path cost " << pair.cost << "; ";
+    }
+    // Those better than without the joins, and of these the one that is better than each other. Two that differ
+    // in which strand goes on to what are of the same bases but for where they join, and the reads fit them alike.
+    // Then the paths' cost says, which is of what is at the joins, as it does between all other ways through a graph.
+    vector<const Pair*> better;
+    for (const Pair& pair : differing) {
+        if (!pair.of) {
+            continue;
+        }
+        if (!differing[0].of) {
+            const PairChoice choice = choose_pair(pair.fit, differing[0].fit);
+            report << name(pair) << (choice.other ? " better" : " not better") << " than without by " << choice.by << "; ";
+            if (!choice.other) {
+                continue;
+            }
+        }
+        better.push_back(&pair);
+    }
+    for (const Pair* pair : better) {
+        bool by_cost = false;
+        if (std::ranges::all_of(better, [&](const Pair* other) {
+                if (other == pair || choose_pair(pair->fit, other->fit).other) {
+                    return true;
+                }
+                by_cost = true;
+                return !choose_pair(other->fit, pair->fit).other && pair->cost < other->cost;
+            })) {
+            report << "so those " << name(*pair) << " are taken"
+                   << (better.size() == 1 ? "" : by_cost ? ", of those better by the paths' cost" : ", of those better by the reads")
+                   << endl;
+            return pair->of;
+        }
+    }
+    report << "so none are taken" << (better.size() > 1 ? ", as the reads do not say which" : "") << endl;
+    return nullopt;
 }
 
 vector<AlleleProposal> AssemblyProposer::propose_strands(

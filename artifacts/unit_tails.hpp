@@ -83,12 +83,16 @@ constexpr size_t MOST_TAIL = 1'000;
 /// The least reads at each end of an overlap, and that fit it better than each rival, for it to be a join.
 constexpr size_t TAIL_READS = 3;
 
+/// The most sets of open joins that are looked at. Where there are more, none are, and it is reported.
+constexpr size_t MOST_OPEN_SETS = 16;
+
 /// A graph of unitigs without the tails that keep joins out.
 struct TailGraphs {
     /// With the joins that reads go across (`TailOverlap::taken`).
     UnitigGraph graph;
-    /// With those that they leave open too (`TailOverlap::open`), where there are any.
-    optional<UnitigGraph> with_open;
+    /// With those that they leave open too (`TailOverlap::open`): one graph for each of the largest sets of them
+    /// in which no two are at one end of a unitig, as an end goes on to one other at most.
+    vector<UnitigGraph> with_open;
     size_t open = 0;
 };
 
@@ -102,7 +106,7 @@ struct WithoutTails : TailGraphs {
     size_t tails = 0;
     size_t alone = 0;
     vector<TailOverlap> overlaps;
-    /// Why not all of them were looked at, if so. Then no tail is left off.
+    /// Why not all of them were looked at, if so. Then none is left off but for a join that reads go across.
     string stopped;
 };
 
@@ -115,7 +119,7 @@ struct WithoutTails : TailGraphs {
  * overlapping those before it. `align` then says which unitigs the end overlaps without its tail, as
  * `trace_unit` finds overlaps. One that reads vouch for (`TailOverlap::taken`) is in
  * `UnitigGraph::tail_joins`, and both unitigs are without their tails there. One that they leave open is so in
- * `TailGraphs::with_open` alone: whether it is right is for the paths to show. All else is as it was: an end
+ * graphs of `TailGraphs::with_open` alone: whether it is right is for the paths to show. All else is as it was: an end
  * that overlaps another unitig with its tail keeps it, as does one of a unitig with little else.
  *
  * `options.joining_reads` are the reads. Without them, or without `UnitigGraph::lone`, nothing is done.
@@ -139,8 +143,8 @@ public:
         }
         TailGraphs graphs = made ? *made : TailGraphs{.graph = whole};
         graphs.graph.share = whole.share;
-        if (graphs.with_open) {
-            graphs.with_open->share = whole.share;
+        for (UnitigGraph& with : graphs.with_open) {
+            with.share = whole.share;
         }
         return graphs;
     }

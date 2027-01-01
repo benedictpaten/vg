@@ -1149,9 +1149,9 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         REQUIRE(found.overlaps.size() == 1);
         REQUIRE(found.overlaps[0].rivals[0].join < found.overlaps[0].rivals[0].link);
         REQUIRE((!found.overlaps[0].taken() && found.overlaps[0].open() && found.open == 1));
-        REQUIRE((as_it_was(found) && found.with_open));
+        REQUIRE((as_it_was(found) && found.with_open.size() == 1));
         REQUIRE(!right(found.graph, reads_of({2'000, 1'000}, false)));
-        REQUIRE(right(*found.with_open, reads_of({2'000, 1'000}, false)));
+        REQUIRE(right(found.with_open[0], reads_of({2'000, 1'000}, false)));
     }
     SECTION("Nothing changes where the ends overlap by another length as well") {
         TailOverlap overlap{.bases = 12'000, .across = {9, 9}, .rivals = {{.join = 9}}};
@@ -1234,6 +1234,41 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
             REQUIRE(overlap.partners <= 2);
             REQUIRE((overlap.to != "y+" || overlap.borne_out()));
         }
+    }
+    SECTION("Joins that reads leave open are made together, but for those at one end") {
+        // The start of another unitig is like that of `y`, and elsewhere another end has a tail.
+        UnitigGraph graph = graph_of(false, false);
+        const string far = sequences.make(120'000), far_junk = sequences.make(8'000);
+        graph.links.clear();
+        graph.unitigs[2].second = y.substr(0, 20'000) + sequences.make(40'000);
+        graph.unitigs.emplace_back("far1", far.substr(0, 78'000) + far_junk);
+        graph.unitigs.emplace_back("far2", far.substr(60'000));
+        graph.reads.insert(graph.reads.end(), {20, 20});
+        graph.lone.insert(graph.lone.end(), {{0, 9'000}, {0, 0}});
+        const ReadSource reads = [&](const function<void(const string&)>& visit) {
+            reads_of({1'000, 3'000}, false)(visit);
+            visit(graph.unitigs[3].second.substr(71'000));
+            for (size_t at = 0; at + 15'000 <= far.size(); at += 1'000) {
+                visit(far.substr(at, 15'000));
+            }
+        };
+        const WithoutTails found = without(graph, reads);
+        INFO(tail_lines(found, "unit"));
+        REQUIRE((found.overlaps.size() == 3 && found.open == 3 && found.graph.tail_joins.empty()));
+        REQUIRE(found.with_open.size() == 2);
+        set<string> after_x;
+        for (const UnitigGraph& with : found.with_open) {
+            REQUIRE(with.tail_joins.size() == 2);
+            REQUIRE(with.unitigs[0].second.size() < graph.unitigs[0].second.size());
+            REQUIRE(with.unitigs[3].second.size() < graph.unitigs[3].second.size());
+            for (const UnitigGraph::TailJoin& join : with.tail_joins) {
+                REQUIRE((join.link.from == "x" || (join.link.from == "far1" && join.link.to == "far2")));
+                if (join.link.from == "x") {
+                    after_x.insert(join.link.to);
+                }
+            }
+        }
+        REQUIRE(after_x == set<string>{"y", "z"});
     }
     SECTION("A read is not charged for where it goes on past a unitig's end") {
         // `x` starts at 40,000, and most of the reads, of 50,000 bases, before that, where `z` goes on.

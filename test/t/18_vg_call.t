@@ -1676,7 +1676,7 @@ done
 EOF
   chmod +x tail.bin/hifiasm
   PATH=$PWD/tail.bin:$PATH pool_call > pool.near.vcf 2> pool.near.err
-  is "$(grep -c ': tail overlap .*: open$' pool.near.err) $(grep -c 'with the joins that reads leave open .*, so they are taken' pool.near.err) $(cksum < pool.vcf)" \
+  is "$(grep -c ': tail overlap .*: open$' pool.near.err) $(grep -c 'joins that reads leave open, all are the same, and there are none without them, so they are taken' pool.near.err) $(cksum < pool.vcf)" \
      "4 2 $(cksum < pool.near.vcf)" \
      "and joins unitigs past a tail where no read goes across if there are no paths otherwise, which gives the same alleles again"
   # An aligner that fails the first three times, so that the units of the pool are each traced alone.

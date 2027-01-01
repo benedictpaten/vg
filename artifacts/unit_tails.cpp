@@ -640,13 +640,10 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
     }
 
     // Only the tails that keep a join out are left off, each once, however many joins it keeps out.
-    auto joined_by_reads = [&](bool open_too) {
+    auto joined_by_reads = [&](const vector<size_t>& with) {
         UnitigGraph joined = graph;
         set<size_t> trimmed;
-        for (size_t i = 0; i < candidates.size(); ++i) {
-            if (!found.overlaps[i].taken() && !(open_too && found.overlaps[i].open())) {
-                continue;
-            }
+        for (const size_t i : with) {
             const auto& [x, y, bases, differences, others] = candidates[i];
             const bool to_tail = tail[flip(y)] > 0;
             joined.tail_joins.push_back(
@@ -665,10 +662,56 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
         }
         return joined;
     };
-    found.graph = joined_by_reads(false);
-    found.open = std::ranges::count_if(found.overlaps, &TailOverlap::open);
-    if (found.open > 0) {
-        found.with_open = joined_by_reads(true);
+    vector<size_t> taken, open;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        if (found.overlaps[i].taken()) {
+            taken.push_back(i);
+        } else if (found.overlaps[i].open()) {
+            open.push_back(i);
+        }
+    }
+    found.graph = joined_by_reads(taken);
+    found.open = open.size();
+    auto at_one_end = [&](size_t i, size_t j) {
+        const Candidate &one = candidates[i], &other = candidates[j];
+        return one.from == other.from || one.to == other.to || one.from == flip(other.to) || flip(one.to) == other.from;
+    };
+    // The largest sets that go together with each other and with those taken.
+    vector<vector<size_t>> sets{{}};
+    for (const size_t i : open) {
+        if (std::ranges::any_of(taken, [&](size_t j) { return at_one_end(i, j); })) {
+            continue;
+        }
+        set<vector<size_t>> next;
+        for (const vector<size_t>& before : sets) {
+            vector<size_t> together;
+            std::ranges::copy_if(before, std::back_inserter(together), [&](size_t j) { return !at_one_end(i, j); });
+            if (together.size() < before.size()) {
+                next.insert(before);
+            }
+            together.push_back(i);
+            next.insert(std::move(together));
+        }
+        // One that is a part of another is not one of the largest.
+        sets.clear();
+        for (const vector<size_t>& one : next) {
+            if (std::ranges::none_of(next, [&](const vector<size_t>& other) {
+                    return other.size() > one.size() && std::ranges::includes(other, one);
+                })) {
+                sets.push_back(one);
+            }
+        }
+        if (sets.size() > MOST_OPEN_SETS) {
+            found.stopped = "the joins that reads leave open go together in too many ways";
+            return found;
+        }
+    }
+    for (const vector<size_t>& together : sets) {
+        if (!together.empty()) {
+            vector<size_t> with = taken;
+            with.insert(with.end(), together.begin(), together.end());
+            found.with_open.push_back(joined_by_reads(with));
+        }
     }
     return found;
 }

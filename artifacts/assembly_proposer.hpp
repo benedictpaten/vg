@@ -1282,14 +1282,15 @@ private:
         array<optional<ScaffoldBoundPair>, 2> moves;
     };
 
-    /// Return whether the paths of a unit, for the site or run of the top-level sites `members` with `windows`,
-    /// are better with the `joins` joins that reads leave open (`TailGraphs::with_open`) than `without` them,
-    /// and report why, after `about`. The joins are kept only where the reads, aligned to both pairs of alleles,
-    /// say so (`choose_pair`), or where there are no paths without them.
-    bool better_with_open(const Parts& parts, const Selected& selected, const vector<size_t>& members,
-                          const array<optional<Window>, 2>& windows, const FoundPaths& without,
-                          const FoundPaths& with, const RealignRunner& run_tasks, const string& about,
-                          ostream& report) const;
+    /// Return which of `with`, the paths of a unit with each set of the joins that reads leave open
+    /// (`TailGraphs::with_open`), to take in place of those `without` them, if any, for the site or run of the
+    /// top-level sites `members` with `windows`, and report why, after `about`. One is taken only where the reads,
+    /// aligned to each pair of alleles, say that it is better than that without them, if there is one, and
+    /// than each other that is (`choose_pair`), or that it is as good and its paths cost less.
+    optional<size_t> best_with_open(const Parts& parts, const Selected& selected, const vector<size_t>& members,
+                                    const array<optional<Window>, 2>& windows, const FoundPaths& without,
+                                    const vector<optional<FoundPaths>>& with, const RealignRunner& run_tasks,
+                                    const string& about, ostream& report) const;
 
     /// Return what the contig graph's paths need of `windows`, which has both strands'.
     static array<ScaffoldGuide, 2> guides_of(const array<optional<Window>, 2>& windows);
