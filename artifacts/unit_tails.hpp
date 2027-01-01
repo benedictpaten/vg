@@ -74,8 +74,9 @@ struct TailOverlap {
     /// (`OverlapReads::vouched`).
     bool taken() const { return borne_out() && reads.vouched(); }
     /// Whether the reads leave it open, which they do wherever it is longer than they are: those at its ends are
-    /// also there where the two end in copies of a repeat.
-    bool open() const { return borne_out() && !reads.vouched(); }
+    /// also there where the two end in copies of a repeat. It is not open where they say that it is none
+    /// (`OverlapReads::refuted`).
+    bool open() const { return borne_out() && !reads.vouched() && !reads.refuted(); }
 };
 
 /// The most bases at a unitig's end that one read alone may hold without them being a tail.

@@ -1337,7 +1337,10 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         INFO(tail_lines(found, "unit"));
         REQUIRE(found.overlaps.size() == 1);
         REQUIRE((found.overlaps[0].across[0] >= TAIL_READS && found.overlaps[0].across[1] >= TAIL_READS));
-        REQUIRE((found.overlaps[0].reads.across == 0 && found.overlaps[0].open()));
+        // Reads that are long enough to go across all go another way.
+        REQUIRE((found.overlaps[0].reads.across == 0 && found.overlaps[0].reads.refuted()));
+        REQUIRE((found.overlaps[0].borne_out() && !found.overlaps[0].open() && found.with_open.empty() && found.open == 0));
+        REQUIRE(tail_lines(found, "unit").find(": left, as reads go another way\n") != string::npos);
         REQUIRE((found.graph.unitigs == graph.unitigs && found.graph.tail_joins.empty()));
     }
     SECTION("Nothing changes where too few reads are at an end of the overlap") {

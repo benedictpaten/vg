@@ -58,6 +58,12 @@ struct OverlapReads {
     bool vouched(size_t least = 2) const {
         return tested && across >= least && across > other_after && across > other_before;
     }
+    /// Whether the reads say that it is none: fewer than `least` go across it, and more go another way at either
+    /// end. Each of those is long enough to have been across. Where an end goes on to both strands' sequences the
+    /// other strand's go another way too, but then about as many go across.
+    bool refuted(size_t least = 2) const {
+        return tested && across < least && (other_after > across || other_before > across);
+    }
 };
 
 /**

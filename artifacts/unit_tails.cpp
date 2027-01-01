@@ -741,7 +741,8 @@ string tail_lines(const WithoutTails& found, const string& about) {
                   << overlap.reads.other_after << " after and " << overlap.reads.other_before << " before"
                   << (overlap.reads.tested ? "" : ", untested");
         }
-        lines << ": " << (overlap.taken() ? "taken" : overlap.open() ? "open" : !overlap.clear() ? "left, ambiguous" : "left") << endl;
+        lines << ": " << (overlap.taken() ? "taken" : overlap.open() ? "open" : !overlap.clear() ? "left, ambiguous"
+                          : overlap.borne_out() ? "left, as reads go another way" : "left") << endl;
     }
     return lines.str();
 }
