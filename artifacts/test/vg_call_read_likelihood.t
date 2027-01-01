@@ -1803,15 +1803,13 @@ GQN_JOIN=$(awk -F'\t' '
   $1 == "A" && ($3 in vcf) {
     if (seen[$3]) next
     seen[$3] = 1; ++total
-    if (vcf[$3] == "." && $6 != ".") ++bad
+    if (vcf[$3] != $6) ++bad
   }
   END { print total+0, bad+0 }' nest_hap_anchors.vcf nest_hap_anchors.tsv)
 is $(if [ $(echo "$GQN_JOIN" | cut -d' ' -f1) -gt 0 ]; then echo 1; else echo 0; fi) "1" \
    "the nested fixture offers snarls to join gqn against GQN"
-# The site's flat records here hold alleles that are not one allele of the site each, so they
-# write GQN as '.' by design; its anchor still gives the site's gqn.
-is $(echo "$GQN_JOIN" | cut -d' ' -f2) "1" \
-   "the anchor gives the site's gqn where its flat records write GQN as ."
+is $(echo "$GQN_JOIN" | cut -d' ' -f2) "0" \
+   "the anchor and the flat records of a site give the same GQN"
 
 # reliability is a DERIVED column -- the mean of the site's own R-row scores -- so it must agree
 # with them exactly, or a consumer that filters on it is filtering on something else. Checked
@@ -2346,23 +2344,19 @@ is "$?" 0 "vg call runs on the mosaic structural fixture"
 # --- the hierarchy rules -----------------------------------------------------
 # A parent/child haplotype change has two boundaries and both belong to the child: Cs going in, Ce
 # coming out. The child run must not start at the PARENT's end, past every one of its own sites.
-is $(awk '/enters a child/ {print ($0 ~ /: [1-9][0-9]* boundaries/) ? 1 : 0}' fx.err) "1" \
-   "a run boundary where the walk ENTERS a child snarl is exercised"
+# The strand that goes into a child here is in an inversion, whose child has no row of its own (below).
+is $(awk '/enters a child/ {print ($0 ~ /: 0 boundaries/) ? 1 : 0}' fx.err) "1" \
+   "no run boundary is put where a walk enters a child snarl backwards"
 is $(awk '/enters a child/ {print ($0 ~ /, [1-9][0-9]* where it leaves/) ? 1 : 0}' fx.err) "1" \
    "and one where it LEAVES a child snarl"
 
 # --- the inversion -----------------------------------------------------------
-# A row whose start contradicts the direction the fragment arrived in cannot join its predecessor:
-# X+ followed by X- is not a walk. It is retried without the carry and breaks the fragment before
-# itself.
-is $(awk '/carried direction/ {print ($0 ~ /: [1-9][0-9]* rows/) ? 1 : 0}' fx.err) "1" \
-   "a row that can only be walked against the carried direction is exercised"
-# The same node in both orientations across a fragment boundary -- the inversion boundary itself.
-is $(awk -F'\t' '/^H\t/ {n++; s[n]=$3; f[n]=$4; a[n]=$7; b[n]=$8}
-     END {for (i=1; i<n; i++) if (s[i]==s[i+1] && int(b[i]/2)==int(a[i+1]/2) && b[i]!=a[i+1]) {
-            print (f[i] != f[i+1]) ? 1 : 0; exit }
-          print "no such pair"}' fx.mosaic.tsv) "1" \
-   "where consecutive rows enter one node from opposite sides, the fragment breaks between them"
+# A strand that crosses the site inside the inversion against its orientation has no row of that site's:
+# the row across the top-level site is the whole walk there, and the fragment does not break.
+is "$(grep -c '1 nested sites a strand crosses against their orientation' fx.err)/$(grep -c ' 0 rows walked against the carried direction' fx.err)" "1/1" \
+   "a nested site crossed against its orientation is inside one row across its top-level site"
+is "$(awk -F'\t' '/^H\t/ {print $3 "/" $4}' fx.mosaic.tsv | sort -u | tr '\n' ' ')" "0/0 1/0 " \
+   "so each strand is one fragment, through the inversion too"
 
 # --- what a consumer relies on ----------------------------------------------
 # A join is the thing x.gbz cannot test: one segment per thread there, so no junction exists.
