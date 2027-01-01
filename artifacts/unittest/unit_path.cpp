@@ -1292,6 +1292,37 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         REQUIRE(without(graph_of(false, false), reads).near == 1);
         REQUIRE(looked > 0);
     }
+    SECTION("The reads can be aligned a few at a time, and it is looked for once for all that have paths there") {
+        size_t most = 0, times = 0;
+        const PathAligner align = [&](const vector<NamedBases>& queries, const vector<NamedBases>& targets) {
+            size_t bases = 0;
+            for (const auto& [_, query] : queries) {
+                bases += query.size();
+            }
+            most = std::max(most, bases);
+            ++times;
+            return align_by_diagonals(queries, targets);
+        };
+        const ReadSource reads = reads_of({1'000, 3'000}, false);
+        const WithoutTails all = without_tails(graph_of(false, false), align_by_diagonals, align, {.joining_reads = reads});
+        REQUIRE((times == 2 && most > 200'000));
+        most = times = 0;
+        const WithoutTails few = without_tails(graph_of(false, false), align_by_diagonals, align,
+                                               {.joining_reads = reads, .reads_at_once = 50'000});
+        // Each is there both ways round.
+        REQUIRE((times > 4 && most <= 100'000));
+        REQUIRE(tail_lines(few, "unit") == tail_lines(all, "unit"));
+        REQUIRE((few.overlaps[0].taken() && few.graph.unitigs == all.graph.unitigs));
+        TrimmedGraph trimmed;
+        size_t made = 0;
+        const auto make = [&]() {
+            ++made;
+            return all.graph;
+        };
+        REQUIRE(trimmed.with({1.0, 0.5, 0.0}, make).share == vector<double>{1.0, 0.5, 0.0});
+        const UnitigGraph again = trimmed.with({0.0, 1.0, 1.0}, make);
+        REQUIRE((made == 1 && again.share == vector<double>{0.0, 1.0, 1.0} && again.unitigs == all.graph.unitigs));
+    }
     SECTION("Nothing is looked at without reads, or without what the layout says") {
         const ReadSource reads = reads_of({1'000, 3'000}, false);
         REQUIRE(without(graph_of(false, false), ReadSource()).looked_at == 0);

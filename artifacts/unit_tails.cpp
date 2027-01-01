@@ -80,23 +80,10 @@ struct ReadHit {
     }
 };
 
-/// Return the alignments of `reads` to `targets`, with where the differences are to the first `placed`.
-vector<ReadHit> hits_of(const vector<string>& reads, const vector<NamedBases>& targets, const PathAligner& align,
-                        size_t placed = 0) {
-    vector<NamedBases> queries;
-    for (size_t r = 0; r < reads.size(); ++r) {
-        queries.emplace_back(std::to_string(r) + "+", reads[r]);
-        queries.emplace_back(std::to_string(r) + "-", reverse_complement(reads[r]));
-    }
-    vector<ReadHit> hits;
-    if (queries.empty() || targets.empty()) {
-        return hits;
-    }
-    set<string> with_places;
-    for (size_t t = 0; t < placed; ++t) {
-        with_places.insert(targets[t].first);
-    }
-    for (PathHit& hit : align(queries, targets)) {
+/// Add to `hits` those of `found` that are long and like enough, with where the differences are to the targets
+/// that `with_places` has.
+void add_hits(vector<PathHit> found, const set<string>& with_places, vector<ReadHit>& hits) {
+    for (PathHit& hit : found) {
         const size_t aligned = hit.target_to - hit.target_from;
         if (aligned < LEAST_ALIGNED || hit.differences * LIKE > aligned) {
             continue;
@@ -109,6 +96,38 @@ vector<ReadHit> hits_of(const vector<string>& reads, const vector<NamedBases>& t
             one.differences_at = std::move(hit.differences_at);
         }
         hits.push_back(std::move(one));
+    }
+}
+
+/// Return the alignments of `reads` to `targets`, with where the differences are to the first `placed`. They are
+/// aligned `at_once` bases or fewer at a time, or one read.
+vector<ReadHit> hits_of(const vector<string>& reads, const vector<NamedBases>& targets, const PathAligner& align,
+                        size_t at_once, size_t placed = 0) {
+    vector<ReadHit> hits;
+    if (targets.empty()) {
+        return hits;
+    }
+    set<string> with_places;
+    for (size_t t = 0; t < placed; ++t) {
+        with_places.insert(targets[t].first);
+    }
+    vector<NamedBases> queries;
+    size_t held = 0;
+    auto look = [&]() {
+        add_hits(align(queries, targets), with_places, hits);
+        queries.clear();
+        held = 0;
+    };
+    for (size_t r = 0; r < reads.size(); ++r) {
+        if (held > 0 && held + reads[r].size() > at_once) {
+            look();
+        }
+        queries.emplace_back(std::to_string(r) + "+", reads[r]);
+        queries.emplace_back(std::to_string(r) + "-", reverse_complement(reads[r]));
+        held += reads[r].size();
+    }
+    if (held > 0) {
+        look();
     }
     return hits;
 }
@@ -225,7 +244,7 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
             found.stopped = "the ends have more reads than are looked at";
             return found;
         }
-        const vector<ReadHit> hits = hits_of(*reads, graph.unitigs, align_reads);
+        const vector<ReadHit> hits = hits_of(*reads, graph.unitigs, align_reads, options.reads_at_once);
         vector<size_t> least(reads->size(), numeric_limits<size_t>::max());
         for (const ReadHit& hit : hits) {
             least[hit.read] = std::min(least[hit.read], hit.cost);
@@ -475,7 +494,7 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
     }
     map<string, vector<ReadHit>> on_ways;
     vector<size_t> least(reads->size(), numeric_limits<size_t>::max());
-    for (ReadHit& hit : hits_of(*reads, ways, align_reads, joined_ways)) {
+    for (ReadHit& hit : hits_of(*reads, ways, align_reads, options.reads_at_once, joined_ways)) {
         least[hit.read] = std::min(least[hit.read], hit.cost);
         on_ways[hit.target].push_back(std::move(hit));
     }

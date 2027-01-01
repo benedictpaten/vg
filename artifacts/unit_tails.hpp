@@ -14,6 +14,7 @@
 #include <array>
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -111,6 +112,24 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
 /// Return the lines, each after `about`, that say what `found` has: how many ends were looked at, and each
 /// overlap, taken or not. There are none where there was nothing to look at.
 string tail_lines(const WithoutTails& found, const string& about);
+
+/// An assembly's graph without its tails, which is looked for once, however many units and sites have paths
+/// through it.
+class TrimmedGraph {
+public:
+    /// Return what `make` returned the first time, with `share` as its `UnitigGraph::share`.
+    UnitigGraph with(const vector<double>& share, const function<UnitigGraph()>& make) {
+        if (!made) {
+            made = make();
+        }
+        UnitigGraph graph = *made;
+        graph.share = share;
+        return graph;
+    }
+
+private:
+    optional<UnitigGraph> made;
+};
 
 }
 

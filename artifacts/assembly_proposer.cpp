@@ -253,6 +253,8 @@ struct AssemblyProposer::Unit {
     string report;
     /// The alleles its finish offered for proposal, scaffolded.
     vector<ScaffoldedAllele> alleles;
+    /// The graph of its assembly without tails, one for all the units of a pool.
+    shared_ptr<TrimmedGraph> trimmed;
     /// The top-level sites in a site its finish made again with an assembled allele. A unit's
     /// growths reach only sites on its own windows, which no other unit's share, so each unit
     /// keeps its own.
@@ -3648,6 +3650,10 @@ void AssemblyProposer::finish_pool(const Parts& parts, const vector<StagedSite*>
                                    AssemblyCounts& counts, ostream& report,
                                    const RealignRunner& run_tasks) const {
     Unit& first = *pool.front();
+    const auto trimmed = make_shared<TrimmedGraph>();
+    for (Unit* unit : pool) {
+        unit->trimmed = trimmed;
+    }
     auto charge = [](Unit& unit) {
         for (Assembly& assembly : unit.assemblies) {
             assembly.result.unitigs.share = own_shares(assembly.result.unitig_reads, unit.own_reads);
@@ -4810,8 +4816,10 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
     const UnitPathOptions how = path_options(options, assemblies.front().directory);
     UnitigGraph graph = assembled.unitigs;
     if (together.size() > 1) {
-        graph = tails_left_off(assembled.unitigs, align, pool.front()->directory, how, options.hifi,
-                               "[vg call] assembly: pool of " + together.front().unit->name, report);
+        graph = pool.front()->trimmed->with(assembled.unitigs.share, [&]() {
+            return tails_left_off(assembled.unitigs, align, pool.front()->directory, how, options.hifi,
+                                  "[vg call] assembly: pool of " + together.front().unit->name, report);
+        });
     }
     // Grow a unit to where the assembly has what is called next to it, and return whether it did.
     auto grow = [&](Traced& one) {
@@ -4983,8 +4991,11 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
         const PathAligner align = minimap2_aligner(unit.directory, omp_get_max_threads());
         try {
             const UnitPathOptions how = path_options(options, unit.assemblies.front().directory);
-            const UnitigGraph graph = tails_left_off(unit.assemblies.front().result.unitigs, align, unit.directory,
-                                                     how, options.hifi, "[vg call] assembly unit " + unit.name, report);
+            const UnitigGraph& assembled = unit.assemblies.front().result.unitigs;
+            const UnitigGraph graph = unit.trimmed->with(assembled.share, [&]() {
+                return tails_left_off(assembled, align, unit.directory, how, options.hifi,
+                                      "[vg call] assembly unit " + unit.name, report);
+            });
             paths = trace_unit(graph, named, guides, align, how);
             try {
                 if (optional<GrownGuides> grown = grown_to_assembly(graph, named, guides, candidates, align)) {

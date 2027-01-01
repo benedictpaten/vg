@@ -162,6 +162,9 @@ struct UnitPathOptions {
     /// the assembler links to nothing, only these say whether the two are next to each other or hold copies
     /// of a repeat: the overlap is a step only where they go across it (`OverlapReads::vouched`).
     ReadSource joining_reads;
+    /// The most bases of these that are aligned at once, where they are aligned. The aligner holds them, both
+    /// ways round.
+    size_t reads_at_once = 200'000'000;
     /// Whether paths may have gaps, two in all, between the ends of any unitigs. These are not
     /// alleles to call: they say how far the graph carries the paths from each flank, where none goes
     /// from flank to flank. Nothing is declined as one path, nor filled in, then.
