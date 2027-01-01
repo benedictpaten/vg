@@ -1864,7 +1864,12 @@ UnitPaths UnitTracer::alleles_of(const PathAnswer& answer, const vector<int>& ta
     }
     drop_flanks(best.alleles);
     best.left_out = fill_ends(best.alleles);
-    mark_crossings(best.alleles, links);
+    // An end without its tail goes on to what it is joined to, as one that the assembler links does.
+    vector<UnitigLink> ways = links;
+    for (const UnitigGraph::TailJoin& join : tail_joins) {
+        ways.push_back(join.link);
+    }
+    mark_crossings(best.alleles, ways);
     return best;
 }
 

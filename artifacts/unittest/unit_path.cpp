@@ -1350,6 +1350,41 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
     }
 }
 
+TEST_CASE("The strands could cross where an end without its tail goes on to the unitigs that another is linked to",
+          "[assembly_proposer][unit_path][unit_tails]") {
+    Sequences sequences;
+    // The strands are the same from 60,000 to 72,000, where the unitigs before it end and those after it start.
+    const string before = sequences.make(60'000), same = sequences.make(12'000), after = sequences.make(60'000);
+    const array<string, 2> strands{before + same + after, sequences.changed(before, 100) + same + sequences.changed(after, 100)};
+    array<ScaffoldGuide, 2> guides;
+    UnitigGraph graph{.reads = {20, 20, 20, 20}, .read_starts = 5e-4};
+    for (int strand = 0; strand < 2; ++strand) {
+        guides[strand] = ScaffoldGuide{strands[strand].substr(0, 40'000), sequences.make(1'000),
+                                       strands[strand].substr(92'000)};
+        graph.unitigs.emplace_back("x" + std::to_string(strand), strands[strand].substr(0, 72'000));
+        graph.unitigs.emplace_back("y" + std::to_string(strand), strands[strand].substr(60'000));
+    }
+    vector<UnitigLink> ways;
+    for (const string from : {"x0", "x1"}) {
+        for (const string to : {"y0", "y1"}) {
+            ways.push_back({.from = from, .to = to, .overlap = 12'000});
+        }
+    }
+    auto crossings = [&]() {
+        const UnitPaths paths = trace_unit(graph, {}, guides, align_by_diagonals, {});
+        REQUIRE((paths.declined.empty() && paths.alleles[0] && paths.alleles[1]));
+        REQUIRE(paths.alleles[0]->bases == strands[0].substr(40'000, 52'000));
+        REQUIRE(paths.alleles[1]->bases == strands[1].substr(40'000, 52'000));
+        return std::ranges::count_if(paths.alleles[0]->provenance, [](const ScaffoldInterval& one) { return one.crossing > 0; });
+    };
+    graph.links = ways;
+    REQUIRE(crossings() == 1);
+    // The first two are of an end that had a tail.
+    graph.links = {ways[2], ways[3]};
+    graph.tail_joins = {{.link = ways[0]}, {.link = ways[1]}};
+    REQUIRE(crossings() == 1);
+}
+
 TEST_CASE("The reads that share enough with some sequences are found, either way round, unless they are too many",
           "[assembly_proposer][unit_path][unit_tails]") {
     Sequences sequences;
