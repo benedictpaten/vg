@@ -96,6 +96,51 @@ TEST_CASE("The stretch of a sequence that is like another has few differences fo
     // One in 5,000 does not, and one near the end does.
     hit.differences_at.insert(hit.differences_at.end(), {10'000, 15'000, 20'900});
     REQUIRE(hit.alike() == pair<size_t, size_t>(4'951, 20'900));
+
+    // Bases that one of the two lacks are as many differences as would have cost as much.
+    PathHit gapped{.query_from = 1'000, .query_to = 21'000, .differences_at = {14'000}, .gaps = {{14'000, 300}}};
+    REQUIRE(gapped.charged(1'000, 21'000) == 1);
+    REQUIRE(gapped.alike() == pair<size_t, size_t>(1'000, 21'000));
+    gapped.gaps[0].second = 8'000;
+    REQUIRE(gapped.charged(1'000, 21'000) == 17);
+    REQUIRE((gapped.charged(1'000, 14'000) == 0 && gapped.charged(14'001, 21'000) == 0));
+    REQUIRE(gapped.alike() == pair<size_t, size_t>(1'000, 14'000));
+}
+
+TEST_CASE("A flank is not placed on a copy of the end of it where the unitig has all of it elsewhere",
+          "[assembly_proposer][unit_path]") {
+    Sequences sequences;
+    // The flank of strand 0 differs from its unitig at 20 bases. Further on that has the last 14,000 bases
+    // of the flank again, with none.
+    const string before = sequences.make(40'000), after = sequences.make(40'000);
+    const string first = sequences.make(30'000), second = sequences.make(20'000);
+    const string called = sequences.changed(before, 2'000), copy = called.substr(26'000);
+    const string other = sequences.changed(first + second, 500);
+    auto trace = [&](const string& has) {
+        const array<ScaffoldGuide, 2> guides{ScaffoldGuide{called, sequences.make(1'000), after},
+                                             ScaffoldGuide{sequences.changed(before, 300), sequences.make(1'000),
+                                                           sequences.changed(after, 300)}};
+        const UnitigGraph graph{.unitigs = {{"a", has + first + copy + second + after},
+                                            {"b", guides[1].before + other + guides[1].after}},
+                                .links = {}, .reads = {20, 20}, .read_starts = 5e-4};
+        return trace_unit(graph, {}, guides, align_by_diagonals);
+    };
+    SECTION("It is in one piece there") {
+        const UnitPaths paths = trace(before);
+        REQUIRE((paths.declined.empty() && paths.alleles[0] && paths.alleles[1]));
+        REQUIRE(paths.alleles[0]->bases == first + copy + second);
+        REQUIRE(paths.alleles[1]->bases == other);
+    }
+    SECTION("It is in two pieces there, with 4,000 others in place of 3,000 between them") {
+        const UnitPaths paths = trace(before.substr(0, 25'000) + sequences.make(4'000) + before.substr(28'000));
+        REQUIRE((paths.declined.empty() && paths.alleles[0] && paths.alleles[1]));
+        REQUIRE(paths.alleles[0]->bases == first + copy + second);
+    }
+    SECTION("A unitig that starts inside the flank lacks none of it") {
+        const UnitPaths paths = trace(before.substr(30'000));
+        REQUIRE((paths.declined.empty() && paths.alleles[0] && paths.alleles[1]));
+        REQUIRE(paths.alleles[0]->bases == first + copy + second);
+    }
 }
 
 TEST_CASE("The alleles of a unit are the cheapest flow of two through its unitigs",

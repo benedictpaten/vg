@@ -69,10 +69,19 @@ vector<pair<size_t, uint64_t>> sampled_kmers(const string& bases) {
 
 }
 
+size_t PathHit::charged(size_t from, size_t to) const {
+    auto within = [&](size_t at) { return at >= from && at < to; };
+    size_t all = std::ranges::count_if(differences_at, within);
+    for (const auto& [at, bases] : gaps) {
+        all += within(at) ? bases / FLANK_LIKE : 0;
+    }
+    return all;
+}
+
 pair<size_t, size_t> PathHit::alike() const {
     pair<size_t, size_t> best(query_from, query_from);
     int64_t most = -1, now = 0;
-    size_t start = query_from, at = query_from;
+    size_t start = query_from, at = query_from, gap = 0;
     // Up to each difference, and then on from it unless it costs all that is before it.
     for (size_t i = 0; i <= differences_at.size(); ++i) {
         const size_t next = i < differences_at.size() ? differences_at[i] : query_to;
@@ -83,6 +92,9 @@ pair<size_t, size_t> PathHit::alike() const {
             best = {start, next};
         }
         now -= (int64_t)FLANK_LIKE;
+        if (gap < gaps.size() && i < differences_at.size() && gaps[gap].first == next) {
+            now -= (int64_t)(gaps[gap++].second / FLANK_LIKE * FLANK_LIKE);
+        }
         if (now < 0) {
             now = 0;
             start = std::min(next + 1, query_to);
@@ -144,6 +156,7 @@ static PathAligner minimap2_with(const string& directory, int threads, const vec
                         }
                     } else if ((c == 'I' || c == 'D') && length >= 5) {
                         hit.differences_at.push_back(at);
+                        hit.gaps.emplace_back(at, length);
                     }
                     at += c == 'D' ? 0 : length;
                     length = 0;
@@ -744,6 +757,42 @@ size_t UnitTracer::bound_on(const string& target, const string& flank, const Pat
     return side == 0 ? hit.target_to + further : hit.target_from - further;
 }
 
+/// Return what each of `hits`, all of one flank on one target, costs: its differences, and for the flank
+/// from it on, away from the unit, that of the hits that go on from it in order, with the bases between two
+/// that either has as `PathHit::charged` counts them, or where it is less as many for the bases that both
+/// still have. Two in order overlap by `slack` bases at most. A target that ends inside the flank lacks none
+/// of it. The unit is after the flank on `side` 0.
+static vector<double> flank_costs(const vector<PathHit>& hits, int side, size_t slack) {
+    // How far each is, on the flank and on the target, from the unit to where it starts and ends.
+    auto span = [&](const PathHit& hit) {
+        return side == 0 ? array<size_t, 4>{hit.query_length - hit.query_to, hit.query_length - hit.query_from,
+                                            hit.target_length - hit.target_to, hit.target_length - hit.target_from}
+                         : array<size_t, 4>{hit.query_from, hit.query_to, hit.target_from, hit.target_to};
+    };
+    vector<size_t> order(hits.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::ranges::sort(order, std::greater(), [&](size_t h) { return span(hits[h])[0]; });
+    vector<double> costs(hits.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+        const PathHit& hit = hits[order[i]];
+        const auto [_, flank_end, target_start, target_end] = span(hit);
+        size_t missing = std::min(hit.query_length - flank_end, hit.target_length - target_end) / FLANK_LIKE;
+        double least = (double)missing;
+        for (size_t j = 0; j < i; ++j) {
+            const auto next = span(hits[order[j]]);
+            if (next[0] + slack >= flank_end && next[2] + slack >= target_end && next[1] > flank_end && next[3] > target_end) {
+                missing = std::max(next[0] - std::min(next[0], flank_end), next[2] - std::min(next[2], target_end)) / FLANK_LIKE;
+                least = std::min(least, (double)missing + costs[order[j]]);
+            }
+        }
+        costs[order[i]] = (double)hit.differences + least;
+        for (const auto& [at, bases] : hit.gaps) {
+            costs[order[i]] += (double)(bases / FLANK_LIKE);
+        }
+    }
+    return costs;
+}
+
 void UnitTracer::find_flanks() {
     // The unitigs and then the contigs, which `FlankFit::unitig` counts on through here.
     vector<NamedBases> targets = unitigs;
@@ -764,7 +813,25 @@ void UnitTracer::find_flanks() {
             flanks.emplace_back(name + "_L", before.substr(before.size() - std::min(most, before.size())));
             flanks.emplace_back(name + "_R", guides[strand].after.substr(0, most));
         }
-        for (const PathHit& hit : align(flanks, targets)) {
+        const vector<PathHit> all = align(flanks, targets);
+        // What each costs, by those of the same flank and target.
+        map<pair<string, string>, vector<size_t>> together;
+        for (size_t h = 0; h < all.size(); ++h) {
+            together[{all[h].query, all[h].target}].push_back(h);
+        }
+        vector<double> costs(all.size());
+        for (const auto& [names, places] : together) {
+            vector<PathHit> hits;
+            for (const size_t h : places) {
+                hits.push_back(all[h]);
+            }
+            const vector<double> own = flank_costs(hits, names.first.back() == 'L' ? 0 : 1, options.end_slack);
+            for (size_t i = 0; i < places.size(); ++i) {
+                costs[places[i]] = own[i];
+            }
+        }
+        for (size_t h = 0; h < all.size(); ++h) {
+            const PathHit& hit = all[h];
             const int strand = hit.query[1] - '0';
             const int side = hit.query.back() == 'L' ? 0 : 1;
             // The target has to hold the end of the flank that is at the unit.
@@ -780,7 +847,7 @@ void UnitTracer::find_flanks() {
                 continue;
             }
             const FlankFit fit{
-                .unitig = target, .cost = (double)hit.differences + LENGTH_COST / (double)aligned,
+                .unitig = target, .cost = costs[h] + LENGTH_COST / (double)aligned,
                 .at = bound_on(targets[target].second, flanks[2 * strand + side].second, hit, side)};
             const auto [known, fresh] = found[whole][strand][side].try_emplace(target, fit);
             if (!fresh && pair(fit.cost, fit.at) < pair(known->second.cost, known->second.at)) {

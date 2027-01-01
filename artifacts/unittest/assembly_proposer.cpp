@@ -1735,6 +1735,32 @@ TEST_CASE("A unit grows to where its assembly has what is called next to it", "[
         graph.unitigs[0].second = reverse_complement(left + bases(350) + right.substr(0, 13'000));
         REQUIRE(grown()->moves[1] == ScaffoldBoundPair{21'800, 21'900});
     }
+    SECTION("It moves past bases that the assembly has and a flank lacks, though one alignment goes over them") {
+        // They are 2,500 bases before the unit.
+        graph.unitigs[0].second = reverse_complement(left.substr(0, 17'500) + bases(6'000) + left.substr(17'500)
+                                                     + bases(350) + right);
+        const PathAligner over_gaps = [&](const vector<NamedBases>& queries, const vector<NamedBases>& targets) {
+            vector<PathHit> hits;
+            for (const PathHit& hit : align(queries, targets)) {
+                if (!hits.empty() && hits.back().query == hit.query && hits.back().target == hit.target
+                    && hit.query_from <= hits.back().query_to + 20 && hit.target_from > hits.back().target_to) {
+                    PathHit& last = hits.back();
+                    last.differences_at.push_back(hit.query_from);
+                    last.gaps.emplace_back(hit.query_from, hit.target_from - last.target_to);
+                    last.differences = last.differences_at.size();
+                    last.query_to = hit.query_to;
+                    last.target_to = hit.target_to;
+                } else {
+                    hits.push_back(hit);
+                }
+            }
+            return hits;
+        };
+        const auto made = grown_to_assembly(graph, {}, guides, candidates, over_gaps);
+        REQUIRE(made);
+        REQUIRE(made->moves[0] == ScaffoldBoundPair{15'800, 15'800});
+        REQUIRE(!made->moves[1]);
+    }
     SECTION("It is not held by the unitig of the other strand") {
         // The second strand's flank is like the first's but for one base in 100 of 3,500 and one in 1,000
         // from there on. Its own unitig has none of these, and is unlike what is called next to the unit.

@@ -90,9 +90,15 @@ struct PathHit {
     size_t differences = 0;
     /// Where on the query each of them is, in order.
     vector<size_t> differences_at;
+    /// Where on the query each insertion or deletion of them is, in order, and how many bases it has.
+    vector<pair<size_t, size_t>> gaps;
+
+    /// How many differences there are from `from` to before `to` on the query, where each `FLANK_LIKE` bases
+    /// that one of the two has and the other lacks are one more.
+    size_t charged(size_t from, size_t to) const;
 
     /// The stretch of the query, from its first base to one past its last, that is like the target: the
-    /// one with the most bases less `FLANK_LIKE` for each difference in it.
+    /// one with the most bases less `FLANK_LIKE` for each difference in it, as `charged` counts them.
     pair<size_t, size_t> alike() const;
 };
 
@@ -315,7 +321,8 @@ void mark_crossings(array<optional<ScaffoldedAllele>, 2>& alleles, const vector<
  *   the two ends to the contig, and 1. The contig's bases go in the gap. There is none between
  *   unitigs that the assembler links.
  * - A flank fit, at either end, costs the differences between the unitig and the nearest
- *   `UnitPathOptions::near_flank` bases of the strand's flank, 10 kb over the bases aligned, and
+ *   `UnitPathOptions::near_flank` bases of the strand's flank, 10 kb over the bases aligned, one for each
+ *   `FLANK_LIKE` bases of the flank that the unitig goes on for and lacks, or has and the flank lacks, and
  *   how many more differences the unitig has to the whole of this strand's flank than to that of the
  *   other's. Where a contig holds the end of the flank and, further on, the near end of a unitig, it
  *   bridges the two as it does two unitigs.
