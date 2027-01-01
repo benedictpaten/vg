@@ -718,6 +718,14 @@ TEST_CASE("Alleles with open joins are taken only where the reads fit them bette
     REQUIRE(by("", without, {worse, without}) == "none: the reads against no joins");
     REQUIRE(by("", without, {rival, worse, right}) == "2: the reads between sets");
     REQUIRE(choose_open("", without, {rival, worse}).against.size() == 2);
+    // Of those that the best is better than, the ones that it is so by little but the score are near it.
+    REQUIRE(choose_open("", without, {right, rival}).near.empty());
+    const PairFit by_score = pair(1, 5'439, 89'225), by_places = pair(3, 5'440, 89'226);
+    const OpenChoice choice = choose_open("", without, {by_places, right, by_score, worse});
+    REQUIRE((choice.best == 1 && choice.near == vector<size_t>{2}));
+    REQUIRE(choose_open("", without, {right, right}).near.empty());
+    REQUIRE(reads_more(pair(0, 100, 50'000), pair(0, 100, 49'750)) == 0.5);
+    REQUIRE(reads_more(pair(0, 0, 0), pair(0, 100, 49'750)) == 0.0);
     // Two that are as good as each other, and two that are each better in something.
     REQUIRE(by("", without, {right, right}) == "none: a tie between sets");
     REQUIRE(by("", without, {right, pair(0, 5'439, 89'226)}) == "none: a tie between sets");

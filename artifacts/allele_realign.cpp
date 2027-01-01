@@ -448,6 +448,10 @@ PairChoice fits_better(const PairFit& other, const PairFit& pair) {
     return {!gains.empty(), gains.empty() ? "alike" : gains};
 }
 
+double reads_more(const PairFit& fit, const PairFit& other) {
+    return fit.placed == 0 || fit.score <= 0 ? 0.0 : (double)(fit.score - other.score) / ((double)fit.score / (double)fit.placed);
+}
+
 OpenChoice choose_open(const string& declined, const optional<PairFit>& without, const vector<optional<PairFit>>& with) {
     OpenChoice choice;
     const bool unopposed = declined == "nopath";
@@ -471,6 +475,15 @@ OpenChoice choose_open(const string& declined, const optional<PairFit>& without,
     for (const size_t i : better) {
         if (std::ranges::all_of(better, [&](size_t j) { return j == i || fits_better(*with[i], *with[j]).other; })) {
             choice.best = i;
+        }
+    }
+    auto alike = [](size_t one, size_t other) {
+        return std::max(one, other) - std::min(one, other) <= SAME_COUNT;
+    };
+    for (const size_t i : better) {
+        if (choice.best && i != *choice.best && alike(with[i]->placed, with[*choice.best]->placed)
+            && alike(with[i]->unexplained, with[*choice.best]->unexplained)) {
+            choice.near.push_back(i);
         }
     }
     choice.by = better.empty() || (better.size() == 1 && !unopposed) ? "the reads against no joins"

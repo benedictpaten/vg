@@ -1286,6 +1286,13 @@ private:
         array<optional<ScaffoldBoundPair>, 2> moves;
     };
 
+    /// A set of open joins, by its place in `TailGraphs::with_open`, and those that are as good but for the score
+    /// (`OpenChoice::near`).
+    struct OpenSet {
+        size_t best = 0;
+        vector<size_t> near;
+    };
+
     /// Return which of `with`, the paths of a unit with each set of the joins that reads leave open
     /// (`TailGraphs::with_open`), to take in place of those `without` them, if any, for the site or run of the
     /// top-level sites `members` with `windows`, and report why, after `about`. One is taken only where the reads,
@@ -1294,7 +1301,7 @@ private:
     /// are short of, and a join that is not taken would leave nothing to show that it was as good. Where there is
     /// no path without them (`nopath`) there is none for it to be better than, and the caller has to compare it
     /// with the scaffolder's. Where `without` is declined for anything else, none is taken.
-    optional<size_t> best_with_open(const Parts& parts, const Selected& selected, const vector<size_t>& members,
+    optional<OpenSet> best_with_open(const Parts& parts, const Selected& selected, const vector<size_t>& members,
                                     const array<optional<Window>, 2>& windows, const FoundPaths& without,
                                     const vector<optional<FoundPaths>>& with, const RealignRunner& run_tasks,
                                     const string& about, ostream& report) const;

@@ -213,7 +213,18 @@ struct OpenChoice {
     string by;
     /// How each was found against the pair without them (`fits_better`), where there is one.
     vector<PairChoice> against;
+    /// The others that fit better than without the joins too, and that the best is better than by score alone: they
+    /// place as many reads and have as many places that neither allele explains, but for `SAME_COUNT`. The reads
+    /// bear out that there is a join, and hardly which of these it is.
+    vector<size_t> near;
 };
+
+/// How many reads placed, or places that neither allele explains, two pairs that are alike in them can differ by.
+constexpr size_t SAME_COUNT = 1;
+
+/// Return how much more the reads' score of `fit` is than that of `other`, in units of the mean score of a read
+/// placed on `fit`, or 0 where none is.
+double reads_more(const PairFit& fit, const PairFit& other);
 
 /// Return which of `with`, what the reads say of each pair, to take in place of `without`. It has to fit better than
 /// that and than each other that does (`fits_better`): where the reads do not tell two of them apart, neither is taken.

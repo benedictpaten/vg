@@ -791,6 +791,43 @@ static optional<TailGraphs> tails_left_off(const UnitigGraph& graph, const PathA
     return without;
 }
 
+/// Mark on `paths`, those through `graph` with the joins `best` of `sets`, where the strands could go on the other
+/// way round with those of a set `near` it, as good but for the score, and say so in `report`, after `about`. No set
+/// has both ways, as two joins at one end are never made together.
+static void mark_near_sets(UnitPaths& paths, const UnitigGraph& graph, const vector<TailJoins>& sets, size_t best,
+                           const vector<size_t>& near, const string& about, ostream& report) {
+    if (near.empty()) {
+        return;
+    }
+    auto crossings = [&]() {
+        size_t marked = 0;
+        for (const ScaffoldInterval& stretch : paths.alleles[0]->provenance) {
+            marked += stretch.crossing > 0;
+        }
+        return marked;
+    };
+    vector<UnitigLink> ways = graph.links;
+    for (const size_t set : near) {
+        for (const UnitigGraph::TailJoin& join : sets[set].joins) {
+            ways.push_back(join.link);
+        }
+    }
+    for (const UnitigGraph::TailJoin& join : sets[best].joins) {
+        ways.push_back(join.link);
+    }
+    const size_t before = crossings();
+    for (optional<ScaffoldedAllele>& allele : paths.alleles) {
+        for (ScaffoldInterval& stretch : allele->provenance) {
+            stretch.crossing = 0;
+        }
+        // Another set's allele could be this strand's.
+        allele->one_piece = false;
+    }
+    mark_crossings(paths.alleles, ways);
+    report << about << ": only the score tells the open joins that are taken from " << near.size()
+           << " other sets, so the strands could change unitigs at " << crossings() << " places in place of " << before << endl;
+}
+
 /// Return the contigs of the contig GFA `file`, each its name there and its bases, in the order of
 /// the file: none where it cannot be read.
 static vector<pair<string, string>> gfa_contigs(const string& file) {
@@ -4998,7 +5035,7 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
     std::ranges::copy_if(pool, std::back_inserter(traced), [](const Unit* unit) { return unit->pool_paths.has_value(); });
     vector<map<string, size_t>> without;
     vector<optional<map<string, size_t>>> with(traced.size());
-    vector<optional<size_t>> best(traced.size());
+    vector<optional<OpenSet>> best(traced.size());
     for (size_t u = 0; u < traced.size(); ++u) {
         Unit& unit = *traced[u];
         without.push_back(unit.pool_paths->taken);
@@ -5009,7 +5046,7 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
                                      + (unit.span ? unit.span->label : sites[unit.members.front()]->id),
                                  report);
         if (best[u]) {
-            with[u] = unit.pool_open[*best[u]]->paths.taken;
+            with[u] = unit.pool_open[best[u]->best]->paths.taken;
         }
     }
     const vector<char> keeps = keeping_choices(without, with, [&](const string& unitig, const vector<size_t>& back) {
@@ -5022,7 +5059,9 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
     });
     for (size_t u = 0; u < traced.size(); ++u) {
         if (keeps[u]) {
-            FoundPaths& chosen = *traced[u]->pool_open[*best[u]];
+            FoundPaths& chosen = *traced[u]->pool_open[best[u]->best];
+            mark_near_sets(chosen.paths, assembled.unitigs, graphs.with_open, best[u]->best, best[u]->near,
+                           "[vg call] assembly unit " + traced[u]->name, report);
             traced[u]->pool_paths = std::move(chosen.paths);
             traced[u]->pool_moves = chosen.moves;
         }
@@ -5038,6 +5077,7 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
     FoundPaths chosen;
     // The same with each set of the joins that reads leave open.
     vector<optional<FoundPaths>> with_open;
+    vector<TailJoins> open_sets;
     UnitPaths& paths = chosen.paths;
     RunLengthCounts lengths;
     const bool with_pool = unit.pool_paths && unit.pool_windows == &windows;
@@ -5086,12 +5126,13 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
         const string about = "[vg call] assembly unit " + unit.name;
         try {
             const UnitigGraph& assembled = unit.assemblies.front().result.unitigs;
-            const TailGraphs graphs = unit.trimmed->of(assembled, [&]() {
+            TailGraphs graphs = unit.trimmed->of(assembled, [&]() {
                 return tails_left_off(assembled, align, unit.directory, how, options.hifi, about, report);
             });
             chosen = search(graphs.graph, about);
             report << overlap_lines(paths.unlinked, about);
-            for (const TailJoins& joins : graphs.with_open) {
+            open_sets = std::move(graphs.with_open);
+            for (const TailJoins& joins : open_sets) {
                 with_open.emplace_back();
                 const string set = about + " with open joins " + std::to_string(with_open.size());
                 const auto start = std::chrono::steady_clock::now();
@@ -5109,11 +5150,13 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
     }
     bool unopposed = false;
     if (!with_open.empty()) {
-        if (const optional<size_t> best = best_with_open(parts, selected, members, windows, chosen, with_open, run_tasks,
+        if (const optional<OpenSet> best = best_with_open(parts, selected, members, windows, chosen, with_open, run_tasks,
                                                          "[vg call] assembly unit " + unit.name + " site " + label,
                                                          report)) {
             unopposed = !paths.declined.empty();
-            chosen = std::move(*with_open[*best]);
+            chosen = std::move(*with_open[best->best]);
+            mark_near_sets(chosen.paths, unit.assemblies.front().result.unitigs, open_sets, best->best, best->near,
+                           "[vg call] assembly unit " + unit.name + " site " + label, report);
         }
     }
     if (with_pool && paths.open_shared > 0) {
@@ -5525,12 +5568,10 @@ static PairFit fit_of(const vector<ReadRecord>& region, const array<shared_ptr<c
                     [&](const string& name) { return by_record.contains(name); });
 }
 
-optional<size_t> AssemblyProposer::best_with_open(const Parts& parts, const Selected& selected,
-                                                  const vector<size_t>& members,
-                                                  const array<optional<Window>, 2>& windows,
-                                                  const FoundPaths& without, const vector<optional<FoundPaths>>& with,
-                                                  const RealignRunner& run_tasks, const string& about,
-                                                  ostream& report) const try {
+optional<AssemblyProposer::OpenSet> AssemblyProposer::best_with_open(
+        const Parts& parts, const Selected& selected, const vector<size_t>& members,
+        const array<optional<Window>, 2>& windows, const FoundPaths& without, const vector<optional<FoundPaths>>& with,
+        const RealignRunner& run_tasks, const string& about, ostream& report) const try {
     // Each pair that differs: which of `with` it is of, or nothing for that without them, and its alleles.
     struct Pair {
         optional<size_t> of;
@@ -5595,7 +5636,7 @@ optional<size_t> AssemblyProposer::best_with_open(const Parts& parts, const Sele
         report << (differing[0].of ? "all are the same, and there are none without them, so they are taken"
                                    : "all are the same as without them")
                << endl;
-        return differing[0].of;
+        return differing[0].of ? optional<OpenSet>(OpenSet{.best = *differing[0].of}) : nullopt;
     }
     vector<const StagedSite*> scored;
     for (const size_t member : members) {
@@ -5636,11 +5677,31 @@ optional<size_t> AssemblyProposer::best_with_open(const Parts& parts, const Sele
     const OpenChoice choice = choose_open(declined, as_it_is, fits);
     for (size_t i = 0; i < choice.against.size(); ++i) {
         report << name(differing[first + i]) << (choice.against[i].other ? " better" : " not better")
-               << " than without by " << choice.against[i].by << "; ";
+               << " than without by " << choice.against[i].by << ", by " << reads_more(*fits[i], *as_it_is)
+               << " reads' mean score; ";
     }
     report << "so " << (choice.best ? "those " + name(differing[first + *choice.best]) : string("none"))
-           << " are taken, decided by " << choice.by << endl << failed.str();
-    return choice.best ? differing[first + *choice.best].of : nullopt;
+           << " are taken, decided by " << choice.by;
+    if (!choice.best) {
+        report << endl << failed.str();
+        return nullopt;
+    }
+    optional<double> next;
+    for (size_t i = 0; i < fits.size(); ++i) {
+        if (i != *choice.best && (choice.against.empty() || choice.against[i].other)) {
+            const double more = reads_more(*fits[*choice.best], *fits[i]);
+            next = next ? std::min(*next, more) : more;
+        }
+    }
+    if (next) {
+        report << ", by " << *next << " reads' mean score more than the next";
+    }
+    report << endl;
+    OpenSet chosen{.best = *differing[first + *choice.best].of};
+    for (const size_t i : choice.near) {
+        chosen.near.push_back(*differing[first + i].of);
+    }
+    return chosen;
 } catch (const std::exception& error) {
     // The paths without them are still good.
     report << "none are taken, as they could not be compared: " << reason_of(error) << endl;
