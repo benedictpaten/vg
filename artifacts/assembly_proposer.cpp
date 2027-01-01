@@ -758,6 +758,14 @@ static string overlap_lines(const vector<UnlinkedOverlap>& unlinked, const strin
     return lines.str();
 }
 
+/// Return how long it is since `start` by the clock, for a report.
+static string since(const std::chrono::steady_clock::time_point& start) {
+    std::ostringstream text;
+    text << std::fixed << std::setprecision(1)
+         << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() << " s";
+    return text.str();
+}
+
 /// Return `graph` without the tails of its unitigs that keep two from being joined (`without_tails`), with
 /// what was looked at, and the time it took by the clock, written to `report`, each line after `about`. Return
 /// nothing where that fails.
@@ -4970,8 +4978,11 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
                << open + 1 << " of " << graphs.with_open.size() << " of the " << graphs.open
                << " joins of ends without tails that reads leave open" << endl;
         graph = std::move(graphs.with_open[open]);
+        const auto start = std::chrono::steady_clock::now();
         try {
             search_all(together, open);
+            report << "[vg call] assembly: pool of " << pool.front()->name << " with open joins " << open + 1
+                   << ": looked for in " << since(start) << endl;
         } catch (const std::exception& error) {
             // The paths without them are still good.
             report << "[vg call] assembly: pool of " << pool.front()->name << " with its open joins: "
@@ -5045,8 +5056,10 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
             for (const UnitigGraph& graph : graphs.with_open) {
                 with_open.emplace_back();
                 const string set = about + " with open joins " + std::to_string(with_open.size());
+                const auto start = std::chrono::steady_clock::now();
                 try {
                     with_open.back() = search(graph, set);
+                    report << set << ": looked for in " << since(start) << endl;
                 } catch (const std::exception& error) {
                     report << set << ": " << reason_of(error) << endl;
                 }
@@ -5543,6 +5556,7 @@ optional<size_t> AssemblyProposer::best_with_open(const Parts& parts, const Sele
     for (const size_t member : members) {
         scored.push_back(selected.top_level[member]);
     }
+    const auto aligning = std::chrono::steady_clock::now();
     const vector<ReadRecord> region = region_of(parts, scored, windows);
     vector<RealignTarget> targets;
     for (const Pair& pair : differing) {
@@ -5567,6 +5581,7 @@ optional<size_t> AssemblyProposer::best_with_open(const Parts& parts, const Sele
                << pair.fit.unspanned << " bases that no read runs through or filled in, " << pair.fit.placed
                << " reads placed, score " << pair.fit.score << " and path cost " << pair.cost << "; ";
     }
+    report << "aligned in " << since(aligning) << "; ";
     // Those better than without the joins, and of these the one that is better than each other. Two that differ
     // in which strand goes on to what are of the same bases but for where they join, and the reads fit them alike.
     // Then the paths' cost says, which is of what is at the joins, as it does between all other ways through a graph.
@@ -5594,12 +5609,15 @@ optional<size_t> AssemblyProposer::best_with_open(const Parts& parts, const Sele
                 return !choose_pair(other->fit, pair->fit).other && pair->cost < other->cost;
             })) {
             report << "so those " << name(*pair) << " are taken"
-                   << (better.size() == 1 ? "" : by_cost ? ", of those better by the paths' cost" : ", of those better by the reads")
+                   << ", decided by "
+                   << (by_cost ? "the paths' cost between sets" : better.size() > 1 ? "the reads between sets"
+                       : differing[0].of ? "there being no paths without them" : "the reads against no joins")
                    << endl;
             return pair->of;
         }
     }
-    report << "so none are taken" << (better.size() > 1 ? ", as the reads do not say which" : "") << endl;
+    report << "so none are taken, decided by "
+           << (better.empty() ? "the reads against no joins" : "a tie between sets") << endl;
     return nullopt;
 }
 
