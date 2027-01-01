@@ -679,6 +679,29 @@ TEST_CASE("A pair of alleles is replaced only where the reads find it at fault a
     REQUIRE(!better_pair(doubled, both));
 }
 
+TEST_CASE("A pair fits better only where it is better in something that reads say and worse in nothing",
+          "[allele_realign]") {
+    auto pair = [](size_t unexplained, size_t placed, int64_t score, size_t unspanned) {
+        return PairFit{.unexplained = unexplained, .unspanned = unspanned, .placed = placed, .score = score};
+    };
+    auto by = [](const PairFit& other, const PairFit& pair) {
+        const PairChoice choice = fits_better(other, pair);
+        return (choice.other ? "better: " : "not: ") + choice.by;
+    };
+    const PairFit without = pair(40, 1'000, 50'000, 500);
+    REQUIRE(by(pair(1, 1'100, 53'000, 500), without) == "better: places+placed+score");
+    REQUIRE(by(pair(40, 1'000, 50'001, 500), without) == "better: score");
+    REQUIRE(by(without, without) == "not: alike");
+    // A little less of any is enough against it, which `choose_pair` lets pass.
+    REQUIRE(by(pair(1, 1'000, 49'999, 500), without) == "not: score");
+    REQUIRE(by(pair(1, 999, 53'000, 500), without) == "not: placed");
+    REQUIRE(by(pair(41, 1'100, 49'000, 500), without) == "not: places+score");
+    // Nor is it better for what is left out of it, or with more that is filled in.
+    REQUIRE(by(pair(40, 1'000, 50'000, 0), without) == "not: alike");
+    REQUIRE(better_pair(pair(40, 1'000, 49'000, 0), without));
+    REQUIRE(by(pair(1, 1'100, 53'000, 501), without) == "not: bases");
+}
+
 TEST_CASE("A pair that leaves reads over is not kept for the bases of another that no read runs through",
           "[allele_realign]") {
     auto pair = [](size_t unexplained, size_t unspanned, int64_t score, size_t placed) {

@@ -428,6 +428,26 @@ PairChoice choose_pair(const PairFit& other, const PairFit& pair) {
     return choice;
 }
 
+PairChoice fits_better(const PairFit& other, const PairFit& pair) {
+    string gains, losses;
+    auto say = [](string& all, const char* what) {
+        all += (all.empty() ? "" : "+") + string(what);
+    };
+    auto compare = [&](bool better, bool worse, const char* what) {
+        if (better || worse) {
+            say(better ? gains : losses, what);
+        }
+    };
+    compare(other.unexplained < pair.unexplained, other.unexplained > pair.unexplained, "places");
+    compare(other.placed > pair.placed, other.placed < pair.placed, "placed");
+    compare(other.score > pair.score, other.score < pair.score, "score");
+    compare(false, other.unspanned > pair.unspanned, "bases");
+    if (!losses.empty()) {
+        return {false, losses};
+    }
+    return {!gains.empty(), gains.empty() ? "alike" : gains};
+}
+
 bool better_pair(const PairFit& other, const PairFit& pair) {
     return choose_pair(other, pair).other;
 }

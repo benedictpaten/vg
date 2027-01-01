@@ -5600,7 +5600,7 @@ optional<size_t> AssemblyProposer::best_with_open(const Parts& parts, const Sele
             continue;
         }
         if (!differing[0].of) {
-            const PairChoice choice = choose_pair(pair.fit, differing[0].fit);
+            const PairChoice choice = fits_better(pair.fit, differing[0].fit);
             report << name(pair) << (choice.other ? " better" : " not better") << " than without by " << choice.by << "; ";
             if (!choice.other) {
                 continue;
@@ -5611,11 +5611,11 @@ optional<size_t> AssemblyProposer::best_with_open(const Parts& parts, const Sele
     for (const Pair* pair : better) {
         bool by_cost = false;
         if (std::ranges::all_of(better, [&](const Pair* other) {
-                if (other == pair || choose_pair(pair->fit, other->fit).other) {
+                if (other == pair || fits_better(pair->fit, other->fit).other) {
                     return true;
                 }
                 by_cost = true;
-                return !choose_pair(other->fit, pair->fit).other && pair->cost < other->cost;
+                return !fits_better(other->fit, pair->fit).other && pair->cost < other->cost;
             })) {
             report << "so those " << name(*pair) << " are taken"
                    << ", decided by "
@@ -5836,8 +5836,9 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                                                    ? others[strand]->fill_bases
                                                    : alleles[strand].second.size();
                         }
-                        const PairChoice choice = choose_pair(other, fit);
-                        check->worse = choice.other;
+                        // Where the paths are there only with joins that reads leave open, they have to be the better.
+                        PairChoice choice = check->unopposed ? fits_better(fit, other) : choose_pair(other, fit);
+                        check->worse = choice.other != check->unopposed;
                         compared = true;
                         line << "; score " << fit.score << " against the scaffolder's " << other.score
                              << ", which has " << other.unexplained << " places and "

@@ -199,6 +199,13 @@ struct PairChoice {
 /// call as it was, which is not taken for this: that it has more reads is no reason to drop an assembly.
 PairChoice choose_pair(const PairFit& other, const PairFit& pair);
 
+/// Return whether the reads fit `other` better than `pair` in any way and worse in none: in the places that neither
+/// allele explains, the reads placed and the score. Nor may more of `other` be filled in or have no read that runs
+/// through it, but that less does is no gain: so it is too where a stretch of a true allele is left out. This is for
+/// what only the reads can bear out, as a join that they do not go across. `PairChoice::by` has the gains, or
+/// what stands against it, or `alike`.
+PairChoice fits_better(const PairFit& other, const PairFit& pair);
+
 /// Return whether `choose_pair` takes `other`.
 bool better_pair(const PairFit& other, const PairFit& pair);
 
