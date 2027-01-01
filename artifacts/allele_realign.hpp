@@ -66,7 +66,8 @@ struct RealignParams {
 struct Realigned {
     /// For each allele, in the order given, the alignment of each read to it, by read name.
     vector<map<string, PackedAlignment>> by_allele;
-    /// Empty where every program ran, and otherwise what went wrong.
+    /// Empty where every program ran, and otherwise what went wrong and where the files of the
+    /// allele it went wrong with are kept (`keep_failed_run`).
     string error;
 };
 
@@ -79,15 +80,15 @@ void write_read(ostream& out, const string& name, const string& sequence, const 
  * Align `reads`, the records of the reads of a region, to each of `alleles`, each a new allele
  * with flanks.
  *
- * For each allele, a graph of one node holding the allele, and one path along it, is written,
- * its indexes are built and giraffe aligns the reads to it with `params.preset`, each with
- * `params.vg`, in a directory of its own made under TMPDIR, which is removed afterwards. The reads
- * are written in the order of their names, each under its number in that order, once for all the
- * alleles, and aligned in runs of giraffe, which `params.run_tasks` runs: each allele's reads in
- * one run, or split evenly into as many runs as `params.runs_at_once` shared among the alleles
- * asks for, each of at least `params.batch_reads` reads. The alignments are given back their
- * names. giraffe aligns a read the same way in any run and on any
- * number of threads, so the alignments do not depend on the runs.
+ * For each allele, a graph of one node holding the allele, and one path along it, is written, its
+ * indexes are built and giraffe aligns the reads to it with `params.preset`, each with `params.vg`,
+ * in a directory of its own made under TMPDIR, which is removed afterwards. The reads are written
+ * in the order of their names, each under its number in that order, once for all the alleles, and
+ * aligned in runs of giraffe, which `params.run_tasks` runs: each allele's reads in one run, or
+ * split evenly into as many runs as `params.runs_at_once` shared among the alleles asks for, each
+ * of at least `params.batch_reads` reads. The alignments are given back their names. giraffe aligns
+ * a read the same way in any run and on any number of threads, so the alignments do not depend on
+ * the runs.
  *
  * A read with more than one record is not aligned. A read has at most one alignment to an allele,
  * also where it fits two places there alike, and the alignment has the mapping quality that

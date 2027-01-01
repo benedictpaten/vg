@@ -19,13 +19,13 @@ void ReadPhaser::configure(bool enable, const ReadPhasingParams& settings) {
  * @return Whether `site` was filled. It is not filled for a site with no two distinct strands to
  * order, no read evidence, or no read that fits either allele.
  */
-static bool pair_evidence(const StagedSite& rec, const LinkageCollector::PhaseCall& pc,
+static bool pair_evidence(const StagedSite& rec, const PhaseCall& pc,
                           PhaseSite& site) {
     if (pc.ploidy != 2 || pc.trav_first < 0 || pc.trav_second < 0
         || pc.trav_first == pc.trav_second) {
         return false;
     }
-    const SiteScore* score = rec.score;
+    const SiteScore* score = rec.score.get();
     if (score == nullptr) {
         return false;
     }
@@ -70,7 +70,7 @@ void ReadPhaser::collect_sites(
     StagedSiteTable& staged, const PhaseTable& phases,
     const unordered_map<size_t, size_t>& phase_index, vector<PhaseSite>& sites,
     const function<size_t(const string& contig, size_t phase_set)>& phase_set_id) const {
-    const vector<LinkageCollector::PhaseCall>& calls = phases.calls();
+    const vector<PhaseCall>& calls = phases.calls();
     // Build the sites on several threads, a block of records at a time into each block's own
     // list. Then gather them in record order, numbering the phase sets as they are first seen.
     const vector<StagedSite*> records = staged.in_order(true);
@@ -102,7 +102,7 @@ void ReadPhaser::collect_sites(
     sites.reserve(total_sites);
     for (size_t b = 0; b < n_blocks; ++b) {
         for (size_t i = 0; i < block_sites[b].size(); ++i) {
-            const LinkageCollector::PhaseCall& pc = calls[block_calls[b][i]];
+            const PhaseCall& pc = calls[block_calls[b][i]];
             block_sites[b][i].phase_set = phase_set_id(pc.contig, pc.phase_set);
             sites.push_back(std::move(block_sites[b][i]));
         }
@@ -185,7 +185,7 @@ AssembledJunctions report_assembled_junctions(StagedSiteTable& staged, const Pha
     AssembledJunctions counts;
     vector<const StagedSite*> assembled;
     unordered_map<size_t, size_t> parent_of;
-    staged.for_each([&](StagedSite& site) {
+    staged.for_each([&](const StagedSite& site) {
         parent_of[site.record_key] = site.placement.parent_record_key;
         if (!site.dropped && site.has_assembled_alleles()) {
             assembled.push_back(&site);
@@ -205,7 +205,7 @@ AssembledJunctions report_assembled_junctions(StagedSiteTable& staged, const Pha
         if (at == phase_index.end()) {
             continue;
         }
-        const LinkageCollector::PhaseCall& own = phases.calls()[at->second];
+        const PhaseCall& own = phases.calls()[at->second];
         if (own.ploidy != 2 || own.trav_first < 0 || own.trav_first == own.trav_second) {
             continue;
         }
@@ -317,7 +317,7 @@ void ReadPhaser::split_phase_sets(
         added += places.size();
     }
     // The new names first, as finding a site's place reads the positions and not the phase sets.
-    for (LinkageCollector::PhaseCall& pc : phases.calls()) {
+    for (PhaseCall& pc : phases.calls()) {
         const auto found = starts.find(phase_set_id(pc.contig, pc.phase_set));
         if (found == starts.end()) {
             continue;
@@ -329,7 +329,7 @@ void ReadPhaser::split_phase_sets(
         }
     }
     for (PhaseSite& site : sites) {
-        const LinkageCollector::PhaseCall& pc = phases.calls()[phase_index.at(site.record_key)];
+        const PhaseCall& pc = phases.calls()[phase_index.at(site.record_key)];
         site.phase_set = phase_set_id(pc.contig, pc.phase_set);
     }
     strands.run_correlations() = RunCorrelationTable(sites);

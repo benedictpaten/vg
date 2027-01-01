@@ -27,9 +27,8 @@ static std::string fixed_decimal(double value, int digits) {
 
 using namespace std;
 
-ReadLikelihoodSnarlCaller::ReadLikelihoodSnarlCaller(const PathHandleGraph& graph,
-                                                     AlleleLikelihoodCalculator& likelihood_calculator)
-    : graph(graph), likelihood_calculator(likelihood_calculator) {
+ReadLikelihoodSnarlCaller::ReadLikelihoodSnarlCaller(AlleleLikelihoodCalculator& likelihood_calculator)
+    : likelihood_calculator(likelihood_calculator) {
 }
 
 ReadLikelihoodSnarlCaller::~ReadLikelihoodSnarlCaller() = default;
@@ -279,9 +278,9 @@ size_t reference_genotype_index(const vector<pair<vector<int>, double>>& scored,
 }
 
 /// The best scores among the genotypes of one multiset of groups. The own score of a genotype is
-/// its ln likelihood. Its shared score is its ln likelihood with the relative likelihood of each read
-/// for an allele replaced by the best relative likelihood of the read over the allele's group. Each
-/// score comes with the index, in the scored list, of the first genotype that has it.
+/// its ln likelihood. Its shared score is its ln likelihood with the relative likelihood of each
+/// read for an allele replaced by the best relative likelihood of the read over the allele's group.
+/// Each score comes with the index, in the scored list, of the first genotype that has it.
 struct MultisetBest {
     double shared;
     size_t by_shared;
@@ -657,21 +656,15 @@ string printed_quality(double quality) {
 
 void ReadLikelihoodSnarlCaller::write_vcf_fields(const vector<int>& site_to_scored,
                                                  const vector<int>& genotype,
-                                                 const SnarlCaller::CallInfo* call_info,
+                                                 const ReadLikelihoodCallInfo& call_info,
                                                  const string& sample_name,
                                                  vcflib::Variant& variant) const {
-    const auto* info = dynamic_cast<const ReadLikelihoodCallInfo*>(call_info);
-    if (info == nullptr) {
-        // Another genotyper called the site, so there is no matrix to report.
-        return;
-    }
-
-    add_format(variant, sample_name, "DP", std::to_string(info->n_reads));
+    add_format(variant, sample_name, "DP", std::to_string(call_info.n_reads));
     // BL says whether the reads fit any allele, which GQ does not, so a filter can combine the
     // two.
-    add_format(variant, sample_name, "BL", fixed_decimal(info->mean_best_ln, 2));
+    add_format(variant, sample_name, "BL", fixed_decimal(call_info.mean_best_ln, 2));
     // Write DR whether or not the depth term is on.
-    if (const double depth_ratio = written_depth_ratio(*info, site_to_scored, genotype);
+    if (const double depth_ratio = written_depth_ratio(call_info, site_to_scored, genotype);
         depth_ratio >= 0.0) {
         add_format(variant, sample_name, "DR", fixed_decimal(depth_ratio, 3));
     }
@@ -682,10 +675,10 @@ void ReadLikelihoodSnarlCaller::write_vcf_fields(const vector<int>& site_to_scor
     variant.format.push_back("AD");
     for (int k : site_to_scored) {
         long v = 0;
-        if (k >= 0 && (size_t)k < info->allele_support.size()) {
-            v = lround(info->allele_support[k]);
+        if (k >= 0 && (size_t)k < call_info.allele_support.size()) {
+            v = lround(call_info.allele_support[k]);
         }
-        variant.samples[sample_name]["AD"].push_back(info->pinned ? "." : std::to_string(v));
+        variant.samples[sample_name]["AD"].push_back(call_info.pinned ? "." : std::to_string(v));
     }
 
     // Leave GL out if a written allele was not scored. Also leave it out for a genotype with a
@@ -693,8 +686,8 @@ void ReadLikelihoodSnarlCaller::write_vcf_fields(const vector<int>& site_to_scor
     // would have the wrong length.
     const bool all_mapped = std::ranges::none_of(site_to_scored, [](int k) { return k < 0; });
     const bool genotype_has_marker = std::ranges::any_of(genotype, [](int a) { return a < 0; });
-    if (all_mapped && !genotype_has_marker && info->ploidy >= 1) {
-        if (vector<string> gl_strings = written_gl(*info, site_to_scored); !gl_strings.empty()) {
+    if (all_mapped && !genotype_has_marker && call_info.ploidy >= 1) {
+        if (vector<string> gl_strings = written_gl(call_info, site_to_scored); !gl_strings.empty()) {
             variant.format.push_back("GL");
             for (const string& gl : gl_strings) {
                 variant.samples[sample_name]["GL"].push_back(gl);
@@ -704,29 +697,29 @@ void ReadLikelihoodSnarlCaller::write_vcf_fields(const vector<int>& site_to_scor
 
     // A pinned genotype has no quality from the reads, so these are missing.
     const string missing = ".";
-    add_format(variant, sample_name, "GQ", info->pinned ? missing : printed_quality(info->gq));
+    add_format(variant, sample_name, "GQ", call_info.pinned ? missing : printed_quality(call_info.gq));
     // GQI is the gap the site's own likelihoods gave, before either discount. Re-genotyping
     // recomputes GQ, but not GQI.
     add_format(variant, sample_name, "GQI",
-               info->pinned ? missing : printed_quality(info->gq_undiscounted));
+               call_info.pinned ? missing : printed_quality(call_info.gq_undiscounted));
     // GQN is a fraction rather than a phred score, or "." where there was no gap to normalise.
     add_format(variant, sample_name, "GQN",
-               info->pinned || info->gq_fraction < 0.0 ? missing
-                                                       : fixed_decimal(info->gq_fraction, 3));
+               call_info.pinned || call_info.gq_fraction < 0.0 ? missing
+                                                       : fixed_decimal(call_info.gq_fraction, 3));
     // GP is in natural log, unlike GL, which the VCF specification puts in log10. The header says
     // so.
     add_format(variant, sample_name, "GP",
-               info->pinned ? missing : std::to_string(info->posterior));
+               call_info.pinned ? missing : std::to_string(call_info.posterior));
 
-    variant.quality = written_quality(*info, site_to_scored, genotype);
+    variant.quality = written_quality(call_info, site_to_scored, genotype);
 
     // Mark low-confidence records rather than dropping them, since the linkage model may move
     // their genotypes after this runs.
     variant.filter = "PASS";
-    if (info->n_reads == 0) {
+    if (call_info.n_reads == 0) {
         variant.filter = "noreads";
-    } else if (min_confidence > 0.0 && !info->pinned && info->gq_fraction >= 0.0
-               && info->gq_fraction < min_confidence) {
+    } else if (min_confidence > 0.0 && !call_info.pinned && call_info.gq_fraction >= 0.0
+               && call_info.gq_fraction < min_confidence) {
         variant.filter = "lowconf";
     }
 }
@@ -737,7 +730,7 @@ void ReadLikelihoodSnarlCaller::add_header_lines(SortedVCFWriter& writer) const 
         "overlapping the site\">");
     writer.add_format_line(
         "##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Reads whose best-fitting allele is "
-        "this one. **AD does not sum to DP**, for two reasons: a read fitting several alleles "
+        "this one. AD does not sum to DP, for two reasons: a read fitting several alleles "
         "equally splits its vote between them, and more importantly only alleles that reached this "
         "record get a column, while the genotyper scored every allele the site offered. At a site "
         "where many alleles were enumerated and few emitted, most reads best-fit something absent "
@@ -761,7 +754,7 @@ void ReadLikelihoodSnarlCaller::add_header_lines(SortedVCFWriter& writer) const 
         "##FORMAT=<ID=BL,Number=1,Type=Float,Description=\"Mean over reads of the best raw "
         "alignment score any allele gave them. Measures whether reads fit anything at this site, "
         "where GQ measures only the gap between the top two genotypes, so the two are nearly "
-        "independent. NOT normalised for site size or read overlap, so it is comparable between "
+        "independent. Not normalised for site size or read overlap, so it is comparable between "
         "calls at similar sites rather than across a whole genome\">");
     writer.add_format_line(
         "##FORMAT=<ID=GL,Number=G,Type=Float,Description=\"Genotype Likelihood, log10-scaled "
@@ -784,31 +777,21 @@ void ReadLikelihoodSnarlCaller::add_header_lines(SortedVCFWriter& writer) const 
         "scaling. Equals GQ under --no-share-quality, except where --depth-quality scales GQ\">");
     writer.add_format_line(
         "##FORMAT=<ID=GQN,Number=1,Type=Float,Description=\"Normalised Genotype Quality: the "
-        "likelihood-ratio gap as a fraction, in [0,1], of the gap this site could have produced "
-        "had every read fitted the call perfectly. Unlike GQ it means the same thing at any depth "
-        "and any ploidy, so one threshold works across a 5x diploid and a 15x haploid contig. GQ "
-        "cannot: it scales with depth, and it scales with ploidy the other way, because at ploidy "
-        "1 the runner-up genotype is a different allele outright and every read discriminates "
-        "fully, where a diploid heterozygote's runner-up differs on one strand only. On HG002 that "
-        "makes hemizygous chrX calls run a median GQ of 247 where chr7 diploid homozygotes at the "
-        "same depth run 46. Dividing GQ by depth does not fix this and measurably makes it worse, "
-        "since it corrects the smaller axis and leaves the larger. '.' where there was no gap to "
-        "normalise, which is not 0. NEGATIVE, and so in [-1,1] rather than [0,1], on a record the "
-        "linkage layer moved: there GQN is the settled genotype's margin over the best alternative "
-        "on the same scale, and a negative value says the panel overrode the reads. Those records "
-        "are the caller's highest false-positive density -- 37.8% against 8.6% overall on 44x ONT "
-        "chr20 -- so they are reported as a signed number rather than blanked, which is what left "
-        "--min-confidence unable to see them\">");
+        "likelihood-ratio gap that GQI gives, as a fraction, in [0,1], of the gap the site would "
+        "have if every read fitted the called genotype perfectly, times the fraction of reads the "
+        "called genotype explains. GQ grows with depth, and is larger at ploidy 1, where the "
+        "second-best genotype is a wholly different allele. GQN removes both effects, so one "
+        "threshold suits samples of different depth and contigs of different ploidy. '.' where "
+        "there is no gap, which is not 0. On a record whose genotype the linkage model changed, "
+        "the gap is that of the written genotype over the best other genotype of the record, so "
+        "GQN is in [-1,1], and is negative where the reads favour another genotype\">");
     writer.add_format_line(
         "##FORMAT=<ID=GP,Number=1,Type=Float,Description=\"Genotype Probability, the "
         "natural-log-scaled posterior of the called genotype under a uniform prior. Nats, not "
         "log10: unlike GL, exponentiate with e, so -2.303 means p=0.1\">");
     writer.add_filter_line(
-        "##FILTER=<ID=lowconf,Description=\"GQN below --min-confidence: the call used less of the "
-        "discrimination this site could offer than required. Unlike a GQ threshold this means the "
-        "same thing at any depth and any ploidy -- requiring GQ >= 10 costs a 5x diploid contig a "
-        "third of its F1, where GQN >= 0.05 costs it 0.009 and gains a haploid contig 0.017. Marks "
-        "rather than drops. Off unless --min-confidence is given\">");
+        "##FILTER=<ID=lowconf,Description=\"GQN is below --min-confidence. The record is marked, "
+        "not dropped. Never set unless --min-confidence is given\">");
     writer.add_filter_line(
         "##FILTER=<ID=noreads,Description=\"No informative read overlaps the site, so the "
         "read-level model has no evidence either way\">");

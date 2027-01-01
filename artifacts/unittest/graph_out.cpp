@@ -15,9 +15,11 @@
 
 #include "../../src/unittest/catch.hpp"
 #include "../graph_out.hpp"
-#include "../mosaic_writer.hpp"
+#include "../called_paths.hpp"
 #include "../panel_lookup.hpp"
 #include "../../src/utility.hpp"
+#include "../mosaic_writer.hpp"
+#include "../linkage_collector.hpp"
 
 namespace vg {
 namespace unittest {
@@ -561,9 +563,9 @@ TEST_CASE("A strand that crosses a site's nested site backwards is one called pa
     // (record, start, end, position, level), in reference order.
     const vector<tuple<size_t, nid_t, nid_t, size_t, uint8_t>> layout{
         {9, 1, 2, 1, 0}, {10, 2, 7, 6, 0}, {11, 3, 6, 11, 1}, {12, 7, 8, 21, 0}};
-    vector<LinkageCollector::PhaseCall> genotyped;
+    vector<PhaseCall> genotyped;
     for (const auto& [key, start, end, position, level] : layout) {
-        LinkageCollector::PhaseCall call;
+        PhaseCall call;
         call.record_key = key;
         call.start_node = start;
         call.end_node = end;
@@ -572,8 +574,6 @@ TEST_CASE("A strand that crosses a site's nested site backwards is one called pa
         call.contig = "c";
         call.trav_first = 1;
         call.trav_second = 0;
-        call.allele_first = 1;
-        call.allele_second = 0;
         call.hap_first = key == 11 ? 2 : 1;
         call.hap_second = 0;
         call.phase_set = 1;
@@ -601,11 +601,11 @@ TEST_CASE("A strand that crosses a site's nested site backwards is one called pa
                 walk_of(strand_walks[strand], walk, spelled);
                 REQUIRE(writer.strand_alleles().add_site(graph, 10, strand, walk, spelled));
             }
-            vector<LinkageCollector::PhaseCall> phasing = genotyped;
+            vector<PhaseCall> phasing = genotyped;
             if (!own_row) {
                 phasing.erase(phasing.begin() + 1);
             }
-            writer.write(phasing, panel, "s", &genotyped, &graph);
+            writer.write(phasing, panel, "s", genotyped, graph);
 
             // Each strand is one called path, the inverted one through the spacer backwards.
             array<vector<gbwt::node_type>, 2> spelled_walks;

@@ -4,8 +4,8 @@
 #include <memory>
 #include <tuple>
 
-#include "proposal_step.hpp"
 #include "read_consensus_step.hpp"
+#include "site_run.hpp"
 #include "site_values.hpp"
 
 namespace vg::multipass {
@@ -15,8 +15,6 @@ using namespace std;
 struct ReadConsensusStep::RunFinding {
     /// What the step found on one strand.
     struct Strand {
-        /// The strand's spanning reads.
-        size_t reads = 0;
         /// Whether the consensus of the strand's reads differs from what the strand is called
         /// as.
         bool candidate = false;
@@ -114,8 +112,7 @@ SiteProposals ReadConsensusStep::proposals_of(const Parts& parts, const AlleleSp
         if (!consensus) {
             continue;
         }
-        AlleleProposal proposal{.record_key = snarls[run.members.front()]->record_key,
-                                .strand = strand, .allele = *consensus};
+        AlleleProposal proposal{.strand = strand, .allele = *consensus};
         place_on_walk(*parts.graph, join_walks(snarls, run, [&](const StagedSite& member) {
                           return splicer.strand_traversal(member, strand);
                       }), options.consensus.aligner, proposal);
@@ -293,7 +290,6 @@ vector<ReadConsensusStep::Run> ReadConsensusStep::find_runs(const Parts& parts,
 vector<AlleleLikelihoodCalculator::SpanningRead> ReadConsensusStep::fetch_spanning(
         const Parts& parts, const vector<StagedSite*>& snarls, const Run& run) const {
     const HandleGraph& graph = *parts.graph;
-    const size_t count = run.members.size();
     // The reads that span the run are those that span a snarl with the run's two outer bounds.
     // Its walks say which way the run reads each node: they are the members' walks, joined.
     CandidateAlleles across;
@@ -302,18 +298,9 @@ vector<AlleleLikelihoodCalculator::SpanningRead> ReadConsensusStep::fetch_spanni
         most_walks = std::max(most_walks, snarls[i]->alleles.walks.size());
     }
     for (size_t w = 0; w < most_walks; ++w) {
-        Traversal walk;
-        for (size_t m = 0; m < count; ++m) {
-            const vector<Traversal>& walks = snarls[run.members[m]]->alleles.walks;
-            const Traversal& part = walks[std::min(w, walks.size() - 1)];
-            if (m == 0) {
-                walk = part;
-                continue;
-            }
-            walk.insert(walk.end(), run.junctions[m - 1].begin() + 1, run.junctions[m - 1].end());
-            walk.insert(walk.end(), part.begin() + 1, part.end());
-        }
-        across.walks.push_back(std::move(walk));
+        across.walks.push_back(*join_walks(snarls, run, [w](const StagedSite& member) {
+            return optional<int>((int)std::min(w, member.alleles.walks.size() - 1));
+        }));
     }
     const handle_t start = parts.sites->get_site_start(snarls[run.members.front()]->net);
     const handle_t end = parts.sites->get_site_end(snarls[run.members.back()]->net);
@@ -375,8 +362,7 @@ void ReadConsensusStep::test_strand(const Parts& parts,
         bases.push_back(reads[r].bases);
         is_reverse.push_back(reads[r].is_reverse);
     }
-    on.reads = bases.size();
-    if (clamp * (double)on.reads < options.min_gain) {
+    if (clamp * (double)bases.size() < options.min_gain) {
         return;
     }
     optional<string> consensus = read_consensus(bases, called, options.consensus, before, after,
@@ -438,7 +424,7 @@ ReadConsensusStep::RunFinding ReadConsensusStep::examine_run(const Parts& parts,
     // the junctions between them.
     string called[2];
     bool crosses[2] = {true, true};
-    ProposalStep::spell_called(parts, splicer, snarls, run, called, crosses);
+    spell_called(parts, splicer, snarls, run, called, crosses);
     if (!crosses[0] && !crosses[1]) {
         return found;
     }
@@ -514,12 +500,7 @@ size_t ReadConsensusStep::scored_alleles(const Parts& parts, const vector<Staged
         return optional<int>(std::max(member.alleles.ref_allele, 0));
     });
     if (base && !base->empty()) {
-        string bases;
-        for (const handle_t& node : *base) {
-            bases += graph.get_sequence(node);
-        }
-        if (const optional<string> interior = bases_between(bases, graph.get_length(base->front()),
-                                                            graph.get_length(base->back()))) {
+        if (const optional<string> interior = walk_interior(graph, *base)) {
             add(*interior);
         }
     }
@@ -614,11 +595,12 @@ vector<SiteProposals> ReadConsensusStep::treat_all(const Parts& parts,
     };
     // The work is in the order of its node IDs, so the work whose reads one fetch brings follows
     // one another. A source that fetches reads a window at a time fetches a window on one thread
-    // while every thread that asks for it waits. Handed out one at a time in order, the work
-    // would leave every thread waiting for the same window, one window after another. So it is
-    // handed out a window at a time: one thread takes the first work of a window, which fetches
-    // the window, and the rest of the window's work then goes to any thread. As many windows are
-    // fetched at once as there are threads. What is found is filed by its index, as before.
+    // while every thread that asks for it waits. Handed out one at a time in order, the work would
+    // leave every thread waiting for the same window, one window after another. So it is handed out
+    // a window at a time: one thread takes the first work of a window, which fetches the window,
+    // and the rest of the window's work then goes to any thread. As many windows are fetched at
+    // once as there are threads. What is found is filed by its index, so the order of the work does
+    // not reach the output.
     vector<size_t> starts;
     for (size_t w = 0; w < work.size(); ++w) {
         if (w == 0 || (parts.read_source != nullptr
@@ -653,6 +635,7 @@ vector<SiteProposals> ReadConsensusStep::treat_all(const Parts& parts,
     vector<SiteProposals> proposed;
     for (size_t r = 0; r < tested.size(); ++r) {
         counted.long_reads += found_run[r].long_reads;
+        counted.runs_over_cap += found_run[r].over_cap ? 1 : 0;
         if (found_run[r].treats()) {
             proposed.push_back(std::move(*proposed_run[r]));
         }
@@ -691,8 +674,6 @@ ReadConsensusStep::Selection ReadConsensusStep::select(const Parts& parts,
                                                       const AlleleSplicer& splicer,
                                                       const vector<StagedSite*>& snarls) {
     set_limits(parts);
-    AlleleLikelihoodCalculator& calculator = parts.genotyper->calculator();
-    calculator.set_counted_fetches(false);
     Selection selected;
     // What each site's span summary says of it on its own.
     selected.alone.resize(snarls.size());
@@ -700,7 +681,6 @@ ReadConsensusStep::Selection ReadConsensusStep::select(const Parts& parts,
     for (size_t i = 0; i < snarls.size(); ++i) {
         selected.alone[i] = measure(parts, splicer, *snarls[i]);
     }
-    calculator.set_counted_fetches(true);
 
     // The runs of several sites that are tested. Each site is in at most one.
     selected.tested = find_runs(parts, snarls, selected.alone);

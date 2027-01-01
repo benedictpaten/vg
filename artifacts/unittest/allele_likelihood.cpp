@@ -12,7 +12,7 @@
 #include <limits>
 #include <vector>
 
-#include "../allele_likelihood.hpp"
+#include "../allele_read_likelihoods.hpp"
 #include "../../src/unittest/catch.hpp"
 
 namespace vg {
@@ -70,7 +70,7 @@ TEST_CASE("Row normalisation puts every row's maximum at exactly 1", "[allele_li
     }
 }
 
-TEST_CASE("A read placing on no allele at all is dropped and counted", "[allele_likelihood]") {
+TEST_CASE("A read placing on no allele at all is dropped", "[allele_likelihood]") {
     // Reachable in practice: retrieval fetches by node ID range, so a read can
     // overlap the range yet place on no traversal. Normalising it would divide
     // by zero and quietly poison every genotype at the site with NaN.
@@ -81,7 +81,6 @@ TEST_CASE("A read placing on no allele at all is dropped and counted", "[allele_
     AlleleReadLikelihoods matrix = builder.build();
 
     REQUIRE(matrix.num_reads() == 2);
-    REQUIRE(matrix.num_unplaceable() == 1);
 
     // Nothing downstream sees a NaN.
     for (auto& scored : matrix.score_genotypes(2)) {
@@ -279,8 +278,8 @@ TEST_CASE("A length-weighted mixture recovers a heterozygous deletion",
     AlleleReadLikelihoods matrix = builder.build();
     REQUIRE(matrix.read_weights().uses_lengths());
 
-    // Interior reads now cost the heterozygote ln(1/0.827) rather than ln 2, and
-    // the three junction reads are enough to carry it.
+    // Interior reads cost the heterozygote ln(1/0.827) rather than ln 2, and the three junction
+    // reads are enough to carry it.
     REQUIRE(matrix.genotype_likelihood({0, 1}) > matrix.genotype_likelihood({0, 0}));
     REQUIRE(best_genotype(matrix.score_genotypes(2)) == vector<int>({0, 1}));
 }
@@ -598,9 +597,9 @@ TEST_CASE("Reads that cannot tell two alleles apart still discriminate against a
 
 TEST_CASE("Reads with very different amounts of evidence combine correctly",
           "[allele_likelihood]") {
-    // Reads contributing unequal amounts of information is correct, and must not
-    // be "fixed" by normalising per base: the row normalisation is per read, so
-    // it is insensitive to how long that read's window was.
+    // Reads contributing unequal amounts of information is correct, and must not be normalised
+    // per base: the row normalisation is per read, so it is insensitive to how long that read's
+    // window was.
     AlleleReadLikelihoodsBuilder builder(2, 0.01, 0.1);
     builder.add_read({0.0, -40.0}, 1e-6, "long_read");    // lots of evidence
     builder.add_read({0.0, -1.0}, 1e-6, "short_read");    // barely any

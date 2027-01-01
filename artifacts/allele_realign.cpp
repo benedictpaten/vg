@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <thread>
@@ -131,9 +132,8 @@ static constexpr size_t REALIGN_OVERSPLIT = 3;
 
 /// Return the allocator settings giraffe runs with: transparent huge pages for its memory, before
 /// any settings this process was given, which come later and so win. Giraffe gives back and takes
-/// again large blocks of memory for each read. With huge pages, 16 giraffe runs at once on the
-/// chr20 and chr19 centromere alleles had 63% fewer page faults, 35% less kernel time and ended
-/// 10% sooner, holding 7% more memory. The allocator does not change what giraffe aligns.
+/// again large blocks of memory for each read, and huge pages make that cost fewer page faults. The
+/// allocator does not change what giraffe aligns.
 static string giraffe_malloc_conf() {
     const char* own = std::getenv("MALLOC_CONF");
     return own != nullptr && *own != '\0' ? string("thp:always,") + own : string("thp:always");
@@ -207,6 +207,16 @@ static bool build_indexes(const RealignParams& params, const string& directory,
     return true;
 }
 
+/// A temporary directory, removed when it goes out of scope.
+struct TemporaryDirectory {
+    const string path = temp_file::create_directory();
+
+    TemporaryDirectory() = default;
+    TemporaryDirectory(const TemporaryDirectory&) = delete;
+    TemporaryDirectory& operator=(const TemporaryDirectory&) = delete;
+    ~TemporaryDirectory() { temp_file::remove(path); }
+};
+
 Realigned realign_reads(const vector<string>& alleles, const vector<ReadRecord>& reads,
                         const RealignParams& params) {
     Realigned out;
@@ -228,7 +238,7 @@ Realigned realign_reads(const vector<string>& alleles, const vector<ReadRecord>&
     // by its number, and what went wrong.
     struct Target {
         size_t allele = 0;
-        string directory;
+        unique_ptr<TemporaryDirectory> directory = make_unique<TemporaryDirectory>();
         vector<optional<PackedAlignment>> aligned;
         string error;
     };
@@ -239,7 +249,6 @@ Realigned realign_reads(const vector<string>& alleles, const vector<ReadRecord>&
         if (first_of[a] == a) {
             Target& target = targets.emplace_back();
             target.allele = a;
-            target.directory = temp_file::create_directory();
             target.aligned.resize(order.size());
         }
     }
@@ -266,7 +275,7 @@ Realigned realign_reads(const vector<string>& alleles, const vector<ReadRecord>&
         for (Target& target : targets) {
             builders.emplace_back([&params, &alleles, &target]() {
                 try {
-                    build_indexes(params, target.directory, alleles[target.allele], target.error);
+                    build_indexes(params, target.directory->path, alleles[target.allele], target.error);
                 } catch (const std::exception& error) {
                     target.error = string("the allele's indexes: ") + error.what();
                 }
@@ -325,7 +334,7 @@ Realigned realign_reads(const vector<string>& alleles, const vector<ReadRecord>&
     // giraffe runs in each allele's directory, so it is given the reads by their whole path.
     const string reads_directory =
         targets.empty() ? string()
-                        : std::filesystem::absolute(targets.front().directory).string();
+                        : std::filesystem::absolute(targets.front().directory->path).string();
     for (size_t i = 0; i < task_of.size(); ++i) {
         const auto [t, r] = task_of[i];
         tasks.push_back(RealignTask{files[r].end - files[r].begin, [&, i, t, r](size_t threads) {
@@ -341,7 +350,7 @@ Realigned realign_reads(const vector<string>& alleles, const vector<ReadRecord>&
             }
             // A run can be on another unit's thread.
             try {
-                run_giraffe(params, threads, target.directory, path,
+                run_giraffe(params, threads, target.directory->path, path,
                             "reads_" + to_string(file.begin) + ".gam", order.size(),
                             [&](size_t k, Alignment& alignment) { keep(target, k, alignment); }, errors[i]);
             } catch (const std::exception& error) {
@@ -352,22 +361,26 @@ Realigned realign_reads(const vector<string>& alleles, const vector<ReadRecord>&
     if (params.run_tasks) {
         params.run_tasks(tasks);
     } else {
-        for (RealignTask& task : tasks) {
+        for (const RealignTask& task : tasks) {
             task.run(params.threads);
         }
     }
-    for (Target& target : targets) {
-        temp_file::remove(target.directory);
-        if (out.error.empty()) {
+    // The first allele something went wrong with.
+    const Target* failed = nullptr;
+    for (const Target& target : targets) {
+        if (failed == nullptr && !target.error.empty()) {
             out.error = target.error;
+            failed = &target;
         }
     }
-    for (const string& error : errors) {
-        if (out.error.empty()) {
-            out.error = error;
+    for (size_t i = 0; i < errors.size(); ++i) {
+        if (failed == nullptr && !errors[i].empty()) {
+            out.error = errors[i];
+            failed = &targets[task_of[i].first];
         }
     }
-    if (!out.error.empty()) {
+    if (failed != nullptr) {
+        out.error += "\nIts files are " + keep_failed_run(failed->directory->path);
         return out;
     }
     out.by_allele.resize(alleles.size());

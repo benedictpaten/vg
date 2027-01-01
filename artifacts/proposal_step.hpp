@@ -14,54 +14,12 @@
 
 #include "allele_proposal.hpp"
 #include "assembly_proposer.hpp"
+#include "assembly_report.hpp"
 #include "read_consensus_step.hpp"
 
 namespace vg::multipass {
 
 using namespace std;
-
-/// Return the bases `sequence` has between its first `before` and its last `after`, or nothing
-/// if it has fewer bases than those.
-optional<string> bases_between(const string& sequence, size_t before, size_t after);
-
-/// Return the walk across `run` that takes the walk `pick` names at each member, of `sites`, or
-/// nothing if it names none at one of them. The walk goes from member to member by the junctions of `run`,
-/// or by its reference junctions where `by_reference` is set.
-optional<Traversal> join_walks(const vector<StagedSite*>& sites, const SiteRun& run,
-                               const function<optional<int>(const StagedSite&)>& pick,
-                               bool by_reference = false);
-
-/// Return the nodes path `path` has from `start` to `end`, both included, as `start` and `end` read them:
-/// the shortest such stretch of it, or nothing where it does not go from the one to the other, or has more than
-/// `max_bases` bases between them, and then `too_long`, where given, is set.
-optional<vector<handle_t>> path_between(const PathPositionHandleGraph& graph, const path_handle_t& path,
-                                        const handle_t& start, const handle_t& end,
-                                        size_t max_bases = std::numeric_limits<size_t>::max(),
-                                        bool* too_long = nullptr);
-
-/// Give `allele` the walk `walk` where that spells its bases between its first and last node,
-/// and `walk` with changes to its steps where it does not. Leave it with no walk where there is
-/// no `walk`, or the bases cannot be aligned to it with `aligner`.
-void place_on_walk(const HandleGraph& graph, const optional<Traversal>& walk,
-                   const StringAlignerParams& aligner, AlleleProposal& allele);
-
-/// Return whether one phase orders the strands of `a` and `b`: their render phases in `phases`
-/// have one contig, phase set, ploidy and nested strand.
-bool same_phase(const PhaseTable& phases, const StagedSite& a, const StagedSite& b);
-
-/// Return whether the members of `run`, of `sites`, can be one site: each is placed on the
-/// reference and in the nesting tree as the first is, with its ploidy, and has a reference
-/// allele where a reference path visits it.
-bool placed_alike(const vector<StagedSite*>& sites, const SiteRun& run);
-
-/// Add to `found` the record key of each edit site of `edits_on` (by node ID) inside a node of
-/// the junctions of `run`, the strands' and the reference's, each once, and return whether a change is called at one of them: its
-/// render phase, or its genotype where it has none, has an allele other than its reference one.
-/// Where `unphased` is given, add to it the number of those edit sites found with a change called
-/// and no render phase.
-bool edits_between(const HandleGraph& graph, const PhaseTable& phases,
-                   const unordered_map<nid_t, vector<const StagedSite*>>& edits_on,
-                   const SiteRun& run, vector<size_t>& found, size_t* unphased = nullptr);
 
 /// What the commit did, for the report.
 struct CommitCounts {
@@ -108,13 +66,6 @@ class ProposalStep {
 public:
     using Parts = ProposalParts;
 
-    /// Fill `called` with what each strand is called as across `run`, of `sites`: its called
-    /// sequence at each member, with the junctions between them, where `crosses` says it
-    /// crosses every member. Clear `crosses` where it does not.
-    static void spell_called(const Parts& parts, const AlleleSplicer& splicer,
-                             const vector<StagedSite*>& sites, const SiteRun& run,
-                             string (&called)[2], bool (&crosses)[2]);
-
     /// The staged sites the proposers are given.
     struct Dispatched {
         /// The snarls with a phase and a call: the top-level sites and then the nested ones, each
@@ -134,30 +85,12 @@ public:
         unordered_map<const StagedSite*, size_t> order;
     };
 
-    /// What the two selection tests select: runs of snarls for read consensus, and units of
-    /// top-level sites for assembly.
-    struct Selection {
-        optional<ReadConsensusStep::Selection> consensus;
-        AssemblyProposer::Selection assembly;
-    };
-
-    /**
-     * Run read consensus's selection at `consensus_sites` and assembly's at the candidates of
-     * `dispatched`, each where it is not null. Assembly is selected and proposes first, so that
-     * read consensus is selected at the snarls that keep no assembled allele.
-     */
-    static Selection select(const Parts& parts, const AlleleSplicer& splicer,
-                            ReadConsensusStep& consensus, AssemblyProposer& assembly,
-                            const vector<StagedSite*>* consensus_sites,
-                            const Dispatched* dispatched);
-
     /// Return the snarls with a phase and a call, and the sites assembly is given where it is on.
     static Dispatched dispatch(const Parts& parts, const AlleleSplicer& splicer,
                                ReadConsensusStep& consensus, const AssemblyProposer& assembly);
 
     /**
-     * Run each proposer that is on over the sites dispatched to it, and commit the proposals of
-     * read consensus.
+     * Run each proposer that is on over the sites dispatched to it, and commit what both propose.
      *
      * Never call this inside a parallel region.
      *

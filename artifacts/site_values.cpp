@@ -51,6 +51,15 @@ optional<size_t> add_sequence_allele(const HandleGraph& graph, CandidateAlleles&
     return allele;
 }
 
+string spell_interior(const HandleGraph& graph, const Traversal& walk, vector<size_t>& starts) {
+    string spelled;
+    for (const handle_t& step : walk) {
+        starts.push_back(spelled.size());
+        spelled += graph.get_sequence(step);
+    }
+    return spelled.substr(starts[1], starts.back() - starts[1]);
+}
+
 vector<AlleleEdit> walk_edits(const vector<size_t>& starts, const string& interior,
                               const vector<AlignmentRun>& runs) {
     const size_t before = starts[1];
@@ -94,15 +103,8 @@ optional<size_t> add_walk_allele(const HandleGraph& graph, CandidateAlleles& all
     if (walk.size() < 2) {
         return std::nullopt;
     }
-    // The first base of each step in the bases the walk spells.
     vector<size_t> starts;
-    string spelled;
-    for (const handle_t& step : walk) {
-        starts.push_back(spelled.size());
-        spelled += graph.get_sequence(step);
-    }
-    const size_t before = graph.get_length(walk.front());
-    const string called = spelled.substr(before, starts.back() - before);
+    const string called = spell_interior(graph, walk, starts);
     optional<StringAlignment> alignment = align_global(called, interior, aligner);
     if (!alignment) {
         return std::nullopt;
@@ -244,7 +246,6 @@ SiteChildren site_children(const SnarlDecomposition& decomposition, const Handle
         return out;
     }
     out.known = true;
-    out.reversed = reversed && !forward;
     // Take the chains by the node each starts at, since a decomposition lists them in an order
     // of its own. No two start at one node, because a node is in one chain.
     vector<pair<ChildChain, net_handle_t>> chains;

@@ -3,6 +3,7 @@
 /// Unit tests for aligning a region's reads to new alleles.
 
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <random>
@@ -11,6 +12,7 @@
 #include "../../src/unittest/catch.hpp"
 #include "../../src/utility.hpp"
 #include "../allele_realign.hpp"
+#include "../external_program.hpp"
 
 namespace vg {
 namespace unittest {
@@ -38,9 +40,44 @@ TEST_CASE("A failing program is reported", "[allele_realign]") {
     read.set_name("read");
     read.set_sequence("ACGTACGTACGT");
     RealignParams params{.vg = "/nonexistent/vg"};
+    // The files of the failed run are kept beside the temporary files, here in a directory that
+    // the test removes.
+    const string temporary = temp_file::get_dir();
+    const string beside = temp_file::create_directory();
+    temp_file::set_dir(beside);
     const Realigned realigned = realign_reads({"ACGTACGTACGTACGT"}, {ReadRecord(read)}, params);
+    temp_file::set_dir(temporary);
     REQUIRE(!realigned.error.empty());
     REQUIRE(realigned.by_allele.empty());
+    const string said = "\nIts files are kept in ";
+    const size_t at = realigned.error.find(said);
+    REQUIRE(at != string::npos);
+    const string kept = realigned.error.substr(at + said.size());
+    REQUIRE(kept.find(beside) == 0);
+    REQUIRE(std::filesystem::exists(kept + "/allele.gfa"));
+    temp_file::remove(beside);
+}
+
+TEST_CASE("Realignment that throws leaves no directory behind", "[allele_realign]") {
+    Alignment read;
+    read.set_name("read");
+    read.set_sequence("ACGTACGTACGT");
+    // Programs that do nothing, and a scheduler that throws once the directories are made.
+    const string beside = temp_file::create_directory();
+    const auto directories = [&beside]() {
+        const std::filesystem::directory_iterator entries(std::filesystem::path(beside).parent_path());
+        return std::distance(begin(entries), end(entries));
+    };
+    const auto before = directories();
+    auto during = before;
+    RealignParams params{.vg = find_program("true").value(), .run_tasks = [&](vector<RealignTask>&) {
+        during = directories();
+        throw std::runtime_error("no threads");
+    }};
+    REQUIRE_THROWS(realign_reads({"ACGTACGTACGTACGT", "ACGTACGTACGTACGA"}, {ReadRecord(read)}, params));
+    REQUIRE(during == before + 2);
+    REQUIRE(directories() == before);
+    temp_file::remove(beside);
 }
 
 TEST_CASE("A read aligned to an allele has the mapping quality of how well it fits", "[allele_realign]") {

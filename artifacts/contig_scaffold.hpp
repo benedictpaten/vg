@@ -1,13 +1,13 @@
 #ifndef VG_CONTIG_SCAFFOLD_HPP_INCLUDED
 #define VG_CONTIG_SCAFFOLD_HPP_INCLUDED
 
-/** \file
+/** \file contig_scaffold.hpp
+ *
  * The scaffolder that builds each strand's allele at a site from assembled contigs, laid along
  * the strand's bases around the site.
  */
 
 #include <array>
-#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -85,11 +85,6 @@ struct ScaffoldedAllele {
     /// The bounds the allele replaces, on the strand's guide.
     size_t start = 0;
     size_t end = 0;
-    /// Reported only: the share of the 31-mers that occur once between the bounds found in the
-    /// allele, in either orientation, and of those that occur once in the allele found between
-    /// the bounds; not a number where there are none.
-    double span_in_allele = 0;
-    double allele_in_span = 0;
     /// The sites with no call that its fills cross: those written as the reference has them, those the
     /// reference does not cross, by `restate_uncalled`'s stand-in, and a line on each of these.
     size_t uncalled_reference = 0;

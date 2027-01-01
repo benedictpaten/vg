@@ -10,179 +10,12 @@
 #include "parallel_sort.hpp"
 #include "proposal_step.hpp"
 #include "stage_timer.hpp"
+#include "site_run.hpp"
 #include "site_values.hpp"
 
 namespace vg::multipass {
 
 using namespace std;
-
-optional<string> bases_between(const string& sequence, size_t before, size_t after) {
-    if (sequence.size() < before + after) {
-        return std::nullopt;
-    }
-    return sequence.substr(before, sequence.size() - before - after);
-}
-
-/// Return the bases `walk` has between its first node and its last, or nothing if it has fewer
-/// bases than those two nodes.
-static optional<string> walk_interior(const HandleGraph& graph, const Traversal& walk) {
-    string spelled;
-    for (const handle_t& node : walk) {
-        spelled += graph.get_sequence(node);
-    }
-    return bases_between(spelled, graph.get_length(walk.front()), graph.get_length(walk.back()));
-}
-
-/// Return the walk across `run` that takes the walk `pick` names at each member, of `sites`, or
-/// nothing if it names none at one of them.
-optional<Traversal> join_walks(const vector<StagedSite*>& sites, const SiteRun& run,
-                               const function<optional<int>(const StagedSite&)>& pick,
-                               bool by_reference) {
-    const vector<vector<handle_t>>& junctions =
-        by_reference && !run.reference_junctions.empty() ? run.reference_junctions : run.junctions;
-    optional<Traversal> walk(std::in_place);
-    for (size_t m = 0; m < run.members.size(); ++m) {
-        const StagedSite& member = *sites[run.members[m]];
-        const optional<int> allele = pick(member);
-        if (!allele || *allele < 0 || (size_t)*allele >= member.alleles.walks.size()) {
-            walk.reset();
-            return walk;
-        }
-        const Traversal& part = member.alleles.walks[*allele];
-        if (m > 0) {
-            walk->insert(walk->end(), junctions[m - 1].begin() + 1, junctions[m - 1].end());
-        }
-        walk->insert(walk->end(), part.begin() + (m > 0 ? 1 : 0), part.end());
-    }
-    return walk;
-}
-
-optional<vector<handle_t>> path_between(const PathPositionHandleGraph& graph, const path_handle_t& path,
-                                        const handle_t& start, const handle_t& end, size_t max_bases,
-                                        bool* too_long) {
-    // The steps of the path on each bound, by position, that read it as given (true) or turned.
-    auto steps_on = [&](const handle_t& bound) {
-        vector<tuple<size_t, bool, step_handle_t>> steps;
-        graph.for_each_step_on_handle(bound, [&](const step_handle_t& step) {
-            if (graph.get_path_handle_of_step(step) == path) {
-                steps.emplace_back(graph.get_position_of_step(step), graph.get_handle_of_step(step) == bound,
-                                   step);
-            }
-        });
-        return steps;
-    };
-    const auto starts = steps_on(start);
-    const auto ends = steps_on(end);
-    optional<tuple<size_t, bool, step_handle_t, step_handle_t>> nearest;
-    for (const auto& [from, along, first] : starts) {
-        for (const auto& [to, end_along, last] : ends) {
-            if (along != end_along || (along ? to < from : from < to)) {
-                continue;
-            }
-            const size_t apart = along ? to - from : from - to;
-            if (!nearest || apart < std::get<0>(*nearest)) {
-                nearest.emplace(apart, along, first, last);
-            }
-        }
-    }
-    if (!nearest) {
-        return std::nullopt;
-    }
-    const auto& [apart, along, first, last] = *nearest;
-    // The step of the lower position is `start`'s where the path goes along, and `end`'s where it goes back.
-    if (const size_t bound = graph.get_length(along ? start : end); apart > bound && apart - bound > max_bases) {
-        if (too_long != nullptr) {
-            *too_long = true;
-        }
-        return std::nullopt;
-    }
-    vector<handle_t> nodes;
-    for (step_handle_t step = first;; step = along ? graph.get_next_step(step) : graph.get_previous_step(step)) {
-        const handle_t node = graph.get_handle_of_step(step);
-        nodes.push_back(along ? node : graph.flip(node));
-        if (step == last) {
-            return nodes;
-        }
-    }
-}
-
-/// Give `allele` the walk `walk` where that spells its bases between its first and last node,
-/// and `walk` with changes to its steps where it does not. Leave it with no walk where there is
-/// no `walk`, or the bases cannot be aligned to it with `aligner`.
-void place_on_walk(const HandleGraph& graph, const optional<Traversal>& walk,
-                   const StringAlignerParams& aligner, AlleleProposal& allele) {
-    if (!walk) {
-        return;
-    }
-    if (walk_interior(graph, *walk) == allele.allele) {
-        allele.walk = walk;
-        return;
-    }
-    CandidateAlleles placed;
-    if (add_walk_allele(graph, placed, *walk, allele.allele, aligner)) {
-        allele.walk = std::move(placed.walks.back());
-        allele.edits = std::move(placed.edits.back());
-    }
-}
-
-bool same_phase(const PhaseTable& phases, const StagedSite& a, const StagedSite& b) {
-    const LinkageCollector::PhaseCall* first = phases.rendered(a.record_key);
-    const LinkageCollector::PhaseCall* second = phases.rendered(b.record_key);
-    return first->contig == second->contig && first->phase_set == second->phase_set
-           && first->ploidy == second->ploidy && first->nested_strand == second->nested_strand;
-}
-
-bool placed_alike(const vector<StagedSite*>& sites, const SiteRun& run) {
-    const StagedSite& first = *sites[run.members.front()];
-    return std::ranges::all_of(run.members, [&](size_t i) {
-        const StagedSite& member = *sites[i];
-        return member.reference.path_name == first.reference.path_name
-               && member.reference.offset == first.reference.offset
-               && member.reference.no_reference == first.reference.no_reference
-               && member.placement.level == first.placement.level
-               && member.placement.parent_record_key == first.placement.parent_record_key
-               && member.ploidy == first.ploidy
-               && (member.alleles.ref_allele >= 0 || member.reference.no_reference);
-    });
-}
-
-bool edits_between(const HandleGraph& graph, const PhaseTable& phases,
-                   const unordered_map<nid_t, vector<const StagedSite*>>& edits_on,
-                   const SiteRun& run, vector<size_t>& found, size_t* unphased) {
-    bool changed = false;
-    // The run takes the place of what the reference has between its members, and of what the strands have.
-    vector<vector<handle_t>> junctions = run.junctions;
-    junctions.insert(junctions.end(), run.reference_junctions.begin(), run.reference_junctions.end());
-    for (const vector<handle_t>& junction : junctions) {
-        for (const handle_t& node : junction) {
-            const auto on_node = edits_on.find(graph.get_id(node));
-            if (on_node == edits_on.end()) {
-                continue;
-            }
-            for (const StagedSite* edit : on_node->second) {
-                vector<int> carried = edit->genotype;
-                if (const LinkageCollector::PhaseCall* phase = phases.rendered(edit->record_key)) {
-                    carried = {phase->trav_first};
-                    if (phase->ploidy != 1) {
-                        carried.push_back(phase->trav_second);
-                    }
-                }
-                const bool called = std::ranges::any_of(carried, [&](int allele) {
-                    return allele != edit->alleles.ref_allele;
-                });
-                changed = changed || called;
-                if (std::ranges::find(found, edit->record_key) == found.end()) {
-                    found.push_back(edit->record_key);
-                    if (unphased != nullptr && called
-                        && phases.rendered(edit->record_key) == nullptr) {
-                        ++*unphased;
-                    }
-                }
-            }
-        }
-    }
-    return changed;
-}
 
 void ProposalStep::build_site(const Parts& parts, const AlleleSplicer& splicer,
                               const vector<StagedSite*>& sites,
@@ -257,7 +90,7 @@ void ProposalStep::build_site(const Parts& parts, const AlleleSplicer& splicer,
         // An assembled site of its own is a top-level site, and each strand is called as the
         // walk it takes across it, with the bases of its steps.
         for (int strand = 0; strand < 2; ++strand) {
-            AlleleProposal called{.record_key = first.record_key, .strand = strand};
+            AlleleProposal called{.strand = strand};
             StepSequences steps;
             called.walk.emplace();
             if (!splicer.strand_walk(first, strand, *called.walk, steps)
@@ -291,8 +124,7 @@ void ProposalStep::build_site(const Parts& parts, const AlleleSplicer& splicer,
     }
     for (int strand = 0; strand < 2 && !assembled; ++strand) {
         if (crosses[strand]) {
-            AlleleProposal called{.record_key = first.record_key, .strand = strand,
-                                  .allele = called_bases[strand]};
+            AlleleProposal called{.strand = strand, .allele = called_bases[strand]};
             place_on_walk(graph, join_walks(sites, run, [&](const StagedSite& member) {
                               return splicer.strand_traversal(member, strand);
                           }), aligner, called);
@@ -352,37 +184,6 @@ void ProposalStep::build_site(const Parts& parts, const AlleleSplicer& splicer,
         proposed.site->genotype = std::move(genotype);
     }
 }
-
-void ProposalStep::spell_called(const Parts& parts, const AlleleSplicer& splicer,
-                                const vector<StagedSite*>& sites, const SiteRun& run,
-                                string (&called)[2], bool (&crosses)[2]) {
-    const HandleGraph& graph = *parts.graph;
-    const size_t count = run.members.size();
-    for (size_t m = 0; m < count; ++m) {
-        const StagedSite& site = *sites[run.members[m]];
-        const size_t before = graph.get_length(parts.sites->get_site_start(site.net));
-        const size_t after = graph.get_length(parts.sites->get_site_end(site.net));
-        string junction;
-        if (m > 0) {
-            for (const handle_t& node : run.junctions[m - 1]) {
-                junction += graph.get_sequence(node);
-            }
-        }
-        for (int strand = 0; strand < 2; ++strand) {
-            optional<string> interior;
-            if (const optional<string> spelled = splicer.strand_sequence(site, strand)) {
-                interior = bases_between(*spelled, before, after);
-            }
-            if (!interior) {
-                crosses[strand] = false;
-            }
-            if (crosses[strand]) {
-                called[strand] += junction + *interior;
-            }
-        }
-    }
-}
-
 
 /// The place of a staged site among those the proposers are given: whether it is nested, the
 /// lower and the higher of the IDs of its two boundary nodes, and its record key.
@@ -477,22 +278,6 @@ static vector<StagedSite*> consensus_sites(const vector<StagedSite*>& phased,
     return sites;
 }
 
-ProposalStep::Selection ProposalStep::select(const Parts& parts, const AlleleSplicer& splicer,
-                                             ReadConsensusStep& consensus,
-                                             AssemblyProposer& assembly,
-                                             const vector<StagedSite*>* consensus_sites,
-                                             const Dispatched* dispatched) {
-    Selection selected;
-    if (consensus_sites != nullptr) {
-        selected.consensus = consensus.select(parts, splicer, *consensus_sites);
-    }
-    if (dispatched != nullptr) {
-        selected.assembly = assembly.select(parts, splicer, dispatched->top_level,
-                                            dispatched->candidates, dispatched->runs);
-    }
-    return selected;
-}
-
 size_t ProposalStep::run(ReadConsensusStep& consensus, AssemblyProposer& assembly,
                          const Parts& parts) {
     counted = CommitCounts();
@@ -537,14 +322,14 @@ size_t ProposalStep::run(ReadConsensusStep& consensus, AssemblyProposer& assembl
             let_go(one);
         };
         stage.next("new alleles: units selected");
-        Selection selected = select(parts, splicer, consensus, assembly, nullptr, &dispatched);
+        AssemblyProposer::Selection selected = assembly.select(
+            parts, splicer, dispatched.top_level, dispatched.candidates, dispatched.runs);
         stage.next("new alleles: units assembled and finished");
         // The units are finished on several threads at once, each making its sites, so the
         // fetches count nothing for the whole of the proposer's work. The proposer fetches through
         // the calculator only to make its sites.
         calculator.set_counted_fetches(false);
-        assembled = assembly.propose(parts, dispatched.candidates, std::move(selected.assembly),
-                                     build);
+        assembled = assembly.propose(parts, dispatched.candidates, std::move(selected), build);
         calculator.set_counted_fetches(true);
         std::erase_if(assembled, [](const SiteProposals& one) { return !one.site; });
     }
@@ -556,8 +341,8 @@ size_t ProposalStep::run(ReadConsensusStep& consensus, AssemblyProposer& assembl
     vector<SiteProposals> proposed;
     if (consensus.enabled()) {
         const StringAlignerParams& aligner = consensus.get_options().consensus.aligner;
-        const Selection selected = select(parts, splicer, consensus, assembly, &sites, nullptr);
-        proposed = consensus.propose(parts, splicer, sites, *selected.consensus,
+        const ReadConsensusStep::Selection selected = consensus.select(parts, splicer, sites);
+        proposed = consensus.propose(parts, splicer, sites, selected,
                                      [&](SiteProposals& run) {
             build_site(parts, splicer, sites, aligner, run);
         });
@@ -571,7 +356,7 @@ size_t ProposalStep::run(ReadConsensusStep& consensus, AssemblyProposer& assembl
             both.push_back(dispatched.top_level[member]);
         }
     }
-    std::ranges::sort(both, {}, [&](StagedSite* site) { return dispatched.order.at(site); });
+    std::ranges::sort(both, {}, [&](const StagedSite* site) { return dispatched.order.at(site); });
     unordered_map<const StagedSite*, size_t> index_of;
     for (size_t i = 0; i < both.size(); ++i) {
         index_of[both[i]] = i;
@@ -730,7 +515,8 @@ void ProposalStep::report(ostream& out, const ReadConsensusCounts& proposed) con
         << " of them called with a consensus allele; consensus alleles: " << counted.threaded
         << " as a walk with changes, " << counted.unspelled
         << " as bases where a strand has no walk across the site; left alone: " << proposed.over_cap
-        << " snarls over a limit of the scorer" << endl;
+        << " snarls and " << proposed.runs_over_cap
+        << " runs of several over a limit of the scorer" << endl;
 }
 
 size_t ProposalStep::commit(const Parts& parts, const vector<StagedSite*>& sites,
@@ -743,7 +529,6 @@ size_t ProposalStep::commit(const Parts& parts, const vector<StagedSite*>& sites
     std::ranges::sort(tasks, {}, [&](size_t r) { return proposed[r].run.members.front(); });
 
     // File each site again, one at a time, in the order of the sites.
-    LinkageCollector* model = parts.linker->collector();
     size_t filed = 0;
     // The record keys of the sites that a run made one site takes the place of.
     unordered_set<size_t> absorbed;
@@ -778,11 +563,10 @@ size_t ProposalStep::commit(const Parts& parts, const vector<StagedSite*>& sites
             }
         }
         absorbed.insert(treated.edits_between.begin(), treated.edits_between.end());
-        model->retract(site.record_key);
+        const size_t filed_as = site.record_key;
         site = std::move(*treated.site);
         (assembled ? changed_assembled : changed).push_back(site.record_key);
-        parts.linker->file(site, site.placement.level > 0 ? site.ploidy == 1
-                                                          : site.placement.one_copy);
+        parts.linker->refile(filed_as, site);
     }
 
     // Remove what the merged sites take the place of, which can be a site that gained an allele
@@ -791,7 +575,7 @@ size_t ProposalStep::commit(const Parts& parts, const vector<StagedSite*>& sites
     if (!absorbed.empty()) {
         unordered_set<size_t> removed;
         parts.staged_sites->remove_with_nested(absorbed, [&](const StagedSite& gone) {
-            model->retract(gone.record_key);
+            parts.linker->remove(gone.record_key);
             removed.insert(gone.record_key);
         });
         std::erase_if(changed, [&](size_t key) { return removed.contains(key); });

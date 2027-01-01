@@ -6,7 +6,7 @@
 #include "../../src/unittest/catch.hpp"
 #include "../../src/integrated_snarl_finder.hpp"
 #include "../allele_splicer.hpp"
-#include "../mosaic_writer.hpp"
+#include "../called_paths.hpp"
 #include "support/decomposition_pair.hpp"
 #include "support/nested_graph.hpp"
 #include "support/staged_nested_sites.hpp"
@@ -131,7 +131,7 @@ TEST_CASE("AlleleSplicer gives the walk of a strand and the bases of its steps",
         REQUIRE(kept.find(fixture.top_key, 0, allele));
         REQUIRE(allele.changed.size() == 1);
         REQUIRE(allele.changed[0].step == 3);
-        REQUIRE(allele.changed[0].entry == "CAGA");
+        REQUIRE(allele.changed[0].entry() == "CAGA");
         // Strand 1 has no change, so its steps are left empty.
         REQUIRE(fixture.splicer.strand_walk(fixture.site(fixture.top_key), 1, walk, steps));
         REQUIRE(steps.empty());
@@ -153,11 +153,11 @@ TEST_CASE("StrandAlleles keeps what a row of the mosaic can say", "[allele_splic
         REQUIRE(kept.add_site(graph, 1, 0, {nested.handle(1), nested.handle(7)}, {"GCA", "G"}));
         REQUIRE(kept.find(1, 0, allele));
         REQUIRE(allele.changed.size() == 1);
-        REQUIRE(allele.changed[0].entry == "*+");
+        REQUIRE(allele.changed[0].entry() == "*+");
         REQUIRE(kept.add_site(graph, 2, 1, {nested.handle(1), nested.handle(8)},
                               {"GCATT", "CTGA"}));
         REQUIRE(kept.find(2, 1, allele));
-        REQUIRE(allele.changed[0].entry == "*+TT");
+        REQUIRE(allele.changed[0].entry() == "*+TT");
         REQUIRE(kept.bound_changed == 0);
     }
     SECTION("A strand that changes the bases of a bound node is refused") {
@@ -233,7 +233,7 @@ struct StagedChainSites {
     /// `second` on strand 1, or at `ploidy` 1 `first` alone, on strand `nested_strand` of its
     /// parent.
     void phase(size_t key, int first, int second, size_t ploidy = 2, int nested_strand = -1) {
-        PhaseTable::PhaseCall call;
+        PhaseCall call;
         call.record_key = key;
         call.contig = "ref";
         call.trav_first = first;
@@ -292,7 +292,7 @@ private:
 
     /// Make the staged site of the snarl that the walks `walks` cross, the first being the
     /// reference.
-    StagedSite snarl(size_t key, size_t parent_key, const vector<vector<nid_t>>& walks) {
+    StagedSite snarl(size_t key, size_t parent_key, const vector<vector<nid_t>>& walks) const {
         StagedSite site;
         const nid_t start = walks.front().front();
         const nid_t end = walks.front().back();

@@ -1,14 +1,10 @@
 #ifndef VG_MULTIPASS_CALLER_HPP_INCLUDED
 #define VG_MULTIPASS_CALLER_HPP_INCLUDED
 
-#include <atomic>
 #include <functional>
-#include <limits>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
-#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -20,42 +16,51 @@
 #include "../src/handle.hpp"
 #include "../src/snarls.hpp"
 #include "../src/traversal_finder.hpp"
-#include "anchor.hpp"
+#include "anchor_collector.hpp"
+#include "anchor_writer.hpp"
+#include "assembly_marks.hpp"
 #include "block_records.hpp"
 #include "candidate_finder.hpp"
 #include "allele_splicer.hpp"
 #include "descent_policy.hpp"
 #include "edit_snarl_decomposition_overlay.hpp"
 #include "fill_pins.hpp"
+#include "flat_record_planner.hpp"
 #include "genotype_linker.hpp"
-#include "genotype_rescorer.hpp"
 #include "../src/graph_caller.hpp"
-#include "linkage_model.hpp"
+#include "linkage_collector.hpp"
 #include "mosaic_writer.hpp"
-#include "graph_out.hpp"
+#include "graph_output.hpp"
 #include "nested_record_check.hpp"
 #include "off_panel_ledger.hpp"
 #include "panel_lookup.hpp"
+#include "pass_reports.hpp"
 #include "phase_table.hpp"
 #include "no_panel.hpp"
 #include "ploidy_regions.hpp"
 #include "read_likelihood_caller.hpp"
 #include "proposal_step.hpp"
 #include "read_phaser.hpp"
-#include "read_strand_table.hpp"
+#include "read_strands.hpp"
+#include "regenotype.hpp"
 #include "record_renderer.hpp"
-#include "round_history.hpp"
 #include "site_walker.hpp"
 #include "staged_site.hpp"
+#include "staged_site_emitter.hpp"
 #include "tree_genotyper.hpp"
-#include "../src/site_emitter.hpp"
 #include "../src/sorted_vcf_writer.hpp"
 
 namespace vg::multipass {
 
 using namespace std;
 
-
+/**
+ * Return the stretches of `path` whose nodes `examined` rejects, as a limit's count: the
+ * stretches, their bases, and the longest stretch's bases. A stretch is a maximal run of steps,
+ * the path's ends included.
+ */
+LimitCount unexamined_stretches(const PathHandleGraph& graph, const path_handle_t& path,
+                                const function<bool(nid_t)>& examined);
 
 /**
  * The caller for every run that genotypes from read likelihoods.
@@ -83,14 +88,6 @@ using namespace std;
  * writes its records through a `SortedVCFWriter`, to which it adds its own header lines and
  * record steps.
  */
-/**
- * Return the stretches of `path` whose nodes `examined` rejects, as a limit's count: the
- * stretches, their bases, and the longest stretch's bases. A stretch is a maximal run of steps,
- * the path's ends included.
- */
-LimitCount unexamined_stretches(const PathHandleGraph& graph, const path_handle_t& path,
-                                const function<bool(nid_t)>& examined);
-
 class MultiPassCaller {
 public:
     /**
@@ -145,70 +142,97 @@ public:
      * off, or at its default, unless its setting here turns it on or changes it.
      */
     struct Settings {
-        /// See `set_max_snarl_edges`.
+        /// Do not genotype a site with more edges than this, including those of nested sites. The
+        /// walk then genotypes the site's children as if they were top-level sites. 0 is no limit.
         size_t max_snarl_edges = 0;
         /// The ploidy of regions, in place of the ploidy of their contigs, if given.
         optional<PloidyRegions> ploidy_regions;
-        /// See `set_linkage_min_confidence`.
+        /// The GQN below which a record whose GQN the linkage model recomputes gets FILTER
+        /// `lowconf`, or 0 for none. Give the threshold given to
+        /// `ReadLikelihoodSnarlCaller::set_min_confidence`, so that these records are marked
+        /// against the same threshold as the rest.
         double linkage_min_confidence = 0.0;
-        /// See `set_flatten_records`.
+        /// Whether the top-level sites are written as flat records: the base-level differences of
+        /// each strand from the reference, over a run of neighbouring sites, with the called
+        /// alleles of the sites nested in them spliced in (see `FlatRecordPlanner` and
+        /// `BlockRecordWriter::write_flat`). The sites nested in them then get no lines of their
+        /// own. Only the records change: the phase, the anchors and the mosaic are what they are
+        /// with this off. A site whose strands cannot be aligned to its reference is written as it
+        /// is with this off, and so are the sites nested in it.
         bool flatten_records = false;
         /// The read-consensus step, which runs where `read_consensus.enabled`.
         ReadConsensusOptions read_consensus;
         /// The assembly proposer, which runs where `assembly.enabled`.
         AssemblyOptions assembly;
-        /// See `set_nested_calling`.
+        /// Whether `TreeGenotyper` genotypes a site's child chains after the site. A called
+        /// traversal whose symbolic allele equals the reference traversal's is then written as the
+        /// reference allele. It differs from the reference only inside child chains, whose
+        /// differences the flat records report (or, where a run is refused for flat records, the
+        /// records of the child chains' sites).
         bool nested_calling = false;
-        /// See `set_off_reference_nesting`.
+        /// Whether to genotype and file chains that the reference walk does not cross, rather than
+        /// skip them. Such a chain has no REF or POS, so it gets no record, but it still takes part
+        /// in the linkage model and gets anchors.
         bool off_reference_nesting = false;
         /// The linkage model, or null for none, and the panel it reads (see `set_linkage`).
         LinkageCollector* linkage = nullptr;
         const gbwt::GBWT* gbwt = nullptr;
         const vector<size_t>* sequence_to_haplotype = nullptr;
-        /// Under the linkage model: see `set_emit_phasing` and `set_mosaic_out`.
+        /// Under the linkage model, whether to write phased genotypes (`0|1`) and FORMAT/PS from
+        /// the chosen phase: the model's Viterbi path, as read phasing reordered it when read
+        /// phasing is on. A mosaic with a path turns this on, since the mosaic is the phasing.
         bool emit_phasing = false;
         MosaicParams mosaic;
-        /// The output graph, GAF and FASTA, which need the linkage model and an exact mosaic.
+        /// The output graph, GAF and FASTA, which need the linkage model and a mosaic.
         GraphOutParams graph_out;
         /// Whether to check the records against the called strands, and the output graph and
         /// GAF against the strands and the reads (`--check-output`).
         bool check_output = false;
-        /// Where to write the anchors, or empty for none, and how (see `set_anchors_out`).
+        /// Where to write the anchors, or empty for none, and how (see
+        /// `AnchorCollector::configure`). Fill anchors are written too where
+        /// `anchor_params.fill_spacing` is above 0, their reads scored by `fill_scores`.
         string anchors_path;
         AnchorParams anchor_params;
         string anchors_graph_name;
         string anchors_reads_source;
         double anchors_mismap_min = 0.0;
         FillScoreParams fill_scores;
-        /// See `set_read_phasing`.
+        /// Read phasing (see `ReadPhaser`), which needs the linkage model, whose phase it changes.
         bool read_phasing = false;
         ReadPhasingParams read_phasing_params;
         /// The reads whose edits off-panel detection counts, or null for no off-panel detection,
-        /// and the bar its calls must pass (see `set_off_panel`).
+        /// and the bar its calls must pass. The source counts each read's edits as it fetches them
+        /// (see `SiteReadSource::count_edits`).
         const SiteReadSource* off_panel_reads = nullptr;
         EditCallBar off_panel_bar;
-        /// See `set_read_source`.
+        /// The source the reads of the sites come from. It can hold a wide site's reads for the
+        /// sites below it (see `SiteReadSource::hold_reads`).
         const SiteReadSource* read_source = nullptr;
-        /// See `set_regenotype`.
+        /// Re-genotyping from the phase (see `GenotypeRescorer`), which needs read phasing, which
+        /// gives each read its strand log-odds.
         bool regenotype = false;
         RegenotypeParams regenotype_params;
         size_t regenotype_passes = 2;
-        /// See `set_group_candidates`.
+        /// Whether groups of each site's walks, from `candidate_groups`, choose its genotype. The
+        /// walks then choose within the chosen groups.
         bool group_candidates = false;
-        /// See `set_show_progress`.
+        /// Whether to report progress to stderr.
         bool show_progress = false;
-        /// See `set_snarl_batching`.
+        /// Batch the top-level sites of the direct pass into one parallel job per window of this
+        /// many node IDs (see `SiteScheduler`). At 0, each top-level site is its own job.
         size_t snarl_batch_window = 0;
         /// The stretches the graph's `reference_only` tag lists, or nothing where the graph has
         /// no such tag (see `set_reference_only`).
         optional<vector<ReferenceOnlyStretch>> reference_only;
-        /// See `set_marks_out`.
+        /// Where to write the table of marks once the records are written (see `RegionMark`): the
+        /// stretches `set_reference_only` marks, each strand written with a rebuilt allele that
+        /// holds fill, and each site whose assembly is not used. Empty for nowhere.
         string marks_path;
     };
 
-    /// Apply `settings`. Call it once, before `add_header_lines` and `call`: a second call throws
-    /// `std::logic_error`.
-    void configure(const Settings& settings);
+    /// Apply `new_settings`. Call it once, before `add_header_lines` and `call`: a second call
+    /// throws `std::logic_error`.
+    void configure(const Settings& new_settings);
 
     /// Add the header lines of this caller's own fields to the output. Call it once, after
     /// `configure`, whose settings add fields (phasing, off-panel variants and block records).
@@ -217,28 +241,13 @@ public:
     /// Get what the read-consensus step did.
     const ReadConsensusCounts& read_consensus_counts() const { return read_consensus.counts(); }
 
+    /// Get what the assembly proposer did.
+    const AssemblyCounts& assembly_counts() const { return assembly.counts(); }
+
     /// Get what the commit of the read-consensus step's proposals did.
     const CommitCounts& read_consensus_commit_counts() const { return proposal_step.counts(); }
 
 private:
-
-    // The settings that `configure` applies.
-
-    /// Do not genotype a site with more edges than this, including those of nested sites.
-    ///
-    /// The walk then genotypes the site's children as if they were top-level sites. Zero removes
-    /// the limit, which is also the default.
-    void set_max_snarl_edges(size_t edges) { candidates.set_max_snarl_edges(edges); }
-
-    /// Batch the top-level sites of the direct pass into one parallel job per window of this many
-    /// node IDs (see `SiteScheduler`). At 0, each top-level site is its own job.
-    void set_snarl_batching(size_t window_size) { snarl_batch_window = window_size; }
-
-    /// Toggle progress messages.
-    void set_show_progress(bool show_progress) { this->show_progress = show_progress; }
-
-    /// Set the ploidy of regions, in place of the ploidy of their contigs.
-    void set_ploidy_regions(PloidyRegions regions) { ploidy_regions = std::move(regions); }
 
     /**
      * Mark the stretches of the called reference paths over which the sampled graph carries only
@@ -251,66 +260,6 @@ private:
      */
     void set_reference_only(const vector<ReferenceOnlyStretch>& stretches);
 
-    /// Add the block record of each stretch `set_reference_only` marked.
-    void write_no_panel_blocks();
-
-    /// Write the table of marks to `path` once the records are written (see `RegionMark`): the
-    /// stretches `set_reference_only` marks, each strand written with a rebuilt allele that holds
-    /// fill, and each site whose assembly is not used. Empty writes nothing.
-    void set_marks_out(const string& path) { marks_path = path; }
-
-    /**
-     * Before the render, add to the marks each strand of a site that the render writes with an
-     * assembled allele holding fill, and each site with assembled alleles whose strands carry
-     * none of them (`not_called`). Place the fill of each run of flat records on its strands, for
-     * their INFO/FB.
-     */
-    void collect_assembly_marks();
-
-    /// Give the record of `site`, where it has INFO/AS, INFO/FB from the fill marks of the site's
-    /// strands: for each ALT, the number of its bases that lie in fill, the largest over the
-    /// strands that carry it, and "." for each ALT where similar alleles were merged or a strand's
-    /// allele is not spelled as its marks say.
-    void add_fill_field(const StagedSite& site, SiteRecord& record) const;
-
-    /// Write the table of marks, with the proposer's, to the file `set_marks_out` names.
-    void write_marks() const;
-
-    /**
-     * Turn nested calling on or off.
-     *
-     * With nested calling, after `TreeGenotyper` genotypes a site, it genotypes the site's child
-     * chains. Nested calling also writes a called traversal whose symbolic allele equals the
-     * reference traversal's as the reference allele. It differs from the reference only inside
-     * child chains, whose differences the flat records report (or, where a run is refused for
-     * flat records, the records of the child chains' sites).
-     */
-    void set_nested_calling(bool on);
-
-    /// Genotype and file chains that the reference walk does not cross, rather than skipping
-    /// them.
-    ///
-    /// Such a chain has no REF or POS, so it gets no record, but it still takes part in the
-    /// linkage model and gets anchors.
-    void set_off_reference_nesting(bool on) { off_reference_nesting = on; }
-
-    /// Set whether groups of each site's walks, from `candidate_groups`, choose its genotype. The
-    /// walks then choose within the chosen groups.
-    void set_group_candidates(bool on) { group_candidates = on; }
-
-    /**
-     * Set whether the top-level sites are written as flat records: the base-level differences
-     * of each strand from the reference, over a run of neighbouring sites, with the called
-     * alleles of the sites nested in them spliced in (see `plan_flat_records` and
-     * `BlockRecordWriter::write_flat`). The sites nested in them then get no lines of their
-     * own. Only the records change: the phase, the anchors and the mosaic are what they are
-     * with this off. Off by default.
-     *
-     * A site whose strands cannot be aligned to its reference is written as it is with this
-     * off, and so are the sites nested in it.
-     */
-    void set_flatten_records(bool on) { flatten_records = on; }
-
     /// File each site in the linkage model while calling, so that it can choose the genotypes
     /// afterwards.
     ///
@@ -318,210 +267,6 @@ private:
     /// pointer is owned. A null collector turns the model off.
     void set_linkage(LinkageCollector* collector, const gbwt::GBWT* gbwt,
                      const vector<size_t>* sequence_to_haplotype);
-
-    /// Write phased genotypes (`0|1`) and FORMAT/PS from the chosen phase.
-    ///
-    /// The chosen phase is the linkage model's Viterbi path, as read phasing reordered it when read
-    /// phasing is on. This has no effect without the linkage model.
-    void set_emit_phasing(bool on) { this->emit_phasing = on; }
-
-    /// Set the GQN below which a record whose GQN the linkage model recomputes gets FILTER
-    /// `lowconf`, or 0 for none.
-    ///
-    /// Pass the threshold given to `ReadLikelihoodSnarlCaller::set_min_confidence`, so that these
-    /// records are marked against the same threshold as the rest.
-    void set_linkage_min_confidence(double threshold) {
-        this->linkage_min_confidence = threshold;
-    }
-
-    /// Write assembly anchors to `path`; see AnchorCollector::configure.
-    ///
-    /// Fill anchors are written too where `params.fill_spacing` is above 0, their reads scored by
-    /// `fill_scores`.
-    void set_anchors_out(const string& path, const AnchorParams& params,
-                         const string& graph_name, const string& reads_source,
-                         double mismap_min, const FillScoreParams& fill_scores) {
-        anchor_collector.configure(path, params, graph_name, reads_source, mismap_min);
-        fill_anchors.configure(path.empty() ? 0 : params.fill_spacing, fill_scores,
-                               params.min_read_score);
-    }
-
-    /// Turn read phasing on or off (see `ReadPhaser`).
-    ///
-    /// It needs the linkage model, whose phase it changes.
-    void set_read_phasing(bool on, const ReadPhasingParams& params) {
-        read_phaser.configure(on, params);
-    }
-
-    /// Turn re-genotyping from the phase on or off (see `GenotypeRescorer`).
-    ///
-    /// It needs read phasing, which gives each read its strand log-odds.
-    void set_regenotype(bool on, const RegenotypeParams& params, size_t passes) {
-        rescorer.configure(on, params, passes);
-    }
-
-    /// Set the read-consensus step (see `ReadConsensusStep`), which runs where
-    /// `options.enabled`.
-    void set_read_consensus(const ReadConsensusOptions& options) {
-        read_consensus.set_options(options);
-    }
-
-    /// Set the assembly proposer (see `AssemblyProposer`), which runs where `options.enabled`.
-    void set_assembly(const AssemblyOptions& options) { assembly.set_options(options); }
-
-    /// Set the source the reads of the sites come from.
-    ///
-    /// It can hold a wide site's reads for the sites below it (see `SiteReadSource::hold_reads`).
-    void set_read_source(const SiteReadSource* reads) {
-        read_source = reads;
-    }
-
-    /// Turn on off-panel detection.
-    ///
-    /// `reads` counts each read's substitutions as it fetches them (see
-    /// `SiteReadSource::count_edits`).
-    void set_off_panel(const SiteReadSource* reads, const EditCallBar& bar) {
-        off_panel.configure(reads, bar);
-    }
-
-    /// Set where and how to write the mosaic.
-    ///
-    /// A path turns phasing on, since the mosaic is the phasing.
-    void set_mosaic_out(MosaicParams params) {
-        if (!params.path.empty()) {
-            this->emit_phasing = true;
-        }
-        mosaic_writer.set_params(std::move(params));
-    }
-
-    /**
-     * The writer of the record of a staged site.
-     *
-     * It finds the staged site of each called site by its ID, among the sites the render is
-     * writing. It does symbolic collapsing with nested calling, phasing from the linkage model,
-     * block records, the quality fields of a genotype the linkage model moved, and telling the
-     * linkage model the site's allele numbering. Each does nothing when its part is turned off.
-     */
-    class StagedSiteEmitter : public SiteEmitter {
-    public:
-        /// Make an emitter for the sites of `caller`, writing into `output`. Both must outlive it.
-        StagedSiteEmitter(MultiPassCaller& caller, SortedVCFWriter& output);
-
-    protected:
-        bool same_as_reference(const CalledSite& site, int trav) override;
-        int64_t phase(const CalledSite& site, const vector<int>& genotype,
-                      const map<int, int>& trav_to_allele, string& gt) override;
-        bool withholds_record(const CalledSite& site) override;
-        int write_blocks(const PathPositionHandleGraph& graph, const CalledSite& site,
-                         const SiteRecord& record) override;
-        void finish_record(const CalledSite& site, SiteRecord& record) override;
-        void on_site_done(const CalledSite& site, const map<int, int>& trav_to_allele,
-                          bool has_line) override;
-
-    private:
-        MultiPassCaller& caller;
-    };
-
-    /// Get the staged site that the render is writing as `site`.
-    const StagedSite& rendered_site(const CalledSite& site) const;
-
-    /// Write the records of a staged site at `genotype`, during the render, and return how they
-    /// numbered its alleles, or nothing where the site got no line.
-    RecordRenderer::WrittenAlleles write_site(StagedSite& site, const vector<int>& genotype);
-
-    /// Return whether the records `site` has without flat records are kept out of the
-    /// output: those of a site written as flat records, of a site nested in one, of an edit
-    /// site between two sites of a run, and of a site under a merged site, which has no child
-    /// chains and so spells its whole run.
-    ///
-    /// Such a site is still rendered, with its lines dropped, so that the linkage model, the
-    /// anchors and the mosaic are told what they are told without flat records.
-    bool withholds_lines(const StagedSite& site) const {
-        if (site.flat.has_value() || flat_withheld.contains(site.record_key)) {
-            return true;
-        }
-        for (auto up = rendered_sites.find(site.placement.parent_record_key); up != rendered_sites.end();
-             up = rendered_sites.find(up->second->placement.parent_record_key)) {
-            if (sites.is_merged_site(up->second->net)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /// A run of sites written together as flat records, before its strands are spelled.
-    struct FlatRunPlan {
-        /// The sites that write the run's records: neighbouring top-level snarls of one chain,
-        /// in the order of the chain, or one top-level edit site.
-        vector<StagedSite*> sites;
-        /// The nodes from each site's end bound to the next site's start bound, both included.
-        vector<vector<handle_t>> junctions;
-        /// The top-level edit sites in the nodes of the junctions.
-        vector<StagedSite*> between;
-    };
-
-    /**
-     * Return whether the strands of the top-level site `site` can be spelled for flat records,
-     * counting why not.
-     *
-     * They can where the site has a genotype and a phase whose strands carry it, and its
-     * resolved reference is its reference allele, which its records are placed by.
-     */
-    bool can_flatten(const StagedSite& site) const;
-
-    /// Return whether the phase of the site with `phase` orders its two strands, so that its
-    /// record claims a phase.
-    bool orders_strands(const LinkageCollector::PhaseCall& phase) const;
-
-    /**
-     * Group the top-level sites `roots` into the runs that are written as flat records.
-     *
-     * A run is a longest series of snarls that follow each other in a chain, where at most
-     * `flat_run_join_bases` bases lie in the nodes from one's end bound to the next one's start
-     * bound, one phase orders the strands of all of them, the reference path reads them one
-     * after another, and the run's reference has no more than `flat_run_max_bases` bases. The
-     * edit sites in the nodes between two sites of a run are in the run, and two snarls with an
-     * edit site between them that cannot be are in no run together. Every other site that can
-     * be written as flat records is a run of its own.
-     *
-     * @param can Whether each site of `roots` can be written as flat records.
-     */
-    vector<FlatRunPlan> flat_runs(const vector<StagedSite*>& roots, const vector<char>& can) const;
-
-    /**
-     * Spell each strand along the run of `plan`, align it to the run's reference, and give each
-     * site of the run, and each site that owns a record (see `flat_owners`), its part of the
-     * run's records, in `StagedSite::flat`.
-     *
-     * A strand is spelled by the splicer, from the first site's start bound to the last site's
-     * end bound, with every site of the run in it.
-     *
-     * @param refused Set to why not, where false is returned.
-     * @return False, giving no site anything, if a strand cannot be spelled or aligned.
-     */
-    bool align_flat_run(const FlatRunPlan& plan, FlatRefusal& refused) const;
-
-    /**
-     * Estimate, in bases, the work of aligning the strands of `plan`. Count the junctions between
-     * its sites and each site's longest allele: its walk's bases, less those its changes remove,
-     * plus those they add.
-     */
-    size_t flat_run_bases(const FlatRunPlan& plan) const;
-
-    /**
-     * Return the site that writes each record of `run`, the flat run of `plan`, with the
-     * offset in the run's reference of the first base of the site's reference allele.
-     *
-     * It is the innermost site at or under the run's sites whose reference allele holds the
-     * record's difference, on the run's path, and whose record gives each of the `ploidy`
-     * strands an allele. A difference is held where the site's reference allele has the bases
-     * it replaces, or for an insertion the base on either side of it. Where several sites side
-     * by side hold it, it is the site they are under. Where no site holds it, or only top-level
-     * sites side by side do, it is the run's first site.
-     * The record takes its quality, ID and evidence from that site's record.
-     */
-    vector<pair<StagedSite*, size_t>> flat_owners(const FlatRunPlan& plan, const FlatRun& run,
-                                                  size_t ploidy) const;
 
     /// Index the selected gRef fragments, for the routes of flat records (see
     /// `BlockRecordWriter::route_flat`).
@@ -534,41 +279,10 @@ private:
     /// again if it gave any site an allele.
     void add_read_consensus_alleles();
 
-    /**
-     * Decide, before any record is written, which top-level sites are written as flat records,
-     * in which runs, and so which other sites get no line.
-     *
-     * The line of a site nested in a site of a run, or of an edit site between two sites of a
-     * run, is left out only once the run is known to align. A run of several sites that does
-     * not is written as a run for each of its sites. A site alone that does not is written as
-     * it is without flat records, with the sites nested in it.
-     */
-    void plan_flat_records();
-
-    /// Give `record` the quality fields of its chosen genotype, if the linkage model moved its
-    /// site's genotype (see ReadLikelihoodSnarlCaller::rewrite_quality_for_chosen_genotype).
-    void finish_moved_record(vcflib::Variant& record);
-
     /// Write the mosaic and report the phasing, once every record exists.
     ///
     /// Both need to know which sites have a VCF line.
     void finalise_linkage_outputs();
-
-    /// Return true if walk `trav_idx` of `site` takes the same route through the site as the
-    /// reference walk and differs only inside child chains.
-    ///
-    /// Return false when nested calling is off.
-    bool is_symbolically_reference(const StagedSite& site, int trav_idx, int ref_trav_idx) const;
-
-    /**
-     * Phase a record's genotype from the linkage model's phase call for the site.
-     *
-     * Replace `gt` with the phased genotype, and return the phase set to write as PS, or -1 for
-     * none. The phased genotype must be a permutation of the record's own, so that phasing cannot
-     * change a genotype. A call that is not is counted as declined, and leaves `gt` unchanged.
-     */
-    int64_t phase_record_genotype(size_t record_key, const vector<int>& site_genotype,
-                                  const map<int, int>& trav_to_allele, string& gt) const;
 
     /// The ID of each (contig, phase set) pair, by the pair.
     ///
@@ -581,24 +295,13 @@ private:
     /// Configure the widgets of the passes with what they read from this caller.
     void install_widgets();
 
-    /// The read source of the sites, or null when the caller has none of its own.
-    const SiteReadSource* read_source = nullptr;
     /// Have a windowed off-panel source fetch and count every window of the called reference
     /// paths that no site fetched, so that its candidates are those of all the reads there.
     ///
     /// Do nothing for the in-memory source, which counts every read as it loads them.
     void count_reference_windows() const;
-    /// Report what nested descent did: the depth histogram, and how many children it skipped and
-    /// why.
-    ///
-    /// Do nothing in a run without nested descent.
-    void report_descent_instrumentation() const;
-
     /// Run the linkage pass over the staged sites (see `GenotypeLinker::link`).
     void run_linkage_pass();
-
-    /// Report the memory kept for the staged sites, and what the linkage pass did.
-    void report_linkage_pass(const GenotypeLinker::PassCounts& counts);
 
     /// Feed the corrected likelihoods back to the linkage layer and run the linkage pass again.
     ///
@@ -621,7 +324,7 @@ private:
      *
      * The rounds stop when the correction moves no site's direct call, or when the chosen
      * genotypes stop changing, return to an earlier round's (see `RoundHistory`), or reach the
-     * round cap that `set_regenotype` sets.
+     * round cap that `Settings::regenotype_passes` sets.
      */
     void phase_and_regenotype();
 
@@ -634,23 +337,18 @@ private:
     /// site's anchors (see `RecordRenderer`).
     void render_retained_records();
 
+    /// Before the render, keep what each strand spells at each top-level site, for `nested_check`
+    /// and for the check of the output graph, as far as they are on.
+    void keep_strands_for_checks(optional<NestedRecordCheck>& nested_check);
 
-    /// With `check_output`, check that the lines written apply to the reference
-    /// bases of each run of flat records, and of each top-level site written without them, to
-    /// spell each strand there (see `NestedRecordCheck`), and report what it found. `regions`
-    /// holds the runs and the sites, noted before their records were rendered.
-    void check_nested_records(NestedRecordCheck& regions) const;
+    /// Before the render, keep each strand as the records spell it at every top-level site, for the
+    /// mosaic and the output graph, if they are on.
+    void keep_strands_for_mosaic();
 
-    /// Return what each strand spells across top-level site `site`, or across the run of flat
-    /// records that it is the first site of, between its bound nodes.
-    StrandAcross strand_across(const StagedSite& site) const;
 
     /// Fill `cut_sites` from the breaks of the alleles that each assembled site is called with, before
     /// the runs of flat records are made.
     void collect_phase_breaks();
-
-    /// Cut the phase of `run`, of the sites of `plan`, where its sites are cut.
-    void cut_run_phase(const FlatRunPlan& plan, FlatRun& run) const;
 
     const PathPositionHandleGraph& graph;
 
@@ -666,9 +364,6 @@ private:
 
     /// Where the records go.
     SortedVCFWriter& output;
-
-    /// Writes the record of each staged site into `output`.
-    StagedSiteEmitter site_emitter;
 
     /// The staged sites the render writes, by record key, while it runs.
     unordered_map<size_t, StagedSite*> rendered_sites;
@@ -688,41 +383,14 @@ private:
     /// This turns both off.
     bool genotype_snarls;
 
-    /// The width, in node IDs, of the windows the direct pass batches top-level sites by, or 0
-    /// for no batching.
-    size_t snarl_batch_window = 0;
-
-    /// Whether to report progress to stderr.
-    bool show_progress = false;
-
     /// The ploidy of regions, in place of the ploidy of their contigs.
     PloidyRegions ploidy_regions;
 
     /// The stretches with only reference sequence in the sampled graph and no panel haplotype
     /// having it, if the graph lists them.
     optional<NoPanelMarks> no_panel;
-
-    /// Where `write_marks` writes the table of marks, or empty for nowhere.
-    string marks_path;
-    /// The marks `collect_assembly_marks` adds. The INFO/FB of each record is read from them.
-    vector<RegionMark> marks;
-    /// By the record key of a site, the indices in `marks` of the fill marks of its strands.
-    unordered_map<size_t, vector<size_t>> fill_marks_of;
-    /// The fill of each run of flat records with fill, placed on its strands.
-    unordered_map<const FlatRun*, StrandFill> flat_fill;
     /// By record key, the assembled sites whose strands are cut where no reads link them.
     unordered_map<size_t, CutSite> cut_sites;
-
-    /// Whether to genotype the child chains of each genotyped site, and write a called traversal
-    /// whose symbolic allele equals the reference traversal's as the reference allele.
-    bool nested_calling = false;
-
-    /// Whether to genotype and file chains that the reference walk does not cross, rather than
-    /// skip them.
-    bool off_reference_nesting = false;
-
-    /// Whether groups of each site's walks, from `candidate_groups`, choose its genotype.
-    bool group_candidates = false;
 
     /// Every phased site.
     ///
@@ -733,65 +401,32 @@ private:
     /// Spells the alleles of each site with the chosen alleles of the sites under it, from
     /// `phase_table`.
     AlleleSplicer splicer;
-    /// Whether the top-level sites are written as flat records (see `set_flatten_records`).
-    bool flatten_records = false;
-    /// The most bases that the nodes from one site's end bound to the next site's start bound,
-    /// both included, can have for the two to be in one run of flat records.
-    static constexpr size_t flat_run_join_bases = 500;
-    /// The most bases the reference of a run of several sites can have.
-    static constexpr size_t flat_run_max_bases = 50000;
-    /// The bases from which on a run of flat records is aligned by itself, on all threads.
-    static constexpr size_t flat_run_apart_bases = 1000000;
-    /// The record keys of the sites in the render queues whose lines are kept out of the
-    /// output, because the flat records of a run spell them: the sites nested in a site of the
-    /// run, and the edit sites between two of its sites.
-    unordered_set<size_t> flat_withheld;
-
     /// Which allele each panel haplotype carries at a site. Empty without the linkage model.
     PanelLookup panel_lookup;
     /// The linkage model, and the linkage pass that chooses genotypes with it.
     GenotypeLinker linker;
 
-    /// The number of records whose genotype the linkage model changed but which have no FORMAT
-    /// fields for the sample.
-    ///
-    /// They keep the per-site GQ.
-    std::atomic<size_t> quality_declined{0};
-
-    /// The number of phases refused while rendering because the record's genotype was not a
-    /// permutation of the phased pair.
-    mutable std::atomic<size_t> phase_declined{0};
-
-    /// The GQN below which a record whose GQN the linkage model recomputes gets FILTER `lowconf`,
-    /// or 0 for none.
-    double linkage_min_confidence = 0.0;
-
-    /// Whether to write phased GT and FORMAT/PS.
-    bool emit_phasing = false;
+    /// What the caller does, as `configure` was given it, but that `emit_phasing` is on where a
+    /// mosaic is written and off without a linkage model.
+    Settings settings;
 
     /// Whether `configure` has run.
     bool configured = false;
 
-    /// Whether to check the records and the output graph and GAF (`--check-output`).
-    bool check_output = false;
     /// Writes the mosaic file, if one was asked for.
     MosaicWriter mosaic_writer;
-    /// The output graph and GAF, the reads aligned to each strand's rebuilt allele at a top-level
-    /// site, kept before the sites are freed.
-    GraphOutParams graph_out;
-    vector<RebuiltSiteReads> rebuilt_reads;
-    /// With `--check-output`, what each strand spells across each top-level site, for the
-    /// check of the called paths (see `check_graph_out`).
-    vector<StrandAcross> strands_across;
-
-    /// Where the called paths are cut inside assembled alleles.
-    vector<OutputGraph::WalkCut> walk_cuts;
-    /// Write the output graph and GAF from the mosaic's called paths.
-    void write_graph_out();
-    /// Writes the flat records (see `set_flatten_records`), and counts them for the report.
+    /// Writes the flat records (see `Settings::flatten_records`), and counts them for the report.
     BlockRecordWriter block_records;
     /// The selected gRef fragments that flat records can route through.
     RouteFragments route_fragments;
+    /// Decides which sites are written as flat records.
+    FlatRecordPlanner flat_records;
+    /// The marks of the sites with assembled alleles.
+    AssemblyMarks assembly_marks;
+    /// Writes the output graph, GAF and FASTA, if they were asked for.
+    GraphOutput graph_output;
+    /// Writes the record of each staged site into `output`.
+    StagedSiteEmitter site_emitter;
 
     /// Read phasing, if it is on.
     ReadPhaser read_phaser;

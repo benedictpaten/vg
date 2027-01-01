@@ -1,308 +1,25 @@
 #include "contig_scaffold.hpp"
+#include "unique_kmer_chain.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <iterator>
-#include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <set>
+#include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace vg::multipass {
 
 using namespace std;
-
-namespace {
-
-/// A shared anchor: where it is on the first string compared and on the second.
-struct Anchor {
-    uint32_t first;
-    uint32_t second;
-};
-
-/// The anchors of one string: the codes of the 31-mers that occur once in it, in order, and
-/// where each begins.
-struct Unique {
-    vector<uint64_t> codes;
-    vector<uint32_t> positions;
-};
-
-/// The 2-bit code of each base, and 4 for anything else.
-constexpr uint8_t base_code(char base) {
-    switch (base) {
-    case 'A': case 'a': return 0;
-    case 'C': case 'c': return 1;
-    case 'G': case 'g': return 2;
-    case 'T': case 't': return 3;
-    default: return 4;
-    }
-}
-
-/// Return `bases` reverse complemented; bases other than ACGTN, either case, are kept as they are.
-string reverse_complemented(const string& bases) {
-    string out(bases.rbegin(), bases.rend());
-    for (char& base : out) {
-        switch (base) {
-        case 'A': base = 'T'; break;
-        case 'C': base = 'G'; break;
-        case 'G': base = 'C'; break;
-        case 'T': base = 'A'; break;
-        case 'a': base = 't'; break;
-        case 'c': base = 'g'; break;
-        case 'g': base = 'c'; break;
-        case 't': base = 'a'; break;
-        default: break;
-        }
-    }
-    return out;
-}
-
-/// Visit the code and start of each 31-mer of `bases` with no base other than ACGT, in order.
-template<typename Visit>
-void for_each_kmer(const string& bases, const Visit& visit) {
-    const uint64_t mask = (uint64_t(1) << (2 * SCAFFOLD_KMER)) - 1;
-    uint64_t code = 0;
-    size_t valid = 0;
-    for (size_t at = 0; at < bases.size(); ++at) {
-        const uint8_t base = base_code(bases[at]);
-        if (base == 4) {
-            valid = 0;
-            code = 0;
-            continue;
-        }
-        code = ((code << 2) | base) & mask;
-        if (++valid >= SCAFFOLD_KMER) {
-            visit(code, uint32_t(at + 1 - SCAFFOLD_KMER));
-        }
-    }
-}
-
-/// Return the 31-mers that occur once in `bases`.
-Unique unique_kmers(const string& bases) {
-    vector<pair<uint64_t, uint32_t>> all;
-    all.reserve(bases.size());
-    for_each_kmer(bases, [&](uint64_t code, uint32_t at) { all.emplace_back(code, at); });
-    std::sort(all.begin(), all.end());
-    Unique out;
-    for (size_t i = 0; i < all.size();) {
-        size_t j = i + 1;
-        while (j < all.size() && all[j].first == all[i].first) {
-            ++j;
-        }
-        if (j == i + 1) {
-            out.codes.push_back(all[i].first);
-            out.positions.push_back(all[i].second);
-        }
-        i = j;
-    }
-    return out;
-}
-
-/// Return those of `kmers` that start in none of the `held` ranges, ends included.
-Unique outside_of(const Unique& kmers, const vector<pair<int64_t, int64_t>>& held) {
-    Unique out;
-    for (size_t i = 0; i < kmers.codes.size(); ++i) {
-        const int64_t at = kmers.positions[i];
-        if (std::ranges::none_of(held, [&](const auto& range) { return at >= range.first && at <= range.second; })) {
-            out.codes.push_back(kmers.codes[i]);
-            out.positions.push_back(kmers.positions[i]);
-        }
-    }
-    return out;
-}
-
-/// Return the distinct 31-mers of `bases`, in order.
-vector<uint64_t> distinct_kmers(const string& bases) {
-    vector<uint64_t> codes;
-    codes.reserve(bases.size());
-    for_each_kmer(bases, [&](uint64_t code, uint32_t) { codes.push_back(code); });
-    std::sort(codes.begin(), codes.end());
-    codes.erase(std::unique(codes.begin(), codes.end()), codes.end());
-    return codes;
-}
-
-/// Return the distinct 31-mers of `bases` that are not in `other`, in order.
-vector<uint64_t> kmers_not_in(const string& bases, const string* other) {
-    vector<uint64_t> own = distinct_kmers(bases);
-    if (other == nullptr) {
-        return own;
-    }
-    const vector<uint64_t> theirs = distinct_kmers(*other);
-    vector<uint64_t> out;
-    std::set_difference(own.begin(), own.end(), theirs.begin(), theirs.end(),
-                        std::back_inserter(out));
-    return out;
-}
-
-/// Return how many of the first bases of `prefix` the bases of `held` already spell. Where at
-/// least a quarter of the 31-mers of `prefix` are in `held`, all of it: a copy that differs from
-/// the guide by an edit every few dozen bases, as an assembled satellite does from called bases,
-/// still shares that many. Otherwise the length of the stretch of `prefix` from its start that
-/// its 31-mers found in `held` cover, each 31-mer of the stretch being one. A prefix shorter than
-/// a 31-mer, or whose first 31-mer `held` lacks and that shares less than the quarter, gives 0.
-size_t held_prefix(const string& prefix, const string& held) {
-    vector<pair<uint64_t, uint32_t>> wanted;
-    for_each_kmer(prefix, [&](uint64_t code, uint32_t at) { wanted.emplace_back(code, at); });
-    if (wanted.empty()) {
-        return 0;
-    }
-    std::sort(wanted.begin(), wanted.end());
-    vector<char> found(prefix.size(), 0);
-    for_each_kmer(held, [&](uint64_t code, uint32_t) {
-        for (auto at = std::lower_bound(wanted.begin(), wanted.end(), make_pair(code, uint32_t(0)));
-             at != wanted.end() && at->first == code; ++at) {
-            found[at->second] = 1;
-        }
-    });
-    const size_t shared = std::count(found.begin(), found.end(), char(1));
-    if (4 * shared >= wanted.size()) {
-        return prefix.size();
-    }
-    // The 31-mers of `prefix` start at every base up to its last 31 bases, unless a base other
-    // than ACGT breaks them; the stretch ends at the first start not found.
-    size_t start = 0;
-    while (start + SCAFFOLD_KMER <= prefix.size() && found[start]) {
-        ++start;
-    }
-    return start == 0 ? 0 : start - 1 + SCAFFOLD_KMER;
-}
-
-/// Return how many of `codes` are in `kmers`, both in order.
-size_t hits_of(const vector<uint64_t>& codes, const vector<uint64_t>& kmers) {
-    size_t found = 0;
-    for (const uint64_t code : codes) {
-        found += std::binary_search(kmers.begin(), kmers.end(), code) ? 1 : 0;
-    }
-    return found;
-}
-
-/// Return the longest chain of the anchors `a` and `b` share that goes forward in both, in order.
-vector<Anchor> chain(const Unique& a, const Unique& b) {
-    vector<Anchor> shared;
-    if (a.codes.size() > 8 * b.codes.size()) {
-        for (size_t j = 0; j < b.codes.size(); ++j) {
-            const auto found = std::lower_bound(a.codes.begin(), a.codes.end(), b.codes[j]);
-            if (found != a.codes.end() && *found == b.codes[j]) {
-                shared.push_back({a.positions[found - a.codes.begin()], b.positions[j]});
-            }
-        }
-    } else {
-        for (size_t i = 0, j = 0; i < a.codes.size() && j < b.codes.size();) {
-            if (a.codes[i] < b.codes[j]) {
-                ++i;
-            } else if (b.codes[j] < a.codes[i]) {
-                ++j;
-            } else {
-                shared.push_back({a.positions[i], b.positions[j]});
-                ++i;
-                ++j;
-            }
-        }
-    }
-    std::sort(shared.begin(), shared.end(),
-              [](const Anchor& x, const Anchor& y) { return x.first < y.first; });
-    // The longest strictly increasing run of second positions: the least last position of a
-    // chain of each length, and each anchor's predecessor.
-    vector<uint32_t> tails;
-    vector<size_t> tail_of;
-    vector<int64_t> previous(shared.size(), -1);
-    for (size_t m = 0; m < shared.size(); ++m) {
-        const size_t p = std::lower_bound(tails.begin(), tails.end(), shared[m].second) - tails.begin();
-        previous[m] = p == 0 ? -1 : int64_t(tail_of[p - 1]);
-        if (p == tails.size()) {
-            tails.push_back(shared[m].second);
-            tail_of.push_back(m);
-        } else {
-            tails[p] = shared[m].second;
-            tail_of[p] = m;
-        }
-    }
-    vector<Anchor> out;
-    for (int64_t m = tail_of.empty() ? -1 : int64_t(tail_of.back()); m != -1; m = previous[m]) {
-        out.push_back(shared[m]);
-    }
-    std::reverse(out.begin(), out.end());
-    return out;
-}
-
-/// Return whether a stretch spanning `a` bases on one side and `b` on the other is collapsed.
-bool collapsed(int64_t a, int64_t b) {
-    const int64_t most = std::max(a, b);
-    return most > int64_t(SCAFFOLD_JUMP) && most > 2 * std::max<int64_t>(1, std::min(a, b));
-}
-
-/// Return the kept segments of `anchors`, a chain, as ranges of it. Count, in `count` where it is
-/// given, the jumps that cut the chain and the pieces with too few anchors to keep.
-vector<pair<size_t, size_t>> segments(const vector<Anchor>& anchors,
-                                      ScaffoldCounters* count = nullptr) {
-    vector<pair<size_t, size_t>> kept;
-    const int64_t jump = SCAFFOLD_JUMP;
-    size_t breaks = 0;
-    int64_t smallest_jump = 0;
-    for (size_t from = 0; from < anchors.size();) {
-        size_t to = from + 1;
-        while (to < anchors.size()) {
-            const int64_t a = int64_t(anchors[to].first) - anchors[to - 1].first;
-            const int64_t b = int64_t(anchors[to].second) - anchors[to - 1].second;
-            if (a > 3 * b + jump || b > 3 * a + jump) {
-                // How far the jump goes past three times the shorter gap.
-                const int64_t over = std::max(a - 3 * b, b - 3 * a);
-                smallest_jump = breaks == 0 ? over : std::min(smallest_jump, over);
-                ++breaks;
-                break;
-            }
-            ++to;
-        }
-        if (count != nullptr && to - from < SCAFFOLD_MIN_ANCHORS) {
-            count->min_anchors.note(anchors[to - 1].second - anchors[from].second + SCAFFOLD_KMER,
-                                    to - from, SCAFFOLD_MIN_ANCHORS);
-        }
-        if (to - from >= SCAFFOLD_MIN_ANCHORS
-            && !collapsed(int64_t(anchors[to - 1].first) - anchors[from].first,
-                          int64_t(anchors[to - 1].second) - anchors[from].second)) {
-            kept.emplace_back(from, to);
-        }
-        from = to;
-    }
-    if (count != nullptr && breaks > 0) {
-        count->jump.note(breaks, (size_t)smallest_jump, SCAFFOLD_JUMP);
-    }
-    return kept;
-}
-
-/// Return the anchors of the run of consecutive kept segments of `anchors` with the most anchors
-/// that is not collapsed as a whole, counting what `segments` counts in `count`.
-vector<Anchor> best_run(const vector<Anchor>& anchors, ScaffoldCounters* count = nullptr) {
-    const vector<pair<size_t, size_t>> kept = segments(anchors, count);
-    size_t best = 0, best_from = 0, best_to = 0;
-    for (size_t i = 0; i < kept.size(); ++i) {
-        size_t count = 0;
-        for (size_t j = i; j < kept.size(); ++j) {
-            count += kept[j].second - kept[j].first;
-            const Anchor& first = anchors[kept[i].first];
-            const Anchor& last = anchors[kept[j].second - 1];
-            if (!collapsed(int64_t(last.first) - first.first, int64_t(last.second) - first.second)
-                && count > best) {
-                best = count;
-                best_from = i;
-                best_to = j + 1;
-            }
-        }
-    }
-    vector<Anchor> out;
-    out.reserve(best);
-    for (size_t k = best_from; k < best_to; ++k) {
-        out.insert(out.end(), anchors.begin() + kept[k].first, anchors.begin() + kept[k].second);
-    }
-    return out;
-}
-
-}  // namespace
 
 double orientation_certainty(size_t forward, size_t backward) {
     const double total = double(forward) + double(backward);
@@ -475,6 +192,52 @@ struct Request {
     int64_t other;
 };
 
+/// Return those of `kmers` that start in none of the `held` ranges, ends included.
+Unique outside_of(const Unique& kmers, const vector<pair<int64_t, int64_t>>& held) {
+    Unique out;
+    for (size_t i = 0; i < kmers.codes.size(); ++i) {
+        const int64_t at = kmers.positions[i];
+        if (std::ranges::none_of(held, [&](const auto& range) { return at >= range.first && at <= range.second; })) {
+            out.codes.push_back(kmers.codes[i]);
+            out.positions.push_back(kmers.positions[i]);
+        }
+    }
+    return out;
+}
+
+/// Return how many of the first bases of `prefix` the bases of `held` already spell. Where at
+/// least a quarter of the 31-mers of `prefix` are in `held`, all of it: a copy that differs from
+/// the guide by an edit every few dozen bases, as an assembled satellite does from called bases,
+/// still shares that many. Otherwise the length of the stretch of `prefix` from its start that
+/// its 31-mers found in `held` cover, each 31-mer of the stretch being one. A prefix shorter than
+/// a 31-mer, or whose first 31-mer `held` lacks and that shares less than the quarter, gives 0.
+size_t held_prefix(const string& prefix, const string& held) {
+    vector<pair<uint64_t, uint32_t>> wanted;
+    for_each_kmer(prefix, [&](uint64_t code, uint32_t at) { wanted.emplace_back(code, at); });
+    if (wanted.empty()) {
+        return 0;
+    }
+    std::sort(wanted.begin(), wanted.end());
+    vector<char> found(prefix.size(), 0);
+    for_each_kmer(held, [&](uint64_t code, uint32_t) {
+        for (auto at = std::lower_bound(wanted.begin(), wanted.end(), make_pair(code, uint32_t(0)));
+             at != wanted.end() && at->first == code; ++at) {
+            found[at->second] = 1;
+        }
+    });
+    const size_t shared = std::count(found.begin(), found.end(), char(1));
+    if (4 * shared >= wanted.size()) {
+        return prefix.size();
+    }
+    // The 31-mers of `prefix` start at every base up to its last 31 bases, unless a base other
+    // than ACGT breaks them; the stretch ends at the first start not found.
+    size_t start = 0;
+    while (start + SCAFFOLD_KMER <= prefix.size() && found[start]) {
+        ++start;
+    }
+    return start == 0 ? 0 : start - 1 + SCAFFOLD_KMER;
+}
+
 /// Return the index of the first anchor of the first run of `anchors` (consecutive positions on
 /// one diagonal) at least as long as its distance from `from` and at least K + MINN - 1 bases.
 optional<size_t> agree_from(const vector<pair<int64_t, int64_t>>& anchors, int64_t from) {
@@ -501,18 +264,6 @@ vector<uint64_t> both_orientations(const string& bases) {
     vector<uint64_t> out;
     std::set_union(codes.begin(), codes.end(), backward.begin(), backward.end(), std::back_inserter(out));
     return out;
-}
-
-/// Return the share of `codes` in `kmers`, both in order, and not a number for no codes.
-double share_in(const vector<uint64_t>& codes, const vector<uint64_t>& kmers) {
-    if (codes.empty()) {
-        return std::nan("");
-    }
-    size_t found = 0;
-    for (const uint64_t code : codes) {
-        found += std::binary_search(kmers.begin(), kmers.end(), code) ? 1 : 0;
-    }
-    return double(found) / double(codes.size());
 }
 
 /**
@@ -1050,7 +801,6 @@ optional<Item> Scaffolder::make_item(size_t contig, int strand) {
     if (!found) {
         return nullopt;
     }
-    const int64_t kmer = SCAFFOLD_KMER;
     Item item;
     item.contig = contig;
     item.reverse = found->first;
@@ -1223,7 +973,8 @@ optional<int64_t> Scaffolder::exact_cut(const vector<Anchor>& anchors, const str
 
 optional<pair<int64_t, ScaffoldJunction>> Scaffolder::item_flank_cut(const Item& item, int strand, int64_t at,
                                                                      bool left, ScaffoldCounters& counts) {
-    // The chain counts what it finds once per scaffold, as before; the cut depends only on it.
+    // `cut_chain` makes each chain, and counts what it finds in it, once per scaffold. The cut
+    // depends only on the chain.
     const vector<Anchor>& anchors = cut_chain(item, strand, at, left);
     const auto key = make_tuple(item.contig, item.reverse, item.landings.empty(), strand, at, left);
     auto found = memo.flank_cuts.find(key);
@@ -2043,22 +1794,15 @@ ScaffoldResult Scaffolder::run() {
         if (!guides[strand]) {
             continue;
         }
-        ScaffoldedAllele allele = walk(strand, bounds[strand][0], bounds[strand][1], taken[strand], false).allele;
-        const string span = joined[strand].substr(allele.start, allele.end - allele.start);
-        if (span.size() < SCAFFOLD_KMER || allele.bases.size() < SCAFFOLD_KMER) {
-            allele.span_in_allele = allele.allele_in_span = std::nan("");
-        } else {
-            allele.span_in_allele = share_in(unique_kmers(span).codes, both_orientations(allele.bases));
-            allele.allele_in_span = share_in(unique_kmers(allele.bases).codes, both_orientations(span));
-        }
-        result.alleles[strand] = std::move(allele);
+        result.alleles[strand] =
+            walk(strand, bounds[strand][0], bounds[strand][1], taken[strand], false).allele;
     }
     result.counters = counted;
     result.flankless = std::move(flankless);
     return result;
 }
 
-}
+} // namespace
 
 void restate_uncalled(ScaffoldedAllele& allele, const vector<UncalledStretch>& uncalled, int64_t shift) {
     string bases;
@@ -2259,7 +2003,7 @@ bool retry_on_each_strand(const array<optional<ScaffoldGuide>, 2>& guides,
     return false;
 }
 
-}
+} // namespace
 
 ScaffoldResult scaffold_alleles(const array<optional<ScaffoldGuide>, 2>& guides,
                                 const vector<ScaffoldContig>& contigs,

@@ -207,7 +207,7 @@ string plegma_flank_left(const string& before, size_t min_flank) {
     while (len < cap && before[before.size() - len - 1] == run_base) {
         ++len;
     }
-    if (len < cap && before[before.size() - len] == run_base) {
+    if (len < cap) {
         ++len;
     }
     return before.substr(before.size() - len);
@@ -226,7 +226,7 @@ string plegma_flank_right(const string& after, size_t min_flank) {
     while (len < cap && after[len] == run_base) {
         ++len;
     }
-    if (len < cap && after[len - 1] == run_base) {
+    if (len < cap) {
         ++len;
     }
     return after.substr(0, len);
@@ -411,11 +411,9 @@ optional<string> read_consensus(const vector<string>& reads, const string& backb
         return keep_lengths(*built);
     }
 
-    // One round from the backbone. The backbone is the consensus where that round changes
-    // nothing, or only what `keep_homopolymer_lengths` undoes, and the reads are neither all
-    // longer than the backbone nor all shorter.
-    // The first round is cut short where it cannot change the backbone, which is then the
-    // consensus if the reads are neither all longer nor all shorter.
+    // One round from the backbone. The backbone is the consensus where that round changes nothing,
+    // or only what `keep_homopolymer_lengths` undoes, and the reads are neither all longer than the
+    // backbone nor all shorter. The first round is cut short where it cannot change the backbone.
     const auto [shortest, longest] = std::ranges::minmax_element(
         used, {}, [](const string* read) { return read->size(); });
     const bool within = (*shortest)->size() <= backbone.size()

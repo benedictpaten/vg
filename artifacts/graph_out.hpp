@@ -23,7 +23,7 @@
 
 #include "../src/handle.hpp"
 #include "materialized_site.hpp"
-#include "mosaic_writer.hpp"
+#include "called_paths.hpp"
 #include "reference_path_table.hpp"
 
 namespace vg::multipass {
@@ -216,7 +216,8 @@ struct GafCounts {
 
 /**
  * Write a file at `path` with `write`, BGZF-compressed if `compress`, and otherwise as it is.
- * The compressed file decompresses to the bytes the uncompressed one holds.
+ * The compressed file decompresses to the bytes the uncompressed one holds. Throw where the file
+ * cannot be opened or written.
  */
 void write_maybe_compressed(const string& path, bool compress,
                             const function<void(ostream&)>& write);

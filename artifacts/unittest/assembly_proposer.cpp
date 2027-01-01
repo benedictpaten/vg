@@ -5,12 +5,18 @@
 #include "../../src/unittest/catch.hpp"
 #include "../../src/utility.hpp"
 #include "../assembly_proposer.hpp"
-#include "../off_panel.hpp"
+#include "../assembly_report.hpp"
+#include "../assembly_selection.hpp"
+#include "../read_assembler.hpp"
+#include "../strand_window.hpp"
+#include "../unit_pooling.hpp"
+#include "../walk_alignment.hpp"
 #include "../phase_table.hpp"
-#include "../proposal_step.hpp"
+#include "../site_run.hpp"
 #include "../read_phaser.hpp"
-#include "../regenotype.hpp"
+#include "../read_strands.hpp"
 #include "support/staged_nested_sites.hpp"
+#include "../in_memory_read_source.hpp"
 
 #include <sys/stat.h>
 
@@ -841,7 +847,7 @@ TEST_CASE("A run grows to the sites its moved bounds are at where it can be one 
         staged[t].alleles.ref_allele = 0;
         staged[t].ploidy = 2;
         top_level.push_back(&staged[t]);
-        PhaseTable::PhaseCall call;
+        PhaseCall call;
         call.record_key = t + 1;
         call.contig = "ref";
         call.phase_set = t == 2 ? 9 : 5;
@@ -890,7 +896,7 @@ TEST_CASE("An unphased change between two snarls of a run is counted, and does n
     const StagedSite reference = edit_site(3, {0, 0});
     unordered_map<nid_t, vector<const StagedSite*>> edits_on{{1, {&phased, &unphased, &reference}}};
     PhaseTable phases;
-    PhaseTable::PhaseCall call;
+    PhaseCall call;
     call.record_key = 1;
     call.ploidy = 2;
     call.trav_first = 0;
@@ -932,7 +938,7 @@ TEST_CASE("Each junction of an assembled site is reported with the reads that li
     table.add_top_level(std::move(rebuilt));
     table.add_top_level(site(9));
     auto call = [](size_t key, size_t position, int first, int second) {
-        LinkageCollector::PhaseCall pc;
+        PhaseCall pc;
         pc.record_key = key;
         pc.contig = "chr";
         pc.position = position;
@@ -1028,7 +1034,7 @@ TEST_CASE("Read phasing joins both flanks of an assembled site through it", "[as
     // between them lie where its alleles are equal, so its reliability is below the floor. The
     // reads at its left end link it to sites 1 and 2, and those at its right end to sites 4 and 5,
     // which were collected the other way round.
-    auto site = [](size_t key, size_t position, vector<pair<uint64_t, int>> reads) {
+    auto site = [](size_t key, size_t position, const vector<pair<uint64_t, int>>& reads) {
         PhaseSite made;
         made.record_key = key;
         made.phase_set = 1;
@@ -1139,7 +1145,7 @@ StagedSite called_site(const net_handle_t& net, size_t reads) {
     site.ploidy = 2;
     auto score = make_unique<SiteScore>();
     score->n_reads = reads;
-    site.set_score(std::move(score));
+    site.score = std::move(score);
     return site;
 }
 
