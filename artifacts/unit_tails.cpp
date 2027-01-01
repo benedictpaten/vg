@@ -438,6 +438,41 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
         }
     }
 
+    // How many ways there are on from an end. A unitig there is no way of its own where it overlaps another
+    // of them by as much as where the two start on the end has them overlap: that one goes on with it.
+    auto overlaps_of = [&](size_t x, size_t y) {
+        vector<size_t> lengths;
+        for (const auto& [bases, _] : agreed(x, y)) {
+            lengths.push_back(bases);
+        }
+        for (const auto& [to, overlap] : links[x]) {
+            if (to == y) {
+                lengths.push_back(overlap);
+            }
+        }
+        return lengths;
+    };
+    auto goes_on_with = [&](size_t x, size_t first, size_t second) {
+        for (const size_t longer : overlaps_of(x, first)) {
+            for (const size_t shorter : overlaps_of(x, second)) {
+                for (const size_t between : overlaps_of(first, second)) {
+                    // The second starts `longer - shorter` bases after the first does.
+                    const size_t left = between + longer, right = cut[first].second.size() + shorter;
+                    if (longer > shorter && std::max(left, right) - std::min(left, right) <= options.end_slack) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+    auto ways_on = [&](size_t x) {
+        const set<size_t>& all = partners[x];
+        return (size_t)std::ranges::count_if(all, [&](size_t first) {
+            return std::ranges::none_of(all, [&](size_t second) { return goes_on_with(x, first, second); });
+        });
+    };
+
     // What reads say of each that is clear, and of the assembler's links at the same ends.
     vector<string> windows;
     vector<NamedBases> ways;
@@ -449,7 +484,7 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
         const auto& [x, y, bases, differences, others] = candidates[i];
         TailOverlap overlap{.from = cut[x].first, .to = cut[y].first, .from_tail = tail[x], .to_tail = tail[flip(y)],
                             .bases = bases, .differences = differences, .other_lengths = others,
-                            .partners = std::max(partners[x].size(), partners[flip(y)].size())};
+                            .partners = std::max(ways_on(x), ways_on(flip(y)))};
         if (!overlap.clear()) {
             found.overlaps.push_back(std::move(overlap));
             continue;

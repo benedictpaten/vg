@@ -38,7 +38,8 @@ struct TailOverlap {
     /// How many other lengths the same two ends overlap by, as they do in a tandem repeat, each as good as an
     /// overlap has to be. Nothing here says which is the right one, so there is no join where there are any.
     size_t other_lengths = 0;
-    /// How many unitigs the first's end overlaps or is linked to, or the second's start where those are more.
+    /// How many unitigs the first's end overlaps or is linked to, or the second's start where those are more,
+    /// without those that another of them goes on with.
     /// There are two strands to go on along, so with more than two it is a repeat's, whose copies the reads
     /// tell apart too poorly for any of them to be a join.
     size_t partners = 1;

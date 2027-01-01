@@ -1213,6 +1213,20 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         REQUIRE((found.overlaps[0].partners == 4 && !found.overlaps[0].taken()));
         REQUIRE((found.graph.unitigs == graph.unitigs && found.graph.tail_joins.empty()));
     }
+    SECTION("A unitig that another at the same end goes on with is not one more way on") {
+        // It is of the same strand, from before the end of `x` to after the start of `y`.
+        UnitigGraph graph = graph_of(false, false);
+        graph.unitigs.emplace_back("w", strands[0].substr(50'000, 40'000));
+        graph.reads.push_back(20);
+        graph.lone.push_back({0, 0});
+        const WithoutTails found = without(graph, reads_of({1'000, 3'000}, false));
+        INFO(tail_lines(found, "unit"));
+        REQUIRE(found.overlaps.size() == 2);
+        for (const TailOverlap& overlap : found.overlaps) {
+            REQUIRE(overlap.partners <= 2);
+            REQUIRE((overlap.to != "y+" || overlap.taken()));
+        }
+    }
     SECTION("Nothing changes where hardly any reads fit the two joined better than the link that is there") {
         const WithoutTails found = without(graph_of(false, false), reads_of({3'000, 1'000}, false));
         INFO(tail_lines(found, "unit"));
