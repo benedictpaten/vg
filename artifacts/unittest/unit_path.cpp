@@ -1199,6 +1199,20 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         }
         REQUIRE((found.graph.unitigs == graph.unitigs && found.graph.tail_joins.empty()));
     }
+    SECTION("Nor where the other unitig's end does, whichever of them have tails or links") {
+        // Two more unitigs end as `x` does without its tail, and the assembler does not link them.
+        UnitigGraph graph = graph_of(false, false);
+        for (const string name : {"x2", "x3"}) {
+            graph.unitigs.emplace_back(name, sequences.make(40'000) + y.substr(0, 9'000));
+            graph.reads.push_back(20);
+            graph.lone.push_back({0, 0});
+        }
+        const WithoutTails found = without(graph, reads_of({1'000, 3'000}, false));
+        INFO(tail_lines(found, "unit"));
+        REQUIRE(found.overlaps.size() == 1);
+        REQUIRE((found.overlaps[0].partners == 4 && !found.overlaps[0].taken()));
+        REQUIRE((found.graph.unitigs == graph.unitigs && found.graph.tail_joins.empty()));
+    }
     SECTION("Nothing changes where hardly any reads fit the two joined better than the link that is there") {
         const WithoutTails found = without(graph_of(false, false), reads_of({3'000, 1'000}, false));
         INFO(tail_lines(found, "unit"));

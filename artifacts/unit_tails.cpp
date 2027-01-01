@@ -307,21 +307,62 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
         }
     }
     const EndsOn there = ends_on(tips, cut);
-    // The same overlaps from the other unitig's end.
-    set<size_t> back_from, back_to;
+    // The same overlaps from the other unitig's end, with all others of it, and those from their other ends.
+    auto ends_from = [&](const set<size_t>& from, const vector<NamedBases>& targets) {
+        tips.clear();
+        for (const size_t x : from) {
+            tips.emplace_back(cut[x].first, tip(cut[x].second));
+        }
+        return ends_on(tips, targets);
+    };
+    EndsOn on = there;
+    set<size_t> back_from, others_from;
     for (const auto& [which, _] : there) {
         back_from.insert(flip(which.second));
-        back_to.insert(flip(which.first));
     }
-    tips.clear();
-    vector<NamedBases> targets;
-    for (const size_t x : back_from) {
-        tips.emplace_back(cut[x].first, tip(cut[x].second));
+    std::erase_if(back_from, [&](size_t x) { return tail[x] > 0; });
+    on.merge(ends_from(back_from, cut));
+    set<size_t> starts;
+    for (const auto& [which, _] : there) {
+        starts.insert(which.second);
     }
-    for (const size_t x : back_to) {
-        targets.push_back(cut[x]);
+    vector<NamedBases> overlapped;
+    for (const size_t y : starts) {
+        overlapped.push_back(cut[y]);
     }
-    const EndsOn back = ends_on(tips, targets);
+    for (const auto& [which, _] : on) {
+        others_from.insert(flip(which.second));
+    }
+    std::erase_if(others_from, [&](size_t x) { return tail[x] > 0 || back_from.contains(x); });
+    on.merge(ends_from(others_from, overlapped));
+
+    // The bases and the differences of the overlaps of `x` with the start of `y` that both ends have alike,
+    // shorter than either unitig, and no shorter than all that the assembler links either end by.
+    auto least_linked = [&](size_t x) {
+        size_t least = links[x].empty() ? 0 : numeric_limits<size_t>::max();
+        for (const auto& [_, overlap] : links[x]) {
+            least = std::min(least, overlap);
+        }
+        return least;
+    };
+    auto agreed = [&](size_t x, size_t y) {
+        vector<pair<size_t, size_t>> lengths;
+        const auto one = on.find({x, y}), other = on.find({flip(y), flip(x)});
+        if (one == on.end() || other == on.end()) {
+            return lengths;
+        }
+        const size_t least = std::max(least_linked(x), least_linked(flip(y)));
+        const size_t most = std::min(cut[x].second.size(), cut[y].second.size()) - 1;
+        for (const auto& [bases, differences] : one->second) {
+            for (const auto& [as_long, other_differences] : other->second) {
+                if (bases + options.end_slack >= least && bases <= most
+                    && std::max(bases, as_long) - std::min(bases, as_long) <= options.end_slack) {
+                    lengths.emplace_back(bases, std::max(differences, other_differences));
+                }
+            }
+        }
+        return lengths;
+    };
     struct Candidate {
         size_t from;
         size_t to;
@@ -331,59 +372,42 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
     };
     vector<Candidate> candidates;
     set<size_t> overlapping;
-    for (const auto& [which, overlaps] : there) {
+    // The unitigs at each end, counted alike for both of an overlap, and by the assembler's links as well.
+    map<size_t, set<size_t>> partners;
+    for (const auto& [which, _] : on) {
         const auto& [x, y] = which;
-        const auto other = back.find({flip(y), flip(x)});
-        // Where both are ends with tails it is here both ways round.
-        if (other == back.end() || (tail[flip(y)] > 0 && which > pair(flip(y), flip(x)))) {
+        vector<pair<size_t, size_t>> lengths = agreed(x, y);
+        if (lengths.empty()) {
             continue;
         }
-        size_t least = numeric_limits<size_t>::max();
-        for (const auto& [_, overlap] : links[flip(y)]) {
-            least = std::min(least, overlap);
+        partners[x].insert(y);
+        partners[flip(y)].insert(flip(x));
+        // Where both are ends with tails it is here both ways round.
+        if (tail[x] == 0 || (tail[flip(y)] > 0 && which > pair(flip(y), flip(x)))) {
+            continue;
         }
-        least = links[flip(y)].empty() ? 0 : least;
-        const size_t most = std::min(cut[x].second.size(), cut[y].second.size()) - 1;
-        // The one with the fewest differences, and of those the longest; and the lengths of all.
-        optional<pair<size_t, size_t>> best;
-        vector<size_t> lengths;
-        for (const auto& [bases, differences] : overlaps) {
-            for (const auto& [as_long, other_differences] : other->second) {
-                if (bases + options.end_slack < least || bases > most
-                    || std::max(bases, as_long) - std::min(bases, as_long) > options.end_slack) {
-                    continue;
-                }
-                const pair<size_t, size_t> one(std::max(differences, other_differences), most - bases);
-                best = best ? std::min(*best, one) : one;
-                lengths.push_back(bases);
+        // The one with the fewest differences, and of those the longest; and how many others there are.
+        // Alignments that end within the slack of each other are of one length.
+        const auto [bases, differences] = *std::ranges::min_element(lengths, {}, [](const auto& length) {
+            return pair(length.second, -(int64_t)length.first);
+        });
+        std::ranges::sort(lengths);
+        size_t others = 0, last = 0;
+        for (const auto& [length, _] : lengths) {
+            if (std::max(length, bases) - std::min(length, bases) > options.end_slack
+                && (others == 0 || length - last > options.end_slack)) {
+                ++others;
+                last = length;
             }
         }
-        if (best) {
-            const size_t bases = most - best->second;
-            // Alignments that end within the slack of each other are of one length.
-            std::ranges::sort(lengths);
-            size_t others = 0, last = 0;
-            for (const size_t length : lengths) {
-                if (std::max(length, bases) - std::min(length, bases) > options.end_slack
-                    && (others == 0 || length - last > options.end_slack)) {
-                    ++others;
-                    last = length;
-                }
-            }
-            candidates.push_back({x, y, bases, best->first, others});
-            overlapping.insert({x, flip(y)});
-        }
+        candidates.push_back({x, y, bases, differences, others});
+        overlapping.insert({x, flip(y)});
     }
     found.alone = std::ranges::count_if(ends, [&](size_t x) { return tail[x] > 0 && !overlapping.contains(x); });
     if (candidates.empty()) {
         return found;
     }
-
-    // The unitigs at each end that is overlapped, by the assembler's links as well.
-    map<size_t, set<size_t>> partners;
     for (const Candidate& candidate : candidates) {
-        partners[candidate.from].insert(candidate.to);
-        partners[flip(candidate.to)].insert(flip(candidate.from));
         for (const auto& [to, _] : links[flip(candidate.to)]) {
             partners[flip(candidate.to)].insert(to);
         }
@@ -449,15 +473,15 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
         found.stopped = "the overlaps have more reads than are looked at";
         return found;
     }
-    map<string, vector<ReadHit>> on;
+    map<string, vector<ReadHit>> on_ways;
     vector<size_t> least(reads->size(), numeric_limits<size_t>::max());
     for (ReadHit& hit : hits_of(*reads, ways, align_reads, joined_ways)) {
         least[hit.read] = std::min(least[hit.read], hit.cost);
-        on[hit.target].push_back(std::move(hit));
+        on_ways[hit.target].push_back(std::move(hit));
     }
     for (size_t i = 0; i < candidates.size(); ++i) {
         TailOverlap& overlap = found.overlaps[i];
-        const vector<ReadHit>& here = on["join" + std::to_string(i)];
+        const vector<ReadHit>& here = on_ways["join" + std::to_string(i)];
         // The best alignment of each read, either way round.
         using Best = map<pair<size_t, bool>, const ReadHit*>;
         auto keep_best = [](Best& best, const ReadHit& hit) {
@@ -481,7 +505,7 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
             // The reads across the link's overlap. Each is compared over the part of it that both ways are
             // beside: one unitig can be shorter than the other, which says nothing of whose the read is.
             Best crossing;
-            for (const ReadHit& hit : on["link" + std::to_string(beside[i][k])]) {
+            for (const ReadHit& hit : on_ways["link" + std::to_string(beside[i][k])]) {
                 if (hit.whole() && hit.from + PAST / 2 <= link.ends[0] && hit.to >= link.ends[1] + PAST / 2) {
                     keep_best(crossing, hit);
                 }
