@@ -1227,6 +1227,25 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
             REQUIRE((overlap.to != "y+" || overlap.taken()));
         }
     }
+    SECTION("A read is not charged for where it goes on past a unitig's end") {
+        // `x` starts at 40,000, and most of the reads, of 50,000 bases, before that, where `z` goes on.
+        UnitigGraph graph = graph_of(false, false);
+        graph.unitigs[0].second = x.substr(40'000);
+        graph.lone[0][1] = 9'000;
+        const ReadSource reads = [&](const function<void(const string&)>& visit) {
+            visit(x.substr(65'000));
+            for (const string& strand : strands) {
+                for (size_t at = 10'000; at < 38'000; at += 4'000) {
+                    visit(strand.substr(at, 50'000));
+                }
+            }
+        };
+        const WithoutTails found = without(graph, reads);
+        INFO(tail_lines(found, "unit"));
+        REQUIRE(found.overlaps.size() == 1);
+        REQUIRE((found.overlaps[0].across[0] >= TAIL_READS && found.overlaps[0].across[1] >= TAIL_READS));
+        REQUIRE(found.overlaps[0].taken());
+    }
     SECTION("Nothing changes where hardly any reads fit the two joined better than the link that is there") {
         const WithoutTails found = without(graph_of(false, false), reads_of({3'000, 1'000}, false));
         INFO(tail_lines(found, "unit"));

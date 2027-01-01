@@ -67,7 +67,7 @@ struct ReadHit {
     pair<size_t, size_t> beside() const {
         return {before - std::min(before, from), bases - after + std::min(after, length - to)};
     }
-    /// The differences, and the bases of the read that are not aligned, in a part of it.
+    /// The differences, and the bases of the read that are not aligned, in a part of it, as the target is read.
     size_t cost_in(size_t start, size_t stop) const {
         const size_t aligned_from = std::clamp(before, start, stop), aligned_to = std::clamp(bases - after, start, stop);
         return (aligned_from - start) + (stop - aligned_to)
@@ -80,9 +80,15 @@ struct ReadHit {
     }
 };
 
-/// Add to `hits` those of `found` that are long and like enough, with where the differences are to the targets
-/// that `with_places` has.
+/// Add to `hits` those of `found` that are long and like enough, with where the differences are for each read
+/// that has an alignment to one of `with_places`.
 void add_hits(vector<PathHit> found, const set<string>& with_places, vector<ReadHit>& hits) {
+    set<size_t> placed;
+    for (const PathHit& hit : found) {
+        if (with_places.contains(hit.target)) {
+            placed.insert(std::stoul(hit.query));
+        }
+    }
     for (PathHit& hit : found) {
         const size_t aligned = hit.target_to - hit.target_from;
         if (aligned < LEAST_ALIGNED || hit.differences * LIKE > aligned) {
@@ -92,15 +98,15 @@ void add_hits(vector<PathHit> found, const set<string>& with_places, vector<Read
         ReadHit one{.read = std::stoul(hit.query), .reversed = hit.query.ends_with('-'), .target = hit.target,
                     .length = hit.target_length, .from = hit.target_from, .to = hit.target_to, .before = before,
                     .after = after, .bases = hit.query_length, .cost = hit.differences + before + after};
-        if (with_places.contains(hit.target)) {
+        if (placed.contains(one.read)) {
             one.differences_at = std::move(hit.differences_at);
         }
         hits.push_back(std::move(one));
     }
 }
 
-/// Return the alignments of `reads` to `targets`, with where the differences are to the first `placed`. They are
-/// aligned `at_once` bases or fewer at a time, or one read.
+/// Return the alignments of `reads` to `targets`, with where the differences are for the reads that have one to
+/// any of the first `placed`. They are aligned `at_once` bases or fewer at a time, or one read.
 vector<ReadHit> hits_of(const vector<string>& reads, const vector<NamedBases>& targets, const PathAligner& align,
                         size_t at_once, size_t placed = 0) {
     vector<ReadHit> hits;
@@ -130,6 +136,24 @@ vector<ReadHit> hits_of(const vector<string>& reads, const vector<NamedBases>& t
         look();
     }
     return hits;
+}
+
+/// The differences that a read has to two targets, over the part of it that both are beside, or nothing where
+/// there is none: one target can end where the other goes on, which says nothing of whose the read is.
+optional<pair<size_t, size_t>> costs_of(const ReadHit& one, const ReadHit& other) {
+    const auto [from, to] = one.beside();
+    auto [other_from, other_to] = other.beside();
+    // The part as the one target is read, where the read is the other way round on the other.
+    if (one.reversed != other.reversed) {
+        std::tie(other_from, other_to) = pair(one.bases - other_to, one.bases - other_from);
+    }
+    const size_t start = std::max(from, other_from), stop = std::min(to, other_to);
+    if (start >= stop) {
+        return nullopt;
+    }
+    return pair(one.cost_in(start, stop), one.reversed == other.reversed
+                                              ? other.cost_in(start, stop)
+                                              : other.cost_in(one.bases - stop, one.bases - start));
 }
 
 /// Two unitigs joined by an overlap, with `BESIDE` bases or fewer before and after it.
@@ -544,14 +568,25 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
         return found;
     }
     map<string, vector<ReadHit>> on_ways;
-    vector<size_t> least(reads->size(), numeric_limits<size_t>::max());
+    // The alignments of each read to anything.
+    vector<vector<const ReadHit*>> of_read(reads->size());
     for (ReadHit& hit : hits_of(*reads, ways, align_reads, options.reads_at_once, joined_ways)) {
-        least[hit.read] = std::min(least[hit.read], hit.cost);
         on_ways[hit.target].push_back(std::move(hit));
     }
+    for (const auto& [_, hits] : on_ways) {
+        for (const ReadHit& hit : hits) {
+            of_read[hit.read].push_back(&hit);
+        }
+    }
+    // Whether the read fits nothing else better than this.
+    auto fits_best = [&](const ReadHit& hit) {
+        return std::ranges::none_of(of_read[hit.read], [&](const ReadHit* other) {
+            const auto costs = costs_of(hit, *other);
+            return costs && costs->first > costs->second + SAME_WAY;
+        });
+    };
     for (size_t i = 0; i < candidates.size(); ++i) {
         TailOverlap& overlap = found.overlaps[i];
-        const vector<ReadHit>& here = on_ways["join" + std::to_string(i)];
         // The best alignment of each read, either way round.
         using Best = map<pair<size_t, bool>, const ReadHit*>;
         auto keep_best = [](Best& best, const ReadHit& hit) {
@@ -560,42 +595,47 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
         };
         Best joined;
         array<set<size_t>, 2> across;
-        for (const ReadHit& hit : here) {
+        for (const ReadHit& hit : on_ways["join" + std::to_string(i)]) {
             keep_best(joined, hit);
+            array<bool, 2> over{};
             for (int end = 0; end < 2; ++end) {
-                if (hit.whole() && hit.cost <= least[hit.read] + SAME_WAY && hit.from + PAST <= joins[i].ends[end]
-                    && hit.to >= joins[i].ends[end] + PAST) {
-                    across[end].insert(hit.read);
+                over[end] = hit.whole() && hit.from + PAST <= joins[i].ends[end] && hit.to >= joins[i].ends[end] + PAST;
+            }
+            if ((over[0] || over[1]) && fits_best(hit)) {
+                for (int end = 0; end < 2; ++end) {
+                    if (over[end]) {
+                        across[end].insert(hit.read);
+                    }
                 }
             }
         }
         overlap.across = {across[0].size(), across[1].size()};
         for (size_t k = 0; k < beside[i].size(); ++k) {
             const Joined& link = rivals[beside[i][k]];
-            // The reads across the link's overlap. Each is compared over the part of it that both ways are
-            // beside: one unitig can be shorter than the other, which says nothing of whose the read is.
+            // The reads across the link's overlap.
             Best crossing;
             for (const ReadHit& hit : on_ways["link" + std::to_string(beside[i][k])]) {
                 if (hit.whole() && hit.from + PAST / 2 <= link.ends[0] && hit.to >= link.ends[1] + PAST / 2) {
                     keep_best(crossing, hit);
                 }
             }
+            // A read counts once, though it can be across both ways round, and not at all where those differ.
+            set<size_t> by_join, by_link;
             for (const auto& [read, on_link] : crossing) {
                 const auto other = joined.find(read);
                 if (other == joined.end()) {
-                    ++overlap.rivals[k].link;
-                    continue;
+                    by_link.insert(read.first);
+                } else if (const auto costs = costs_of(*other->second, *on_link)) {
+                    if (costs->first + SAME_WAY < costs->second) {
+                        by_join.insert(read.first);
+                    } else if (costs->second + SAME_WAY < costs->first) {
+                        by_link.insert(read.first);
+                    }
                 }
-                const auto [link_from, link_to] = on_link->beside();
-                const auto [join_from, join_to] = other->second->beside();
-                const size_t start = std::max(link_from, join_from), stop = std::min(link_to, join_to);
-                if (start >= stop) {
-                    continue;
-                }
-                const size_t by_link = on_link->cost_in(start, stop), by_join = other->second->cost_in(start, stop);
-                overlap.rivals[k].join += by_join + SAME_WAY < by_link;
-                overlap.rivals[k].link += by_link + SAME_WAY < by_join;
             }
+            auto& [from, to, bases, join, by] = overlap.rivals[k];
+            join = std::ranges::count_if(by_join, [&](size_t read) { return !by_link.contains(read); });
+            by = std::ranges::count_if(by_link, [&](size_t read) { return !by_join.contains(read); });
         }
     }
 
