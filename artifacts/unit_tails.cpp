@@ -727,6 +727,43 @@ optional<vector<vector<size_t>>> sets_of_joins(size_t joins, const function<bool
     return sets;
 }
 
+vector<char> keeping_choices(const vector<map<string, size_t>>& without, const vector<optional<map<string, size_t>>>& chosen,
+                             const function<void(const string&, const vector<size_t>&)>& report) {
+    vector<char> keeps;
+    for (const auto& one : chosen) {
+        keeps.push_back(one.has_value());
+    }
+    for (bool changed = true; changed;) {
+        changed = false;
+        map<string, size_t> times;
+        for (size_t u = 0; u < without.size(); ++u) {
+            for (const auto& [name, count] : keeps[u] ? *chosen[u] : without[u]) {
+                times[name] += count;
+            }
+        }
+        for (const auto& [name, count] : times) {
+            if (count <= 2) {
+                continue;
+            }
+            vector<size_t> back;
+            for (size_t u = 0; u < without.size(); ++u) {
+                if (keeps[u] && chosen[u]->contains(name)) {
+                    back.push_back(u);
+                }
+            }
+            if (!back.empty()) {
+                for (const size_t u : back) {
+                    keeps[u] = false;
+                }
+                report(name, back);
+                changed = true;
+                break;
+            }
+        }
+    }
+    return keeps;
+}
+
 string tail_lines(const WithoutTails& found, const string& about) {
     if (found.looked_at == 0) {
         return "";

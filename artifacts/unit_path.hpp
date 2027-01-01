@@ -24,6 +24,7 @@
 #include <array>
 #include <functional>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
@@ -266,6 +267,8 @@ struct UnitPaths {
     /// neither assembled nor filled in, because it is more than `UnitPathOptions::max_bridge` or the
     /// allele's end is on nothing that is called.
     array<size_t, 2> left_out{};
+    /// How many times the two paths take each unitig that they do, by its name, those on the flanks too.
+    map<string, size_t> taken;
     /// How many unitigs neither path takes, and their bases.
     size_t left_unitigs = 0;
     size_t left_bases = 0;

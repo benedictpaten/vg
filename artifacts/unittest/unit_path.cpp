@@ -1503,6 +1503,34 @@ TEST_CASE("The sets of joins that go together are the largest ones, unless they 
     REQUIRE(sets(40, 1)->size() == 1);
 }
 
+TEST_CASE("The units of a pool keep the paths they chose unless they then take a unitig more than twice",
+          "[assembly_proposer][unit_path][unit_tails]") {
+    using Times = map<string, size_t>;
+    string lines;
+    const auto keeping = [&](const vector<Times>& without, const vector<optional<Times>>& chosen) {
+        lines.clear();
+        return keeping_choices(without, chosen, [&](const string& name, const vector<size_t>& back) {
+            lines += name + ':';
+            for (const size_t u : back) {
+                lines += ' ' + std::to_string(u);
+            }
+            lines += ';';
+        });
+    };
+    const vector<Times> without{{{"a", 2}}, {{"b", 1}, {"c", 1}}, {{"d", 2}}};
+    REQUIRE(keeping(without, {nullopt, nullopt, nullopt}) == vector<char>{0, 0, 0});
+    REQUIRE(keeping(without, {Times{{"a", 1}, {"b", 1}}, nullopt, Times{{"d", 1}}}) == vector<char>{1, 0, 1});
+    REQUIRE(lines.empty());
+    // The first takes twice what the second has once without choosing, and the third has nothing to do with it.
+    REQUIRE(keeping(without, {Times{{"b", 2}}, nullopt, Times{{"d", 1}}}) == vector<char>{0, 0, 1});
+    REQUIRE(lines == "b: 0;");
+    REQUIRE(keeping(without, {Times{{"b", 2}}, Times{{"b", 1}}, Times{{"e", 2}}}) == vector<char>{0, 0, 1});
+    REQUIRE(lines == "b: 0 1;");
+    // Where one goes back to what another has now chosen, that goes back too.
+    REQUIRE(keeping(without, {Times{{"b", 2}}, nullopt, Times{{"a", 1}}}) == vector<char>{0, 0, 0});
+    REQUIRE(lines == "b: 0;a: 2;");
+}
+
 TEST_CASE("The strands could cross where an end without its tail goes on to the unitigs that another is linked to",
           "[assembly_proposer][unit_path][unit_tails]") {
     Sequences sequences;

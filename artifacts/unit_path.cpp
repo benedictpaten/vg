@@ -1862,6 +1862,12 @@ UnitPaths UnitTracer::alleles_of(const PathAnswer& answer, const vector<int>& ta
         best.alleles = {};
         return best;
     }
+    for (const Path& path : paths) {
+        for (const size_t x : path.unitigs()) {
+            const string& name = unitigs[x].first;
+            ++best.taken[name.substr(0, name.size() - 1)];
+        }
+    }
     drop_flanks(best.alleles);
     best.left_out = fill_ends(best.alleles);
     // An end without its tail goes on to what it is joined to, as one that the assembler links does.

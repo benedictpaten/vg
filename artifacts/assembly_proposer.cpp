@@ -3709,7 +3709,7 @@ void AssemblyProposer::finish_pool(const Parts& parts, const vector<StagedSite*>
     // Each unit's alleles are made of the one assembly, between the unit's own flanks.
     vector<Assembly> assemblies = std::move(first.assemblies);
     try {
-        trace_pool(parts, sites, selected, pool, assemblies, report);
+        trace_pool(parts, sites, selected, pool, assemblies, report, run_tasks);
     } catch (const std::exception& error) {
         report << "[vg call] assembly: pool of " << first.name << ": its units are traced one by one: "
                << reason_of(error) << endl;
@@ -4757,7 +4757,7 @@ static string growth_text(const array<optional<ScaffoldBoundPair>, 2>& moves, co
 
 void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>& sites,
                                   const Selected& selected, const vector<Unit*>& pool, const vector<Assembly>& assemblies,
-                                  ostream& report) const {
+                                  ostream& report, const RealignRunner& run_tasks) const {
     if (options.builder != AlleleBuilder::graph || assemblies.size() != 1
         || assemblies.front().strand || !assemblies.front().result.error.empty()) {
         return;
@@ -4991,6 +4991,43 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
                    << reason_of(error) << endl;
         }
     }
+    if (graphs.with_open.empty()) {
+        return;
+    }
+    vector<Unit*> traced;
+    std::ranges::copy_if(pool, std::back_inserter(traced), [](const Unit* unit) { return unit->pool_paths.has_value(); });
+    vector<map<string, size_t>> without;
+    vector<optional<map<string, size_t>>> with(traced.size());
+    vector<optional<size_t>> best(traced.size());
+    for (size_t u = 0; u < traced.size(); ++u) {
+        Unit& unit = *traced[u];
+        without.push_back(unit.pool_paths->taken);
+        const vector<size_t> members = unit.span ? unit.span->run.members : vector<size_t>{unit.top_members.front()};
+        best[u] = best_with_open(parts, selected, members, *unit.pool_windows,
+                                 FoundPaths{.paths = *unit.pool_paths, .moves = unit.pool_moves}, unit.pool_open, run_tasks,
+                                 "[vg call] assembly unit " + unit.name + " site "
+                                     + (unit.span ? unit.span->label : sites[unit.members.front()]->id),
+                                 report);
+        if (best[u]) {
+            with[u] = unit.pool_open[*best[u]]->paths.taken;
+        }
+    }
+    const vector<char> keeps = keeping_choices(without, with, [&](const string& unitig, const vector<size_t>& back) {
+        report << "[vg call] assembly: pool of " << pool.front()->name << ": its units take " << unitig
+               << " more than twice, so these go back to their paths without open joins:";
+        for (const size_t u : back) {
+            report << ' ' << traced[u]->name;
+        }
+        report << endl;
+    });
+    for (size_t u = 0; u < traced.size(); ++u) {
+        if (keeps[u]) {
+            FoundPaths& chosen = *traced[u]->pool_open[*best[u]];
+            traced[u]->pool_paths = std::move(chosen.paths);
+            traced[u]->pool_moves = chosen.moves;
+        }
+        traced[u]->pool_open.clear();
+    }
 }
 
 AssemblyProposer::Scaffolding AssemblyProposer::trace(
@@ -5013,7 +5050,6 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
     if (with_pool) {
         paths = *unit.pool_paths;
         moves = unit.pool_moves;
-        with_open = unit.pool_open;
     } else if (unit.assemblies.size() != 1 || unit.assemblies.front().strand) {
         paths.declined = "strands_apart";
     } else if (!windows[0] || !windows[1]) {

@@ -1304,10 +1304,11 @@ private:
     /// Find the paths of the units of `pool`, assembled together as `assemblies`, all at once
     /// (`trace_units`), as `pool_paths` of each that has some, and report on it. A unit is left to
     /// be traced alone where it is not one site or run called on both strands, or where the search
-    /// gives nothing.
+    /// gives nothing. Of the paths with the joins that reads leave open, those that `best_with_open` takes
+    /// are its `pool_paths`, unless the units then take a unitig more than twice (`keeping_choices`).
     void trace_pool(const Parts& parts, const vector<StagedSite*>& sites, const Selected& selected,
                     const vector<Unit*>& pool, const vector<Assembly>& assemblies,
-                    ostream& report) const;
+                    ostream& report, const RealignRunner& run_tasks) const;
 
     /// Return how many bases of `strand`'s flank after (or before) the site or run of `window` come
     /// before the first node of another of `units` than `own`, each the nodes of one, or nothing

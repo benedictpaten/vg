@@ -14,6 +14,7 @@
 #include <array>
 #include <cstddef>
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -139,6 +140,13 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
 /// Return the lines, each after `about`, that say what `found` has: how many ends were looked at, and each
 /// overlap, taken or not. There are none where there was nothing to look at.
 string tail_lines(const WithoutTails& found, const string& about);
+
+/// Return which of the units of a pool keep the paths they chose with open joins, given how many times (`UnitPaths::taken`)
+/// each unit's paths `without` them take each unitig, and those `chosen`, if any. Each unit chose alone, and together
+/// they can take a unitig more than twice, though there are two strands. Then those that chose and take it go back to
+/// their paths without, until there is no such unitig; `report` is called with each and the units that go back for it.
+vector<char> keeping_choices(const vector<map<string, size_t>>& without, const vector<optional<map<string, size_t>>>& chosen,
+                             const function<void(const string&, const vector<size_t>&)>& report);
 
 /// An assembly's graph without its tails, which is looked for once, however many units and sites have paths
 /// through it.
