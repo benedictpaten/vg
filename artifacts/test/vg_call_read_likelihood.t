@@ -12,7 +12,7 @@ PATH=../bin:$PATH # for vg
 
 # Never index a FORMAT sub-field by position; find it by name in column 9 first.
 
-plan tests 414
+plan tests 422
 
 ## Read-level genotyping (--read-likelihood)
 # Uses the same HGSVC fixture: the GAM is already present, so no new test data.
@@ -2974,4 +2974,8 @@ is "$?/$(grep -ciE 'truncated|I/O error|malformed|unexpected' hpm_trunc.err | aw
 vg call hpm.gbz --read-likelihood --hp-model hpm_bad.csv --gam hpm.gam -s S >/dev/null 2> hpm_bad.err
 is "$?/$(grep -ci 'invalid count' hpm_bad.err | awk '{print ($1>0)?1:0}')" "1/1" \
    "call: --hp-model rejects a damaged CSV file"
-rm -f hpm.gfa hpm.vg hpm.gbz hpm.snarls hpm.json hpm.gam hpm4.json hpm4.gam hpm.pack hpm.csv hpm.csv.gz hpm_trunc.csv.gz hpm_bad.csv hpm_trunc.err hpm_bad.err hpm_ont.vcf hpm_ont4.vcf hpm_none4.vcf hpm_none_hdr.vcf hpm_none.vcf hpm_preset_ont.vcf hpm_preset_ont_explicit.vcf hpm_csv.vcf hpm_gz.vcf
+for flag in --consensus-repeat-ext --no-consensus-repeat-ext --consensus-boundary-flanks --no-consensus-boundary-flanks --consensus-keep-repeat-runs --no-consensus-keep-repeat-runs --consensus-pin-phased --no-consensus-pin-phased; do
+    vg call hpm.gbz --read-likelihood --preset ont --hp-model ont --phased --read-consensus "$flag" --gam hpm.gam -s S > hpm_flag.vcf 2>/dev/null
+    is "$?/$(grep -c '^#CHROM' hpm_flag.vcf)" "0/1" "call: $flag is accepted and emits VCF"
+done
+rm -f hpm.gfa hpm.vg hpm.gbz hpm.snarls hpm.json hpm.gam hpm4.json hpm4.gam hpm.pack hpm.csv hpm.csv.gz hpm_trunc.csv.gz hpm_bad.csv hpm_trunc.err hpm_bad.err hpm_ont.vcf hpm_ont4.vcf hpm_none4.vcf hpm_none_hdr.vcf hpm_none.vcf hpm_preset_ont.vcf hpm_preset_ont_explicit.vcf hpm_csv.vcf hpm_gz.vcf hpm_flag.vcf

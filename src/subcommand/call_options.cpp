@@ -606,8 +606,10 @@ static const vector<ReadLikelihoodOption>& read_likelihood_options() {
         {"consensus-hp-min-run=N", Tier::advanced, READ_CONSENSUS_HELP, &READ_CONSENSUS,
          consensus_hp_min_run_value(),
          "keep the called length of homopolymer runs of at\n"
-         "least N bases; 0 disables the rule [{}; {hifi} on hifi]",
-         {{"hifi", "0", NOT_LISTED}}},
+         "least N bases; 0 disables the rule [{}; 10 on ont\n"
+         "with --hp-model, {hifi} on hifi]",
+         {{"ont", "10", NOT_LISTED, with_hp_model},
+          {"hifi", "0", NOT_LISTED}}},
         {"consensus-max-reads=N", Tier::advanced, READ_CONSENSUS_HELP, &READ_CONSENSUS,
          number<int64_t>(FIELD(read_consensus.consensus.max_reads), below(1), "must be 1 or more"),
          string()
@@ -621,6 +623,40 @@ static const vector<ReadLikelihoodOption>& read_likelihood_options() {
          "do not include the called backbone in plegma\n"
          "(default on --preset hifi)",
          {{"hifi", nullptr, NOT_LISTED}}},
+        {"consensus-repeat-ext", Tier::advanced, READ_CONSENSUS_HELP, &READ_CONSENSUS,
+         flag(FIELD(read_consensus.consensus.repeat_consensus_ext)),
+         "widen linear repeat bounds for consensus\n"
+         "[on for ont/hifi with --hp-model]",
+         {{"ont", nullptr, NOT_LISTED, with_hp_model},
+          {"hifi", nullptr, NOT_LISTED, with_hp_model}}},
+        {"no-consensus-repeat-ext", Tier::advanced, READ_CONSENSUS_HELP, &READ_CONSENSUS,
+         flag(FIELD(read_consensus.consensus.repeat_consensus_ext), false),
+         "do not widen linear repeat bounds for consensus"},
+        {"consensus-boundary-flanks", Tier::advanced, READ_CONSENSUS_HELP, &READ_CONSENSUS,
+         flag(FIELD(read_consensus.consensus.boundary_flanks)),
+         "slice boundary flanks around snarls before\n"
+         "consensus [on on hifi with --hp-model]",
+         {{"hifi", nullptr, NOT_LISTED, with_hp_model}}},
+        {"no-consensus-boundary-flanks", Tier::advanced, READ_CONSENSUS_HELP, &READ_CONSENSUS,
+         flag(FIELD(read_consensus.consensus.boundary_flanks), false),
+         "do not slice boundary flanks before consensus"},
+        {"consensus-keep-repeat-runs", Tier::advanced, READ_CONSENSUS_HELP, &READ_CONSENSUS,
+         flag(FIELD(read_consensus.consensus.keep_repeat_interval_runs)),
+         "keep snarls sharing a noisy repeat interval or\n"
+         "boundary gap in one run [on on hifi with --hp-model]",
+         {{"hifi", nullptr, NOT_LISTED, with_hp_model}}},
+        {"no-consensus-keep-repeat-runs", Tier::advanced, READ_CONSENSUS_HELP, &READ_CONSENSUS,
+         flag(FIELD(read_consensus.consensus.keep_repeat_interval_runs), false),
+         "allow splitting runs across shared repeat intervals"},
+        {"consensus-pin-phased", Tier::advanced, READ_CONSENSUS_HELP, &READ_CONSENSUS,
+         flag(FIELD(read_consensus.consensus.pin_phased_consensus)),
+         "pin phased diploid consensus genotypes matching candidate alleles (including consensus\n"
+         "alleles on rebuilt sites, using each strand's called sequence where no consensus was\n"
+         "accepted) when an HP model is loaded [on on hifi with --hp-model]",
+         {{"hifi", nullptr, NOT_LISTED, with_hp_model}}},
+        {"no-consensus-pin-phased", Tier::advanced, READ_CONSENSUS_HELP, &READ_CONSENSUS,
+         flag(FIELD(read_consensus.consensus.pin_phased_consensus), false),
+         "do not pin phased diploid consensus genotypes"},
         // Allele assembly.
         {"assemble-alleles", Tier::calling, ALLELE_ASSEMBLY, &ONT_PRESET,
          flag(FIELD(assembly.enabled)),

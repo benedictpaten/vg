@@ -403,5 +403,17 @@ TEST_CASE("plegma builds the consensus of the reads where vg has it", "[read_con
     }
 }
 
+
+TEST_CASE("homopolymer_min_run 0 does not enable repeat_consensus_ext",
+          "[read_consensus]") {
+    ReadConsensusParams params;
+    REQUIRE(!params.use_repeat_consensus_ext());
+    params.homopolymer_min_run = 0;
+    params.keep_homopolymer_lengths = false;
+    REQUIRE(!params.use_repeat_consensus_ext());
+    params.repeat_consensus_ext = true;
+    REQUIRE(params.use_repeat_consensus_ext());
+}
+
 }
 }

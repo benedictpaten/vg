@@ -281,9 +281,14 @@ At each site and each strand:
    the spanning reads have a strand, as in a long homozygous stretch, all are taken together.
 2. The consensus of those reads is built (`--consensus-method`), starting from the called sequence.
    With `vote`, the reads are aligned to the called sequence and vote on each base. With `plegma`,
-   in a vg built with the [plegma](https://github.com/kokyriakidis/plegma) library, it is that of a
-   partial order alignment. A change that only alters the length of a long homopolymer is undone,
-   since sequencers often misread those (`--consensus-hp-min-run`).
+   in a vg built with the [plegma](https://github.com/kokyriakidis/plegma) library, diploid
+   consensus runs across both strands together: phased reads seed their assigned strand and
+   unphased reads are clustered into up to two haplotypes without a fixed cluster-fraction floor.
+   When an active homopolymer model is loaded under `--preset ont` or `--preset hifi`, repeat
+   windows can widen along flanking chains (`repeat_consensus_ext`), and boundary-flank scanning
+   (`BoundaryFlankScanner`) widens sequence-allele flanks when spanning reads place repeat-shifted
+   indels on the snarl boundary nodes. A change that only alters the length of a long homopolymer
+   is undone, since sequencers often misread those (`--consensus-hp-min-run`).
 3. The consensus becomes an allele if, together, the reads score at least `--consensus-min-gain`
    better against it than against the called sequence, and no allele of the site spells it already.
 
@@ -317,6 +322,11 @@ A linkage pass and read phasing then run again.
 
 A consensus run cannot be merged where its members lie differently on the reference, or where an
 off-panel change is called between two of them, since no strand's called sequence has that change.
+When building the merged site, a called edit on an extension or junction node is absorbed only when a called
+allele of the merged site actually covers it (`ProposalStep::edit_covered_by_merged`). If two
+widened runs overlap on their outer bounds, the losing run is retried un-widened and falls back
+to its individual member sites. Genotype pinning for assembled and phased-consensus sites goes
+through a single helper (`ProposalStep::pin_genotype`).
 
 Very long sequences and very large numbers of alignments are not attempted. vg reports on standard
 error how many sites and consensus runs were tested, merged and left out for such a limit. Records
@@ -1023,3 +1033,34 @@ differing at exactly one coordinate, with at least 5 reads) against weak linkage
 from pass 1 onward whenever the overridden genotype's GQN-scaled likelihood delta falls below
 `X` (values `<= -1` disable the guard). Blocked overrides are reported as
 `snv_overrides_blocked` in the linkage log line.
+
+## Diploid `plegma` Consensus and Repeat Widening
+
+When `--read-consensus` runs with `--consensus-method plegma` (which requires an x86-64 CPU with
+AVX2, or AVX-512 when built with `x86-64-v4`), `vg call` runs diploid `plegma` consensus (phased
+when both strands carry phased reads, otherwise two-cluster consensus) whenever both strands
+cross the window. Reads are kept in memory through the linkage rounds during `--read-consensus`
+or `--assemble-alleles` runs so candidate windows can be re-fetched for proposal scoring.
+
+All consensus options below are shown in `vg call --help` and can be toggled individually.
+`--consensus-method vote` uses read voting without repeat widening or diploid clustering;
+`--consensus-method plegma` enables diploid consensus with the options below.
+
+Under `--preset ont` and `--preset hifi` with an active `--hp-model`:
+
+- **Repeat widening (`--consensus-repeat-ext` / `--no-consensus-repeat-ext`)**: when a variant
+  sits inside a low-complexity repeat, the consensus window widens along unique linear nodes so
+  reads anchor in unique flanking sequence. If the widened window cannot produce a usable answer
+  (too few reads after filtering, over the length/alignment cap, or empty consensus), the run is
+  retried at its original bounds; if the widened window confirms the existing call, no redundant
+  narrow retry is run.
+- **Keeping repeat-interval runs (`--consensus-keep-repeat-runs`, default on for `hifi`)**:
+  consecutive snarls sharing a noisy repeat interval or boundary gap stay in one run instead of
+  being split at long junctions.
+- **Boundary-flank slicing (`--consensus-boundary-flanks`, default on for `hifi`)**: re-slices
+  reads to include flanking anchor bases when at least 6 reads span and 3/4 cover the flanks.
+- **Pinned homopolymer genotypes (`--consensus-pin-phased`, default on for `hifi`)**: when
+  phased consensus matches existing panel alleles at a homopolymer site, that genotype is pinned
+  and linkage is rerun so downstream phasing sees the update. Because the genotype is fixed by
+  consensus rather than per-allele likelihoods, `GQ`, `GQN`, `GP`, and `AD` are emitted as missing
+  (`.`) on pinned records.

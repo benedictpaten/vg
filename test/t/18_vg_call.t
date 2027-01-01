@@ -1494,6 +1494,8 @@ done > rcn.json
 vg view -JaG rcn.json > rcn.gam
 vg call rcn.gbz --gam rcn.gam -t 1 -s samp --read-consensus 2>/dev/null > rcn.implied.vcf
 vg call rcn.gbz --read-likelihood --gam rcn.gam -t 1 -s samp --read-consensus 2>/dev/null > rcn.explicit.vcf
-is "$(cmp -s rcn.implied.vcf rcn.explicit.vcf && grep -vc '^#' rcn.explicit.vcf)" "2" \
-   "call: --read-consensus gives the same calls with and without --read-likelihood"
-rm -f rcn.gfa rcn.gbz rcn.json rcn.gam rcn.implied.vcf rcn.explicit.vcf
+vg call rcn.gbz --read-likelihood --gam rcn.gam -t 1 -s samp --read-consensus --consensus-method vote 2>/dev/null > rcn.vote.vcf
+EXP_RCN=$(grep -q '^##vg_call_consensus_method=plegma$' rcn.explicit.vcf && echo 3 || echo 2)
+is "$(cmp -s rcn.implied.vcf rcn.explicit.vcf && grep -vc '^#' rcn.explicit.vcf)/vote=$(grep -vc '^#' rcn.vote.vcf)" "$EXP_RCN/vote=2" \
+   "call: --read-consensus matches with and without --read-likelihood (2 under vote, 3 under plegma)"
+rm -f rcn.gfa rcn.gbz rcn.json rcn.gam rcn.implied.vcf rcn.explicit.vcf rcn.vote.vcf

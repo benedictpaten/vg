@@ -449,6 +449,19 @@ void GraphAlignedAlleleLikelihoodCalculator::visit_reads(
 
 vector<AlleleLikelihoodCalculator::SpanningRead>
 GraphAlignedAlleleLikelihoodCalculator::spanning_reads(const MaterializedSite& site) const {
+    return spanning_reads(site, nullptr, nullptr);
+}
+
+vector<AlleleLikelihoodCalculator::SpanningRead>
+GraphAlignedAlleleLikelihoodCalculator::spanning_reads(const MaterializedSite& site,
+                                                       size_t* start_flank_out,
+                                                       size_t* end_flank_out) const {
+    if (start_flank_out != nullptr) {
+        *start_flank_out = 0;
+    }
+    if (end_flank_out != nullptr) {
+        *end_flank_out = 0;
+    }
     vector<SpanningRead> spanning;
     const vector<Traversal>& traversals = site.alleles.walks;
     if (traversals.empty() || site.bounds_inside_nodes(graph)
@@ -458,7 +471,6 @@ GraphAlignedAlleleLikelihoodCalculator::spanning_reads(const MaterializedSite& s
     unordered_set<nid_t> site_nodes;
     unordered_set<nid_t> boundary_nodes;
     collect_site_nodes(graph, site, site_nodes, boundary_nodes);
-    // The walks say which way the alleles read each node, which is the way a read is turned.
     SiteAlleles alleles;
     alleles.steps.reserve(traversals.size());
     for (const Traversal& walk : traversals) {
@@ -468,21 +480,31 @@ GraphAlignedAlleleLikelihoodCalculator::spanning_reads(const MaterializedSite& s
     SnarlBounds bounds;
     bounds.set(graph, site);
 
-    vector<ReadStep> read_steps;
-    read_source.for_each_read_uncounted(id_ranges(site_nodes), [&](const SiteRead& read) {
-        Alignment flipped;
-        const Alignment* aln = orient_read(read, site_nodes, boundary_nodes, alleles, read_steps,
-                                           flipped);
-        if (aln == nullptr || !bounds.spanned_by(read_steps)) {
-            return;
+    const bool check_flanks = (start_flank_out != nullptr || end_flank_out != nullptr);
+    vector<string> interiors;
+    BoundaryFlankScanner scanner;
+    if (check_flanks) {
+        interiors.reserve(traversals.size());
+        for (const Traversal& walk : traversals) {
+            if (walk.size() < 2 || walk.front() != site.start || walk.back() != site.end) {
+                continue;
+            }
+            string inner;
+            for (size_t i = 1; i + 1 < walk.size(); ++i) {
+                inner += graph.get_sequence(walk[i]);
+            }
+            for (char& b : inner) {
+                b = (char)toupper((unsigned char)b);
+            }
+            interiors.push_back(std::move(inner));
         }
-        const auto [from, to] = SnarlBounds::bases_between(
-            read_steps.front(), read_steps.back(), [](size_t /*bases*/) {
-                // Only the range is wanted.
-            });
-        if (from > to || to > aln->sequence().size()) {
-            return;
-        }
+        scanner.init(graph, site.start, site.end, interiors,
+                     /*match_site_alleles=*/false, /*require_outer_anchor=*/true,
+                     /*count_inward_repeat=*/true);
+    }
+
+    auto push_spanning = [&](const SiteRead& read, const Alignment* aln, const Alignment& flipped,
+                             size_t from, size_t to, vector<SpanningRead>& out) {
         SpanningRead found;
         found.name = read.aln->name();
         found.length = to - from;
@@ -490,11 +512,76 @@ GraphAlignedAlleleLikelihoodCalculator::spanning_reads(const MaterializedSite& s
         if (found.length <= params.sequence_allele_max_bases) {
             found.bases = aln->sequence().substr(from, found.length);
             for (char& b : found.bases) {
-                b = (char)toupper(b);
+                b = (char)toupper((unsigned char)b);
             }
         }
-        spanning.push_back(std::move(found));
+        out.push_back(std::move(found));
+    };
+    const auto ranges = id_ranges(site_nodes);
+    vector<ReadStep> read_steps;
+    read_source.for_each_read_uncounted(ranges, [&](const SiteRead& read) {
+        Alignment flipped;
+        const Alignment* aln = orient_read(read, site_nodes, boundary_nodes, alleles, read_steps,
+                                           flipped);
+        if (aln == nullptr || !bounds.spanned_by(read_steps)) {
+            return;
+        }
+        const auto [from, to] = SnarlBounds::bases_between(
+            read_steps.front(), read_steps.back(), [](size_t /*bases*/) {});
+        if (from > to || to > aln->sequence().size()) {
+            return;
+        }
+        if (scanner.active()) {
+            scanner.observe_read(*aln,
+                                 BoundaryReadStep{read_steps.front().mapping,
+                                                  read_steps.front().read_offset,
+                                                  read_steps.front().read_length},
+                                 BoundaryReadStep{read_steps.back().mapping,
+                                                  read_steps.back().read_offset,
+                                                  read_steps.back().read_length});
+        }
+        push_spanning(read, aln, flipped, from, to, spanning);
     });
+    if (scanner.active() && spanning.size() >= 6) {
+        const size_t need_start_flank = scanner.needed_start_flank(2);
+        const size_t need_end_flank = scanner.needed_end_flank(2);
+        if (need_start_flank > 0 || need_end_flank > 0) {
+            vector<SpanningRead> widened;
+            widened.reserve(spanning.size());
+            read_source.for_each_read_uncounted(ranges, [&](const SiteRead& read) {
+                Alignment flipped;
+                const Alignment* aln = orient_read(read, site_nodes, boundary_nodes, alleles,
+                                                   read_steps, flipped);
+                if (aln == nullptr || !bounds.spanned_by(read_steps)) {
+                    return;
+                }
+                size_t from = 0;
+                size_t to = 0;
+                if (!slice_read_with_flanks(*aln,
+                                            BoundaryReadStep{read_steps.front().mapping,
+                                                             read_steps.front().read_offset,
+                                                             read_steps.front().read_length},
+                                            BoundaryReadStep{read_steps.back().mapping,
+                                                             read_steps.back().read_offset,
+                                                             read_steps.back().read_length},
+                                            scanner.start_len,
+                                            need_start_flank, need_end_flank, from, to)) {
+                    return;
+                }
+                push_spanning(read, aln, flipped, from, to, widened);
+            });
+            const size_t min_keep = std::max<size_t>(1, spanning.size() * 3 / 4);
+            if (widened.size() >= min_keep) {
+                spanning = std::move(widened);
+                if (start_flank_out != nullptr) {
+                    *start_flank_out = need_start_flank;
+                }
+                if (end_flank_out != nullptr) {
+                    *end_flank_out = need_end_flank;
+                }
+            }
+        }
+    }
     std::ranges::sort(spanning, [](const SpanningRead& a, const SpanningRead& b) {
         return std::tie(a.name, a.length, a.is_reverse, a.bases)
                < std::tie(b.name, b.length, b.is_reverse, b.bases);
@@ -586,27 +673,64 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
     vector<ReadStep> read_steps;
     // A flipped read's visits in its own alignment.
     vector<ReadStep> own_steps;
-    SequenceAlleles sequences(graph, site, params.align_panel_indels && !hp_site.active());
+    SequenceAlleles sequences(graph, site, plain_scorer,
+                              params.align_panel_indels && !hp_site.active());
     if (sequences.aligned) {
-        if (params.hp_model != nullptr) {
-            sequences.before_flank = linear_flank_before(graph, site.start);
-            sequences.after_flank = linear_flank_after(graph, site.end);
-        }
-        // Count the alignments the reads that span the snarl need, and do not offer the
-        // sequence alleles if they are too many.
         size_t spanning = 0;
+        BoundaryFlankScanner scanner;
+        if (params.align_panel_indels) {
+            scanner.init(graph, site.start, site.end, sequences.interiors,
+                         /*match_site_alleles=*/true, /*require_outer_anchor=*/false,
+                         /*count_inward_repeat=*/false);
+        }
         visit_reads(ranges, [&](const SiteRead& read) {
             Alignment flipped;
-            if (orient_read(read, site_nodes, boundary_nodes, alleles, read_steps, flipped)
-                    != nullptr
-                && sequences.spanned_by(read_steps)) {
+            const Alignment* oriented =
+                orient_read(read, site_nodes, boundary_nodes, alleles, read_steps, flipped);
+            if (oriented != nullptr && sequences.spanned_by(read_steps)) {
                 ++spanning;
+                if (scanner.active()) {
+                    scanner.observe_read(*oriented,
+                                         BoundaryReadStep{read_steps.front().mapping,
+                                                          read_steps.front().read_offset,
+                                                          read_steps.front().read_length},
+                                         BoundaryReadStep{read_steps.back().mapping,
+                                                          read_steps.back().read_offset,
+                                                          read_steps.back().read_length});
+                }
             }
         });
+        const size_t min_support = spanning >= 6 ? 2 : 1;
+        const size_t need_start_flank = scanner.needed_start_flank(min_support);
+        const size_t need_end_flank = scanner.needed_end_flank(min_support);
         sequences.aligned = spanning * traversals.size() <= params.sequence_allele_max_alignments;
         if (!sequences.aligned) {
             count_limit(Limit::seq_alignments, spanning, spanning * traversals.size(),
                         params.sequence_allele_max_alignments);
+        } else {
+            if (need_start_flank > 0 || need_end_flank > 0) {
+                size_t max_inner = 0;
+                for (const string& inner : sequences.interiors) {
+                    max_inner = std::max(max_inner, inner.size());
+                }
+                if (max_inner + need_start_flank + need_end_flank
+                    <= params.sequence_allele_max_bases) {
+                    sequences.widen_flanks(graph, site, need_start_flank, need_end_flank);
+                }
+            }
+            if (params.hp_model != nullptr) {
+                sequences.before_flank = linear_flank_before(graph, site.start, 64, 32);
+                if (sequences.start_flank > 0
+                    && sequences.before_flank.size() >= sequences.start_flank) {
+                    sequences.before_flank.resize(sequences.before_flank.size()
+                                                  - sequences.start_flank);
+                }
+                sequences.after_flank = linear_flank_after(graph, site.end, 64, 32);
+                if (sequences.end_flank > 0
+                    && sequences.after_flank.size() >= sequences.end_flank) {
+                    sequences.after_flank.erase(0, sequences.end_flank);
+                }
+            }
         }
     }
 
@@ -828,7 +952,9 @@ AlleleReadLikelihoods GraphAlignedAlleleLikelihoodCalculator::compute(
         const bool final_row = realigned_mapq.has_value() || hp_scored;
         optional<SpannedBases> spanned;
         if (!final_row && sequences.aligned && sequences.spanned_by(read_steps)) {
-            spanned = spanned_bases(*scored_aln, read_steps, read_scorer, read_strand);
+            spanned = spanned_bases(*scored_aln, read_steps, read_scorer, read_strand,
+                                    sequences.start_len, sequences.start_flank,
+                                    sequences.end_flank);
         }
         const Alignment& aln = *read.aln;
         double mismap = mismap_probability(aln);

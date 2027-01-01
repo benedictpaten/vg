@@ -266,6 +266,18 @@ public:
         return {};
     }
 
+    virtual vector<SpanningRead> spanning_reads(const MaterializedSite& site,
+                                                size_t* start_flank_out,
+                                                size_t* end_flank_out) const {
+        if (start_flank_out != nullptr) {
+            *start_flank_out = 0;
+        }
+        if (end_flank_out != nullptr) {
+            *end_flank_out = 0;
+        }
+        return spanning_reads(site);
+    }
+
     /**
      * Set whether `compute` fetches a site's reads with `SiteReadSource::for_each_read`, as it
      * does at first, or with `for_each_read_uncounted`, which adds nothing to the source's
@@ -398,6 +410,9 @@ public:
                                   int region_ploidy) override;
 
     vector<SpanningRead> spanning_reads(const MaterializedSite& site) const override;
+    vector<SpanningRead> spanning_reads(const MaterializedSite& site,
+                                        size_t* start_flank_out,
+                                        size_t* end_flank_out) const override;
 
     void set_counted_fetches(bool counted) override { counted_fetches = counted; }
 
@@ -696,13 +711,19 @@ protected:
         double boundary = 0.0;
         /// Strand of the oriented read relative to the snarl (for `HomopolymerModel`).
         int read_strand = HP_STRAND_UNKNOWN;
+        /// Number of leading bases of each widened allele interior not covered by this read.
+        size_t start_trim = 0;
+        /// Number of trailing bases of each widened allele interior not covered by this read.
+        size_t end_trim = 0;
     };
 
     /// Return what a read that spans a snarl with a sequence allele has between the bounds, or
     /// nothing if it has more bases there than `sequence_allele_max_bases`.
     optional<SpannedBases> spanned_bases(const Alignment& aln, const vector<ReadStep>& read_steps,
                                          const EditAlignmentScorer& read_scorer,
-                                         int read_strand = HP_STRAND_UNKNOWN) const;
+                                         int read_strand = HP_STRAND_UNKNOWN,
+                                         size_t start_len = 0, size_t start_flank = 0,
+                                         size_t end_flank = 0) const;
 
     /**
      * Fill `row` with the ln-likelihood under each allele of a read that spans a snarl with a
