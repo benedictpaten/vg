@@ -65,8 +65,8 @@ struct AssemblyCounts {
     size_t refused = 0;
     /// Sites whose reads could not be aligned to their kept alleles, which keep none.
     size_t realign_failed = 0;
-    /// Assemblies whose assembler failed, and sites or runs whose realignment did, whatever became
-    /// of their sites after.
+    /// Assemblies whose assembler failed, sites or runs whose realignment did, and units given up for
+    /// an error, such as reads that could not be written, whatever became of their sites after.
     size_t programs_failed = 0;
     /// Units of two or more selected sites; those made one site across their run, the top-level
     /// sites those runs hold, and the unselected top-level sites between the selected sites of

@@ -1670,10 +1670,10 @@ int main_call(int argc, char** argv) {
     report_limits(cerr);
     if (rl.caller != nullptr && rl.caller->assembly_counts().programs_failed > 0) {
         // The calls are complete but for the alleles these runs would have given.
-        logger.error() << "a program run for --assemble-alleles failed "
+        logger.error() << "--assemble-alleles, or a program it runs, failed "
                        << rl.caller->assembly_counts().programs_failed
-                       << " times, as reported above; the sites it was run for are called without"
-                       << " its alleles" << endl;
+                       << " times, as reported above; the sites of those assemblies are called without"
+                       << " their alleles" << endl;
     }
     cerr.flush();
     exit(EXIT_SUCCESS);

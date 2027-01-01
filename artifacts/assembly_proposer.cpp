@@ -669,6 +669,7 @@ void AssemblyProposer::finish_pool(const Parts& parts, const vector<StagedSite*>
             own.clear();
             counts = before;
             ++counts.given_up;
+            ++counts.programs_failed;
             if (!unit.directory.empty() && !unit.directory_shared) {
                 temp_file::remove(unit.directory);
             }

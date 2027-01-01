@@ -193,6 +193,7 @@ AssemblyProposer::Crew::JobResult AssemblyProposer::Crew::run_job(const Job& job
             // The unit goes on without an assembly, as one with no reads does.
             unit.report += "[vg call] assembly unit " + file_safe(sites[unit.members.front()]->id)
                            + ": not assembled, as its reads were not written: " + reason_of(error) + "\n";
+            ++results[job.unit].counts.programs_failed;
             unit.assemblies.clear();
             if (!unit.directory.empty()) {
                 temp_file::remove(unit.directory);

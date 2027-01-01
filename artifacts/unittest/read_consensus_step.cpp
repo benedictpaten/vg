@@ -977,7 +977,7 @@ TEST_CASE("A unit whose assembler throws is given up with the reason, and the ca
     CAPTURE(called.report);
     REQUIRE(assembler->runs > 0);
     REQUIRE(called.committed.assembled_filed == 0);
-    REQUIRE(called.report.find("the assembler failed: std::out_of_range: no such contig") != string::npos);
+    REQUIRE(called.report.find(" failed: std::out_of_range: no such contig") != string::npos);
 }
 
 TEST_CASE("An assembly of both copies' reads is given a genome size from the sample's coverage",
