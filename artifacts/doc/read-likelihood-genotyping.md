@@ -327,25 +327,36 @@ whose called genotype has a consensus allele carry `INFO/CR`.
 Read consensus needs reads that span a site. Where a large insertion or deletion makes that
 impossible, `--assemble-alleles` assembles the reads around a top-level site with `hifiasm`, and
 builds each strand's allele from the contigs. It needs `--phased`, `--read-phasing` and
-`--preset ont`, and `hifiasm` on the `PATH`. It runs just before read consensus.
+`--preset ont` or `--preset hifi`, and `hifiasm` and `minimap2` on the `PATH`. It runs just before
+read consensus.
 
 1. **Selection.** A site is selected where read consensus cannot take it, and enough of one strand's
-   reads have a large indel, or an unaligned end, within a short stretch of the strand's walk.
+   reads have a large indel, or an unaligned end, within a short stretch of the strand's walk. A
+   stretch of sites across copies of a repeat that the reads cannot tell apart is selected whole, as
+   one site.
 2. **Assembly.** Selected sites that lie close together are assembled as one **unit**, and so are
    those whose reads also align to each other, as in a repeat with several copies. The unit's reads
    are those on its sites and beside them. They include reads below `--read-min-mapq`, although no
    site scores these.
-3. **New alleles.** Each contig is given to the strand it matches better, and each strand's allele
-   is read along its contigs. Where no contig reaches, the bases the strand was called as fill in;
-   these stretches are the allele's **fill**. The new alleles of a site are kept only if one of them
-   changes its strand by a large indel.
+3. **New alleles.** The two alleles are the best pair of paths through the graph of the assembly's
+   unitigs, from the strands' called sequence before the unit to that after it. Where there is no
+   such pair, or the reads fit it worse, the **scaffolder** builds them: each contig is given to the
+   strand it matches better, and each strand's allele is read along its contigs. Where no contig
+   reaches, the bases the strand was called as fill in; these stretches are the allele's **fill**.
+   `--assemble-builder scaffold` uses the scaffolder alone. The new alleles of a site are kept only
+   if one of them changes its strand by a large indel.
 4. **Scoring.** The site's reads are aligned to the kept alleles with giraffe, so that each can be
    scored against them. The site, or the series of sites the allele crosses, becomes a [merged
    site](#merged-sites) and is genotyped.
 
 A site that keeps no allele is given to read consensus as if it had not been selected. The class
-comment of `AssemblyProposer` and the comment of `scaffold_alleles` in `contig_scaffold.hpp` give
-the algorithm in full, and `unit_pooling.hpp` says which sites are assembled together.
+comment of `AssemblyProposer`, `unit_path.hpp`, for the paths, and the comment of `scaffold_alleles`
+in `contig_scaffold.hpp` give the algorithm in full. `unit_pooling.hpp` says which sites are
+assembled together, and `repeat_units.hpp` which stretches are one site.
+
+Two assembled alleles can be right and yet have places that no read links across, so that what lies
+after one is not known to be on the same strand as what lies before it. Such a place is a **phase
+break** inside the site. `INFO/PB` counts a record's, and a new phase set starts after each.
 
 Records whose called genotype has an assembled allele carry `INFO/AS`, and `INFO/FB` says how much
 of each allele is fill. vg also reports on standard error what each step did, the contigs that no
@@ -488,8 +499,15 @@ Phases are decided in two steps:
 
 A record's `PS` names its **phase set**: the sites phased relative to one another. A phase set is
 the position of the first site of a top-level linkage chain, and nested sites take their parent's.
-So a phase set covers a contig, or the part of one between two changes of ploidy. It does not mark
-where the phase is reliable. At some sites the panel does not order the two alleles, since both
+From the panel alone, a phase set covers a contig, or the part of one between two changes of ploidy,
+and does not mark where the phase is reliable. With read phasing, a phase set also ends at each break
+of the phase chain that no read links across, where the panel's phase is little better than a guess,
+and the next is named by the position of its first top-level site (see [Phase
+runs](read-likelihood-read-phasing.md#phase-runs)). `--phase-panel-join` keeps the panel's phase and
+one phase set there. The `illumina` preset gives it, since few neighbouring sites share a short read
+and the panel's phase is good over the distances between them; `--no-phase-panel-join` undoes that.
+
+At some sites the panel does not order the two alleles, since both
 strands' haplotypes carry the same one or neither carries either. These are still written with `|`,
 and read phasing can order them. No field marks them.
 
@@ -639,6 +657,7 @@ moved record.
 | `INFO/CR` | the called genotype has an allele from [read consensus](#read-consensus---read-consensus) |
 | `INFO/AS` | the called genotype has an allele from [allele assembly](#allele-assembly---assemble-alleles) |
 | `INFO/FB` | with `INFO/AS`, for each ALT, how many of its bases are [fill](#allele-assembly---assemble-alleles): bases kept from the earlier call where no contig is placed. The largest over the strands that carry the ALT, and `.` where they cannot be placed |
+| `INFO/PB` | with `INFO/AS`, the number of [phase breaks](#allele-assembly---assemble-alleles) inside the record's alleles |
 | `INFO/MAT` | with `--cluster`, the alleles that were merged |
 
 On a flat record, `CR` and `AS` are set where the record's owner, or a site nested in the owner, has
@@ -785,8 +804,8 @@ largest input ID. By default a new node repeats the unchanged bases of the node 
 `--graph-out-split`, the input node is cut instead, so that a new node holds only what changed, and
 `FILE.translation` lists each cut node with its pieces.
 
-A called path is cut into **stretches** wherever the phase breaks: where the phase set changes,
-around a site with no phase, and at a gap in the walk. A stretch is named
+A called path is cut into **stretches** wherever the phase breaks: where the phase set changes, also
+inside an assembled site; on strand 1, around a site with one copy; and at a gap in the walk. A stretch is named
 `SAMPLE.vgcall#HAPLOTYPE#CONTIG#BLOCK`, where `BLOCK` is the position of its first phased site, not
 an offset in the contig. Before a contig's first top-level site and after its last, the paths follow
 the reference.
@@ -804,7 +823,9 @@ gets that alignment in place of its record. It stays at the same place in the fi
 must be sorted again before it is indexed. With `--graph-out-split`, walks are given in the cut
 nodes.
 
-With `--check-output`, vg also checks the called paths and the replaced records.
+Every call with `--graph-out` counts, on a `[vg call] called paths:` line, the strands of top-level
+sites that lie on a path of another phase set. With `--check-output`, vg also checks the called paths
+and the replaced records.
 
 ## Marked stretches (`--marks-out`)
 
@@ -827,6 +848,12 @@ its first line, which starts with `#`:
   detail is `reason=R`: `refused` (no allele could be placed on its strand), `dropped` (none was
   kept), `realign_failed` (the reads could not be aligned to them), `not_made` (the site could not
   be made with them) or `not_called` (no strand is written with one).
+- `unit-path`: a run of sites across the copies of a repeat, assembled as one site. The detail is
+  `result=R;margin=M;worst=W;unused=U`. `R` is `taken`, `dropped` (neither allele has a large indel),
+  or why the scaffolder had it instead (`nopath`, `one-path`, `not_one_site`, `not_assembled`,
+  `not_aligned`, `not_made`). `M` is how much more the best pair of paths with other unitigs costs,
+  and `W` the cost of the pair's dearest step, both in differences. `U` is the share of the assembled
+  sequence in neither allele. A small margin or a dear step says that the alleles are less sure.
 
 ## Assembly anchors (`--anchors-out`)
 
@@ -965,13 +992,13 @@ mentions. The path cannot be combined with `--bottom-up`, `--top-down`, `--star-
 | [Candidate alleles](#candidate-alleles) | `--enumerate-support`, `--pack`, `--gbwt`, `--gbz`, `--max-snarl-edges`, `--min-length`, `--max-length` |
 | [Off-panel detection](#off-panel-detection) | `--off-panel`, `--no-off-panel`, `--off-panel-bar`, `--off-panel-indels` |
 | [Read consensus](#read-consensus---read-consensus) | `--read-consensus`, `--consensus-method`, `--consensus-hp-model`, `--consensus-hp-min-run`, `--consensus-min-gain`, `--consensus-run-min-gain`, `--consensus-max-reads`, `--consensus-flank`, `--consensus-no-backbone` |
-| [Allele assembly](#allele-assembly---assemble-alleles) | `--assemble-alleles`, `--assemble-keep`, `--assemble-chain-predecessors`, `--assemble-pool-link-fraction`, `--assemble-pool-distance` |
+| [Allele assembly](#allele-assembly---assemble-alleles) | `--assemble-alleles`, `--assemble-keep`, `--assemble-chain-predecessors`, `--assemble-builder`, `--assemble-telomere`, `--assemble-pool-link-fraction`, `--assemble-pool-distance` |
 | Coverage, for off-panel detection and allele assembly | `--base-coverage` |
 | [Read scoring](read-likelihood-direct-genotyping.md#relative-likelihood) | `--gap-open`, `--gap-extend`, `--insertion-nats`, `--optimal-pairing`, `--mismap-min`, `--mismap-max`, `--depth-term` |
 | [Linkage model](read-likelihood-linkage-model.md) | `--linkage-weight`, `--linkage-scale`, `--linkage-prior`, `--linkage-mutation`, `--linkage-haps`, `--hp-prior`, `--hp-prior-run`, `--sv-prior` |
 | [Ploidy](#ploidy) | `--ploidy`, `--ploidy-regex`, `--ploidy-bed`, `--ploidy-preset` |
 | [Nested sites](#nested-sites) | `--nested`, `--no-nested` (also `--atomize-blocks`, `--no-atomize-blocks`), `--group-candidates`, `--no-group-candidates`, `--off-ref-nesting`, `--no-off-ref-nesting` |
-| [Phasing](#phasing) | `--phased`, `--no-phased`, `--read-phasing`, `--no-read-phasing`, `--phase-min-q`, `--phase-coherence`, `--phase-coh-rounds`, `--phase-break`, `--phase-relink`, `--phase-hang`, `--phase-prior` |
+| [Phasing](#phasing) | `--phased`, `--no-phased`, `--read-phasing`, `--no-read-phasing`, `--phase-min-q`, `--phase-coherence`, `--phase-coh-rounds`, `--phase-break`, `--phase-panel-join`, `--no-phase-panel-join`, `--phase-relink`, `--phase-hang`, `--phase-prior` |
 | [Re-genotyping](#re-genotyping-from-the-phase) | `--regenotype`, `--no-regenotype`, `--regeno-passes`, `--regeno-temper`, `--regeno-ceiling`, `--no-regeno-haploid` |
 | [Quality fields](#quality) | `--min-confidence`, `--no-share-quality` |
 | [Allele merging](#where-an-allele-comes-from) | `--cluster`, `--cluster-min-len` |
@@ -985,4 +1012,6 @@ Some options exist to compare the method with a part of it left out, or to debug
 `--no-mismap-term`, `--flat-mixture` and `--depth-count-raw` for read scoring; `--phase-cap`;
 `--depth-quality`; `--no-mosaic-nested`; `--check-output`; `--gaf-base-progress-dir` and
 `--gaf-base-query-log`; and `--assemble-per-strand`, `--assemble-no-realign`,
-`--assemble-walk-reads`, `--assemble-no-partition`, `--assemble-pool` and `--assemble-no-auto-pool`.
+`--assemble-walk-reads`, `--assemble-no-partition`, `--assemble-pool`, `--assemble-no-auto-pool`,
+`--assemble-pool-near`, `--assemble-charge-own`, `--assemble-divergent-share`,
+`--assemble-no-read-joins` and `--assemble-no-fit-quality`.

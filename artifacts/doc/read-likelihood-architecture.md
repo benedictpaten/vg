@@ -134,6 +134,7 @@ General tools, and views of the graph and its sites. They know nothing of reads 
 | `output_file.hpp` | opening an output file, and reporting a failed write | — |
 | `parallel_sort.hpp` | a sort that uses several threads where the standard library can | — |
 | `grow_only_array.hpp` | an array that threads add to and read from without locks | `grow_only_array` |
+| `first_exception.hpp` | taking an exception from a thread of a parallel region to the thread that started it | — |
 | `external_program.hpp` | running another program and capturing its output | `external_program` |
 | `limit_counts.hpp` | the hard-coded limits whose firing is counted and reported | `limit_counts` |
 | `string_aligner.hpp` | global alignment of two strings, and left-aligning its gaps | `string_aligner` |
@@ -189,12 +190,13 @@ The statistics. They work on one site, or on tables of numbers, and do not know 
 | `allele_likelihood.hpp` | building that matrix from the reads' alignments | `allele_likelihood_scoring` |
 | `allele_likelihood_internal.hpp` | the pairing of node visits, shared by its `.cpp` files | — |
 | `read_likelihood_caller.hpp` | one site's direct call, its quality fields, and their VCF header lines | `read_likelihood_caller` |
-| `anchor_pins.hpp` | anchor pins, and the evidence each read gives at a site's pins | `anchor` |
+| `anchor_pins.hpp` | anchor pins, and the evidence each read gives at a site's pins | `anchor_pins` |
 | `read_phasing.hpp` | ordering heterozygous sites from the reads they share | `read_phasing` |
-| `linkage_hmm.hpp` | the hidden Markov model over the panel | `linkage_model` |
+| `linkage_hmm.hpp` | the hidden Markov model over the panel | `linkage_hmm` |
+| `read_weights.hpp` | how likely a read is to come from each strand, before its fit to the alleles | `allele_likelihood` |
 | `linkage_hmm_internal.hpp` | helpers shared by the linkage `.cpp` files | — |
-| `linkage_entries.hpp` | the packed store of the model's sites | `linkage_model` |
-| `linkage_collector.hpp` | running the model over chains of sites, one level at a time | `linkage_model` |
+| `linkage_entries.hpp` | the packed store of the model's sites | `linkage_entries` |
+| `linkage_collector.hpp` | running the model over chains of sites, one level at a time | `linkage_collector` |
 | `panel_lookup.hpp` | which allele of a site each panel haplotype carries | `allele_sequences` |
 
 Two of these headers have more than one `.cpp` file. `allele_likelihood.hpp` is also implemented by:
@@ -255,6 +257,14 @@ Alleles built from the reads. Two proposers make them, and `proposal_step` enter
 | `assembly_job_dispatcher.hpp` | which assembly job starts next, on how many threads | `assembly_job_dispatcher` |
 | `assembly_crew.hpp` | the threads that run the jobs | — |
 | `assembly_report.hpp` | the counts of what assembly did | `assembly_proposer` |
+| `repeat_units.hpp` | stretches assembled as one site, across the copies of a repeat | `repeat_units` |
+| `divergent_units.hpp` | stretches assembled as one site, where many reads differ from the graph | `divergent_units` |
+| `unit_path.hpp` | a unit's two alleles, as paths through its contig graph | `unit_path` |
+| `path_search.hpp`, `perfect_matching.hpp` | the search for the cheapest two paths | `path_search` |
+| `join_reads.hpp` | whether reads go across the overlap of two unitigs | `unit_path` |
+| `unit_tails.hpp` | leaving off the ends of unitigs that one read alone holds | `unit_path` |
+| `phase_breaks.hpp` | where no read links the two halves of a pair of alleles | `phase_breaks` |
+| `packed_alignment.hpp` | a read's alignment, held small | `allele_realign` |
 | `contig_scaffold.hpp` | building a strand's allele from contigs | `contig_scaffold` |
 | `unique_kmer_chain.hpp` | chains of k-mers unique in two sequences | — |
 | `allele_realign.hpp` | aligning reads to new alleles with giraffe | `allele_realign` |
@@ -271,9 +281,9 @@ Records and files.
 | `no_panel.hpp` | `FILTER=nopanel` and its block records | `multipass_caller` |
 | `assembly_marks.hpp` | `INFO/FB`, and the marks of assembled sites | — |
 | `nested_record_check.hpp` | `--check-output`: whether the records spell the strands | `nested_record_check` |
-| `site_anchors.hpp` | dividing a site's reads among its anchor slots | `anchor` |
+| `site_anchors.hpp` | dividing a site's reads among its anchor slots | `site_anchors` |
 | `anchor_collector.hpp` | the anchors of the whole run | `fill_pins` |
-| `anchor_writer.hpp` | ordering, filtering and writing anchors | `anchor` |
+| `anchor_writer.hpp` | ordering, filtering and writing anchors | `anchor_writer` |
 | `fill_pins.hpp` | anchors at points spaced along unbranched sequence | `fill_pins` |
 | `called_paths.hpp` | the called strands as paths of the graph | `graph_out` |
 | `panel_walker.hpp` | following a panel haplotype between two sites | — |
@@ -281,6 +291,7 @@ Records and files.
 | `mosaic_writer.hpp` | the mosaic file | — |
 | `graph_out.hpp` | writing the output graph, GAF and FASTA | `graph_out` |
 | `graph_output.hpp` | gathering what `graph_out` needs during the render | — |
+| `stage_timer.hpp` | the time each stage of a call takes, for the report | — |
 | `pass_reports.hpp` | the reports of the passes on standard error | — |
 
 ### 8. Driver

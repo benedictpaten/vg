@@ -29,7 +29,7 @@ page](read-likelihood-direct-genotyping.md#notation). The other symbols are this
 |---|---|
 | $r$; $s$, $t$ | a read; phaseable sites |
 | $a_0, a_1$ | a site's alleles on strand 0 and strand 1 |
-| $v_a$ | the allele-length weight of allele $a$ |
+| $v_a$ | read $r$'s mixture weight for allele $a$, before its strand is known |
 | $q_{rs}$ | the probability that read $r$ carries $a_0$ at $s$, given that it came from one of the two strands |
 | $c_{rs}$ | the probability that it came from one of them, rather than being mismapped |
 | $\mathrm{link}(s, t)$ | what the reads shared by $s$ and $t$ say of their phases, in $\log_{10}$ units |
@@ -57,19 +57,10 @@ Take a read $r$ of a phaseable site $s$, and let $a_0$ and $a_1$ be the site's a
 and strand 1 in its current phase. For $k \in \lbrace 0, 1 \rbrace$, let
 $x_{rsk} = (1 - e_r) v_{a_k} p_{r a_k}$, where $e_r$ is the read's mismapping probability and
 $p_{r a_k}$ its relative likelihood under $a_k$ at $s$ (see [The direct
-call](read-likelihood-genotyping.md#the-direct-call)). The **allele-length weights** are
-
-$$
-v_{a_k} = \frac{\lvert a_k \rvert + \bar L - 1}{\left(\lvert a_0 \rvert + \bar L - 1\right) +
-\left(\lvert a_1 \rvert + \bar L - 1\right)}
-$$
-
-where $\lvert a \rvert$ is the total sequence length of allele $a$'s walk, boundary nodes included,
-and $\bar L$ is the mean length of the reads that begin in the site's rate window, or of the site's
-own reads if none does (see
-[Depth term inputs](read-likelihood-direct-genotyping.md#depth-term-inputs)). A read overlapping
-$a$ can start at $\lvert a \rvert + \bar L - 1$ positions, so the weights estimate the share of the
-site's reads that come from each strand. `--flat-mixture` sets both to $1/2$. A read with
+call](read-likelihood-genotyping.md#the-direct-call)). The weights $v_{a_0}$ and $v_{a_1}$ are the
+read's own mixture weights $w_{ri}(G)$ for the genotype of the two alleles, which the site likelihood
+uses too (see [Mixture weights](read-likelihood-direct-genotyping.md#mixture-weights)).
+`--flat-mixture` sets both to $1/2$. A read with
 $x_{rs0} + x_{rs1} = 0$ is not used at $s$. For each read used, vg keeps:
 
 - $q_{rs} = x_{rs0} / (x_{rs0} + x_{rs1})$, the probability that the read carries $a_0$, given
@@ -156,12 +147,19 @@ neighbouring sites, or the size of their link is below `--phase-break` $\log_{10
 site of each piece keeps its phase. Each later site is flipped relative to the site before it if
 their link, taken in the panel's phases, is negative.
 
+Before that, each break is **bridged** where reads allow it. From the last site before the break to
+the first one after it, each less reliable site joins the phase chain if the reads it shares with the
+last `--phase-relink` sites before it, bridging sites included, say which way round it is with
+`--phase-break` $\log_{10}$ units or more. A heterozygous site made by the reads of another copy of a
+repeat gets no such vote and is passed over, however well such sites agree with each other. The
+bridge is kept only if the first site after the break gets such a vote too.
+
 #### Stage 2: relink
 
 This stage decides, at each break from left to right, whether to flip the later piece as a whole.
 
-1. Take the last `--phase-relink` sites of the piece before the break and the first `--phase-relink`
-   sites of the piece after it, or all of a piece's sites if it has fewer. Sum the links between
+1. Take the last `--phase-relink` sites before the break, back to the last break that was not
+   decided, and the first `--phase-relink` sites of the piece after it. Sum the links between
    every site on one side and every site on the other, in the current phases.
 2. If the panel's error rates are fitted, add the panel's vote for its phase of two sites: the
    nearest panel-ordered sites on either side of the break. The one after must be in the later
@@ -199,7 +197,8 @@ by votes for keeping its phase (positive) or flipping it (negative). Two kinds o
 and a tie keeps the phase.
 
 - **Reads.** The voters are the phase-chain sites nearest to $t$, up to $\lfloor H/2 \rfloor + 1$ on
-  each side, where $H$ is `--phase-hang`. Each phase run among them has one vote, given below.
+  each side, where $H$ is `--phase-hang`, and with them the bridging sites among them, which are not
+  counted. Each phase run among them has one vote, given below.
 - **The panel**, if $t$ is panel-ordered. It votes to keep the phase of $t$ relative to the nearest
   panel-ordered site of the phase chain. So it favours flipping $t$ if that site was flipped, and
   keeping its phase if not. The weight is the panel's vote at the distance between the two, or
@@ -272,6 +271,21 @@ the later one. This treats the errors at different breaks as independent. They a
 panel-ordered site is the nearest to two breaks: its flip then counts twice, which understates the
 probability. For phase runs of different phase sets the probability is $1/2$.
 
+Once the genotypes are final, each phase set is divided at the starts of the phase chain's runs, so
+that `PS` does not claim a phase that no read supports. One read linking the two sides is enough to
+keep them together. The new phase set starts at the top-level site, between the two runs, that leaves
+the fewest sites off the chain apart from their run. The sites inside one top-level site stay
+together, whatever their runs. A phase set with no phase chain is not divided, and neither is any
+with `--phase-panel-join`.
+
+A phase set also ends after an assembled site that nothing links across. The reads at its two ends
+are different reads where it is longer than a read, and each end is phased with its own flank. So the
+chain runs through it although only the fit of its alleles to the flanks pairs the ends. The phase
+set goes on where a read links one of the `--phase-relink` chain sites before it to one of those
+after it, or where the assembly links the flanks: each strand's allele is then one piece of the
+contig graph from flank to flank. The site itself stays in the phase set before it, or, where none is
+linked to it, in the one after.
+
 ### The panel's errors
 
 The panel's phase is weighed by how often it is wrong. It errs in two ways. A **switch** reverses
@@ -295,13 +309,13 @@ break, and stage 4 weighs the panel's phase by `--phase-prior`.
 
 ## Re-genotyping from the phase
 
-In the site likelihood, every read of a site has the same [mixture
-weights](read-likelihood-direct-genotyping.md#mixture-weights): the probabilities that it came from
-each strand, before its bases at the site are seen. Once sites are phased, a read's alleles at the
+In the site likelihood, a read's [mixture
+weights](read-likelihood-direct-genotyping.md#mixture-weights) are the probabilities that it came from
+each strand, before the alleles it carries are seen. Once sites are phased, a read's alleles at the
 other phaseable sites it spans show which strand it more likely came from. Re-genotyping uses this
 to give each read its own weights, tilted towards the strand its other sites place it on, and so
 corrects each site's likelihoods. The quantities $e_r$, $p_{ra}$, $q_{rt}$, $c_{rt}$ and the
-allele-length weights $v$ are those of [Read phasing](#read-phasing). $\sigma$ is the logistic
+weights $v$ are those of [Read phasing](#read-phasing). $\sigma$ is the logistic
 function, and $\mathrm{logit}$ is its inverse.
 
 ### Strand log-odds
@@ -363,8 +377,8 @@ and re-genotyping leaves the likelihoods as they were.
 
 ### Likelihood correction
 
-Take a genotype of two different alleles, $a$ on strand 0 and $b$ on strand 1, whose allele-length
-weights are $v_a$ and $v_b$. Each read gets its own weights
+Take a genotype of two different alleles, $a$ on strand 0 and $b$ on strand 1, whose weights for read
+$r$ are $v_a$ and $v_b$. Each read gets its own weights
 
 $$
 \pi_{ra} = \frac{v_a e^{y_{rs}}}{v_a e^{y_{rs}} + v_b}, \qquad \pi_{rb} = 1 - \pi_{ra}
@@ -392,10 +406,9 @@ Where the site's reads take their strands from more than one phase run, the sum 
    against the frame group's as the reads would (see [Phase runs](#phase-runs)).
 3. The larger of the two assignments' totals is kept.
 
-Both terms of the correction use the allele-length weights $v$, while the site likelihood's read
-term uses the mixture weights. The two agree when the alleles have the same length and neither
-visits a node twice; otherwise the corrected likelihood only approximates the one with per-read
-weights.
+The weights $v$ are the read's mixture weights from the site likelihood (see
+[Mixture weights](read-likelihood-direct-genotyping.md#mixture-weights)), so the correction takes out
+exactly the read term that the likelihood holds.
 
 ### Nested haploid chains
 

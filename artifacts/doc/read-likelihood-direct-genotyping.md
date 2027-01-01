@@ -256,6 +256,22 @@ A homozygous genotype has $U_i(G) = 0$ for both haplotypes, which therefore get 
 do two alleles whose unique sequence is equally long, such as the two alleles of a SNP.
 At ploidy 1, $w_1(G) = 1$.
 
+These are the weights for a read whose bases lie in sequence that only one of $G$'s alleles has. A
+read can also be informative through a small difference, such as a SNP, in sequence that both alleles
+have. Two long alleles can differ at many such places and by a large insertion elsewhere. A read
+across one of the small differences is as likely to start on either haplotype, whatever $U_1$ and
+$U_2$ are. So each read has its own weights. Let $c_r(G)$ be the smallest number of the read's bases
+at the site that its alignment places on any of $G$'s alleles, divided by the largest. Then
+
+$$
+w_{ri}(G) = \frac{c_r(G)}{P} + (1 - c_r(G)) \, w_i(G)
+$$
+
+and $w_{ri}(G)$ takes the place of $w_i(G)$ in the read's factor. The number comes from the alignment
+and not from the read's scores, so a gap in the read, whose bases either side are on both alleles,
+does not count as missing bases. A read across the junction of a deletion therefore has equal
+weights. `GQN` uses the mean of the weights over the site's reads.
+
 The approximation errs in two cases. First, an allele's unique nodes can form several stretches,
 separated by nodes that both alleles visit. When the stretches are further apart than a read is
 long, each stretch adds $\bar L - 1$ start positions at its edge, and the formula adds $\bar L - 1$
@@ -267,7 +283,7 @@ from the allele with fewer turns fits the other allele too, so all the informati
 the allele with more turns.
 
 `--flat-mixture` sets $w_i(G) = 1/P$ instead, so that the effect of the weighting can be measured.
-It also flattens the allele-length weights that read phasing uses (see
+It also flattens the weights that read phasing uses (see
 [Read phasing](read-likelihood-read-phasing.md#read-phasing)).
 
 ### Mismapping probability
@@ -516,8 +532,15 @@ A read whose alignment crosses the site against the direction of the alleles is 
 before it is scored. We decide the direction by a vote over the read's visits to the nodes that the
 alleles visit, leaving out any node that two alleles visit in opposite orientations. The read is
 reversed if more of those visits are in the opposite orientation to the alleles' than in the same
-one. A tie, including a read that visits none of those nodes, leaves it as it is. The boundary nodes
-decide the vote at an inversion, whose inverted nodes the alleles visit in both orientations.
+one. A tie, including a read that visits none of those nodes, leaves it as it is.
+
+At an inversion, where some node is visited in both orientations, a vote would not do. A node that
+only some alleles visit says which way those alleles read it, not which way the read crosses the
+site, and a read inside the inverted stretch says nothing of the direction at all. There the read is
+compared with every allele both ways round, and its score with each allele is the better of the two.
+Every allele reads a boundary node the same way. So where a read, taken one way round, crosses its
+first or last boundary node against the alleles, the read's bases beyond that node lie where no
+allele leads. That way round, they lose their own score and are charged as one gap.
 
 ### Relative likelihood
 
@@ -678,7 +701,8 @@ rule. The mapper chooses where a clip starts, so a difference between two allele
 be the mapper's choice, not the read's evidence. The two alleles are then in one class if the read,
 placed on the other allele, could have been clipped where they first differ with its aligned bases
 unmoved. This holds where the alleles first differ inside the clip, or where they differ by copies
-of a repeat and the read's aligned bases end within these copies. The comments of
+of a repeat and the read's aligned bases end within these copies. An allele whose extra bases are an
+insertion's own sequence is kept apart, even where the clip holds that sequence. The comments of
 `shift_equivalence.cpp` give the conditions.
 
 If all the alleles are in one class, as at a site with one allele, $p_{ra} = 1$ for every one of
