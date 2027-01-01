@@ -59,19 +59,23 @@ struct TailOverlap {
         size_t link = 0;
     };
     vector<Rival> rivals;
-    /// Where there is none, what the reads say that go across the whole overlap, or do not.
+    /// What the reads say that go across the whole overlap, or do not.
     OverlapReads reads;
 
     /// Whether nothing but reads can say if it is a join: it is the only overlap of the two ends, and
     /// neither has more partners than there are strands.
     bool clear() const { return other_lengths == 0 && partners <= 2; }
 
-    /// Whether the overlap is a join: it is `clear`, `TAIL_READS` reads or more are at
-    /// each end of it, and as many fit it better than each rival. Where it has none, reads go across all of it,
-    /// as they have to where no tail is left off (`OverlapReads::vouched`), so there is no join where it is
-    /// longer than they are. How many fit the rival better does not
-    /// count: where the strands meet in one unitig both are right, and each has about half of the reads.
-    bool taken() const;
+    /// Whether the overlap can be a join: it is `clear`, `TAIL_READS` reads or more are at each end of it, and
+    /// as many fit it better than each rival. How many fit the rival better does not count: where the strands
+    /// meet in one unitig both are right, and each has about half of the reads.
+    bool borne_out() const;
+    /// Whether it is one: reads also go across all of it, as they have to where no tail is left off
+    /// (`OverlapReads::vouched`).
+    bool taken() const { return borne_out() && reads.vouched(); }
+    /// Whether the reads leave it open, which they do wherever it is longer than they are: those at its ends are
+    /// also there where the two end in copies of a repeat.
+    bool open() const { return borne_out() && !reads.vouched(); }
 };
 
 /// The most bases at a unitig's end that one read alone may hold without them being a tail.
@@ -79,9 +83,17 @@ constexpr size_t MOST_TAIL = 1'000;
 /// The least reads at each end of an overlap, and that fit it better than each rival, for it to be a join.
 constexpr size_t TAIL_READS = 3;
 
-/// A graph of unitigs without the tails that reads join it past, and what was looked at.
-struct WithoutTails {
+/// A graph of unitigs without the tails that keep joins out.
+struct TailGraphs {
+    /// With the joins that reads go across (`TailOverlap::taken`).
     UnitigGraph graph;
+    /// With those that they leave open too (`TailOverlap::open`), where there are any.
+    optional<UnitigGraph> with_open;
+    size_t open = 0;
+};
+
+/// The same, and what was looked at.
+struct WithoutTails : TailGraphs {
     /// How many ends without links the layout has one read alone at, how many of these may overlap another
     /// unitig without it and do not with it, of how many of those the reads bear out that it is a tail, and
     /// how many of these overlap no other unitig without it.
@@ -102,7 +114,8 @@ struct WithoutTails {
  * there, one alone goes on for more than `MOST_TAIL` bases from the furthest that the others reach, each
  * overlapping those before it. `align` then says which unitigs the end overlaps without its tail, as
  * `trace_unit` finds overlaps. One that reads vouch for (`TailOverlap::taken`) is in
- * `UnitigGraph::tail_joins`, and both unitigs are without their tails there. All else is as it was: an end
+ * `UnitigGraph::tail_joins`, and both unitigs are without their tails there. One that they leave open is so in
+ * `TailGraphs::with_open` alone: whether it is right is for the paths to show. All else is as it was: an end
  * that overlaps another unitig with its tail keeps it, as does one of a unitig with little else.
  *
  * `options.joining_reads` are the reads. Without them, or without `UnitigGraph::lone`, nothing is done.
@@ -120,17 +133,20 @@ class TrimmedGraph {
 public:
     /// Return what `make` returned the first time that it returned anything, with the `UnitigGraph::share` of
     /// `whole`, the graph with its tails. Where it returns nothing, as it failed, return `whole`.
-    UnitigGraph of(const UnitigGraph& whole, const function<optional<UnitigGraph>()>& make) {
+    TailGraphs of(const UnitigGraph& whole, const function<optional<TailGraphs>()>& make) {
         if (!made) {
             made = make();
         }
-        UnitigGraph graph = made ? *made : whole;
-        graph.share = whole.share;
-        return graph;
+        TailGraphs graphs = made ? *made : TailGraphs{.graph = whole};
+        graphs.graph.share = whole.share;
+        if (graphs.with_open) {
+            graphs.with_open->share = whole.share;
+        }
+        return graphs;
     }
 
 private:
-    optional<UnitigGraph> made;
+    optional<TailGraphs> made;
 };
 
 }

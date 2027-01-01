@@ -1650,6 +1650,35 @@ EOF
   PATH=$PWD/pool.bin:$PATH pool_call --assemble-no-read-joins 2> pool.near.err > /dev/null
   is "$(grep -c ': overlap .* bases, .*: taken' pool.err) $(grep -c ': overlap .* bases, ' pool.near.err)" "4 0" \
      "and joins unitigs that overlap without a link where its reads run across, unless told not to"
+  # One whose two overlap by 18 kb, which no read goes across, and whose first ends in 8 kb of one read alone.
+  # Its contigs lack those 18 kb.
+  mkdir -p tail.bin
+  cat > tail.bin/hifiasm <<EOF
+#!/bin/sh
+"$(command -v hifiasm)" "\$@" || exit 1
+[ -f asm.bp.p_utg.gfa ] || exit 0
+awk -F '\t' -v OFS='\t' '
+  function base() { seed = (seed * 16807) % 2147483647; return substr("ACGT", int(seed / 65536) % 4 + 1, 1) }
+  BEGIN { seed = 11 }
+  \$1 == "S" { s = \$3; u = \$2; half = int(length(s) / 2); tail = ""; for (i = 0; i < 8000; i++) tail = tail base()
+             \$2 = u "x"; \$3 = substr(s, 1, half + 9000) tail; \$4 = "LN:i:" length(\$3); print
+             print "A", u "x", 0, "+", "r1", 0, half + 8000; print "A", u "x", 0, "+", "r2", 0, half + 17000
+             \$2 = u "y"; \$3 = substr(s, half - 8999); \$4 = "LN:i:" length(\$3); print
+             print "A", u "y", 0, "+", "r1", 0, length(\$3); print "A", u "y", 0, "+", "r2", 0, length(\$3) }
+  ' asm.bp.p_utg.gfa > cut.gfa && mv cut.gfa asm.bp.p_utg.gfa
+for hap in asm.bp.hap1.p_ctg.gfa asm.bp.hap2.p_ctg.gfa; do
+  awk -F '\t' -v OFS='\t' '
+    \$1 == "S" { s = \$3; u = \$2; half = int(length(s) / 2)
+               \$2 = u "x"; \$3 = substr(s, 1, half - 9000); \$4 = "LN:i:" length(\$3); print
+               \$2 = u "y"; \$3 = substr(s, half + 9000); \$4 = "LN:i:" length(\$3); print }
+    ' \$hap > cut.gfa && mv cut.gfa \$hap
+done
+EOF
+  chmod +x tail.bin/hifiasm
+  PATH=$PWD/tail.bin:$PATH pool_call > pool.near.vcf 2> pool.near.err
+  is "$(grep -c ': tail overlap .*: open$' pool.near.err) $(grep -c 'with the joins that reads leave open .*, so they are taken' pool.near.err) $(cksum < pool.vcf)" \
+     "4 2 $(cksum < pool.near.vcf)" \
+     "and joins unitigs past a tail where no read goes across if there are no paths otherwise, which gives the same alleles again"
   # An aligner that fails the first three times, so that the units of the pool are each traced alone.
   cat > pool.bin/minimap2 <<EOF
 #!/bin/sh
@@ -1666,7 +1695,7 @@ EOF
   rm -f pool.gfa pool.reads.fa pool.gbz pool.dist pool.longread.withzip.min pool.longread.zipcodes pool.gaf \
       pool.sorted.gaf.gz pool.sorted.gaf.gz.tbi pool.vcf pool.err pool.near.vcf pool.near.err pool.out \
       pool.runs
-  rm -rf pool.bin
+  rm -rf pool.bin tail.bin
   # Two bubbles of 20 kb that are one unit, and between them one of 37 bases on the reference and 1 beside it, which
   # has no call, as the reads across it have mapping quality 0.
   ref_graph() {

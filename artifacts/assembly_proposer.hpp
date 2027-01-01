@@ -1274,7 +1274,22 @@ private:
                       const vector<ScaffoldContig>& contigs, const string& label,
                       const vector<size_t>& members, const unordered_set<size_t>& crossed,
                       const array<optional<Window>, 2>& windows, AssemblyCounts& counts,
-                      ostream& report) const;
+                      ostream& report, const RealignRunner& run_tasks) const;
+
+    /// The paths of a unit, and where the bounds of its site or run moved for them (`grown_to_assembly`).
+    struct FoundPaths {
+        UnitPaths paths;
+        array<optional<ScaffoldBoundPair>, 2> moves;
+    };
+
+    /// Return whether the paths of a unit, for the site or run of the top-level sites `members` with `windows`,
+    /// are better with the `joins` joins that reads leave open (`TailGraphs::with_open`) than `without` them,
+    /// and report why, after `about`. The joins are kept only where the reads, aligned to both pairs of alleles,
+    /// say so (`choose_pair`), or where there are no paths without them.
+    bool better_with_open(const Parts& parts, const Selected& selected, const vector<size_t>& members,
+                          const array<optional<Window>, 2>& windows, const FoundPaths& without,
+                          const FoundPaths& with, const RealignRunner& run_tasks, const string& about,
+                          ostream& report) const;
 
     /// Return what the contig graph's paths need of `windows`, which has both strands'.
     static array<ScaffoldGuide, 2> guides_of(const array<optional<Window>, 2>& windows);
@@ -1328,6 +1343,19 @@ private:
     /// across them.
     vector<ReadRecord> region_of(const Parts& parts, const vector<const StagedSite*>& scored,
                                 const array<optional<Window>, 2>& windows) const;
+
+    /// An allele with flanks, and the site on it.
+    struct RealignTarget {
+        string bases;
+        size_t site_from = 0;
+        size_t site_to = 0;
+    };
+
+    /// Return the reads of `region` aligned to each of `targets`, in runs of giraffe that `run_tasks` runs, or
+    /// none where that fails.
+    vector<shared_ptr<RealignedReads>> reads_on(vector<RealignTarget> targets, const vector<ReadRecord>& region,
+                                                const RealignRunner& run_tasks, const string& about,
+                                                ostream& report) const;
 
     /// Return the reads of `region` aligned to each of `alleles`, a strand and its allele, with
     /// flanks from `windows`, in runs of giraffe that `run_tasks` runs, or none where that fails.

@@ -1142,22 +1142,30 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
             REQUIRE(right(found.graph, reads));
         }
     }
-    SECTION("It is left off where the other strand has more reads") {
+    SECTION("It is left off only in a graph of its own where reads do not say that they go across the overlap") {
+        // Here the other strand has more reads, and those come to the same unitig.
         const WithoutTails found = without(graph_of(false, false), reads_of({2'000, 1'000}, false));
         INFO(tail_lines(found, "unit"));
         REQUIRE(found.overlaps.size() == 1);
         REQUIRE(found.overlaps[0].rivals[0].join < found.overlaps[0].rivals[0].link);
-        REQUIRE(found.overlaps[0].taken());
-        REQUIRE(right(found.graph, reads_of({2'000, 1'000}, false)));
+        REQUIRE((!found.overlaps[0].taken() && found.overlaps[0].open() && found.open == 1));
+        REQUIRE((as_it_was(found) && found.with_open));
+        REQUIRE(!right(found.graph, reads_of({2'000, 1'000}, false)));
+        REQUIRE(right(*found.with_open, reads_of({2'000, 1'000}, false)));
     }
     SECTION("Nothing changes where the ends overlap by another length as well") {
         TailOverlap overlap{.bases = 12'000, .across = {9, 9}, .rivals = {{.join = 9}}};
-        REQUIRE(overlap.taken());
-        overlap.other_lengths = 1;
-        REQUIRE(!overlap.taken());
-        overlap.other_lengths = 0;
-        overlap.partners = 3;
-        REQUIRE(!overlap.taken());
+        for (const bool spanned : {false, true}) {
+            overlap.reads = {.tested = spanned, .across = spanned ? size_t(2) : 0};
+            overlap.other_lengths = 0;
+            overlap.partners = 2;
+            REQUIRE((overlap.taken() == spanned && overlap.open() == !spanned));
+            overlap.other_lengths = 1;
+            REQUIRE((!overlap.taken() && !overlap.open()));
+            overlap.other_lengths = 0;
+            overlap.partners = 3;
+            REQUIRE((!overlap.taken() && !overlap.open()));
+        }
         // From 60,000 to 76,000 there are only copies of 2,000 bases. One unitig has them to 74,000, and the
         // other from 62,000.
         const string copy = sequences.make(2'000);
@@ -1224,7 +1232,7 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         REQUIRE(found.overlaps.size() == 2);
         for (const TailOverlap& overlap : found.overlaps) {
             REQUIRE(overlap.partners <= 2);
-            REQUIRE((overlap.to != "y+" || overlap.taken()));
+            REQUIRE((overlap.to != "y+" || overlap.borne_out()));
         }
     }
     SECTION("A read is not charged for where it goes on past a unitig's end") {
@@ -1244,7 +1252,7 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         INFO(tail_lines(found, "unit"));
         REQUIRE(found.overlaps.size() == 1);
         REQUIRE((found.overlaps[0].across[0] >= TAIL_READS && found.overlaps[0].across[1] >= TAIL_READS));
-        REQUIRE(found.overlaps[0].taken());
+        REQUIRE(found.overlaps[0].borne_out());
     }
     SECTION("Nothing changes where hardly any reads fit the two joined better than the link that is there") {
         const WithoutTails found = without(graph_of(false, false), reads_of({3'000, 1'000}, false));
@@ -1294,7 +1302,7 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         INFO(tail_lines(found, "unit"));
         REQUIRE(found.overlaps.size() == 1);
         REQUIRE((found.overlaps[0].across[0] >= TAIL_READS && found.overlaps[0].across[1] >= TAIL_READS));
-        REQUIRE(found.overlaps[0].reads.across == 0);
+        REQUIRE((found.overlaps[0].reads.across == 0 && found.overlaps[0].open()));
         REQUIRE((found.graph.unitigs == graph.unitigs && found.graph.tail_joins.empty()));
     }
     SECTION("Nothing changes where too few reads are at an end of the overlap") {
@@ -1397,14 +1405,14 @@ TEST_CASE("A unitig's tail of one read alone is left off where reads join what i
         TrimmedGraph trimmed;
         UnitigGraph whole = graph_of(false, false);
         size_t made = 0;
-        const auto make = [&]() { return ++made == 1 ? optional<UnitigGraph>() : optional<UnitigGraph>(all.graph); };
+        const auto make = [&]() { return ++made == 1 ? optional<TailGraphs>() : optional<TailGraphs>(all); };
         whole.share = {1.0, 0.5, 0.0};
-        UnitigGraph one = trimmed.of(whole, make);
+        UnitigGraph one = trimmed.of(whole, make).graph;
         REQUIRE((made == 1 && one.unitigs == whole.unitigs && one.share == whole.share));
-        one = trimmed.of(whole, make);
+        one = trimmed.of(whole, make).graph;
         REQUIRE((made == 2 && one.unitigs == all.graph.unitigs && one.share == whole.share));
         whole.share = {0.0, 1.0, 1.0};
-        one = trimmed.of(whole, make);
+        one = trimmed.of(whole, make).graph;
         REQUIRE((made == 2 && one.unitigs == all.graph.unitigs && one.share == whole.share));
     }
     SECTION("Nothing is looked at without reads, or without what the layout says") {

@@ -245,6 +245,8 @@ struct AssemblyProposer::Unit {
     const array<optional<Window>, 2>* pool_windows = nullptr;
     /// Where the bounds of its site or run moved for those paths (`grown_to_assembly`).
     array<optional<ScaffoldBoundPair>, 2> pool_moves;
+    /// The same with the joins that reads leave open, where there are any (`TailGraphs::with_open`).
+    optional<FoundPaths> pool_open;
     /// Whether it is a run of `repeat_runs`, and whether one made for its divergent reads.
     bool repeat = false;
     bool divergent = false;
@@ -759,15 +761,16 @@ static string overlap_lines(const vector<UnlinkedOverlap>& unlinked, const strin
 /// Return `graph` without the tails of its unitigs that keep two from being joined (`without_tails`), with
 /// what was looked at, and the time it took by the clock, written to `report`, each line after `about`. Return
 /// nothing where that fails.
-static optional<UnitigGraph> tails_left_off(const UnitigGraph& graph, const PathAligner& align, const string& directory,
-                                  const UnitPathOptions& how, bool hifi, const string& about, ostream& report) {
+static optional<TailGraphs> tails_left_off(const UnitigGraph& graph, const PathAligner& align,
+                                           const string& directory, const UnitPathOptions& how, bool hifi,
+                                           const string& about, ostream& report) {
     const auto start = std::chrono::steady_clock::now();
-    optional<UnitigGraph> without;
+    optional<TailGraphs> without;
     try {
         WithoutTails found = without_tails(graph, align, minimap2_read_aligner(directory, omp_get_max_threads(), hifi),
                                            how);
         report << tail_lines(found, about);
-        without = std::move(found.graph);
+        without = std::move(found);
     } catch (const std::exception& error) {
         report << about << ": its tails are not looked at: " << reason_of(error) << endl;
     }
@@ -4816,13 +4819,14 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
     }
     const PathAligner align = minimap2_aligner(pool.front()->directory, omp_get_max_threads());
     const UnitPathOptions how = path_options(options, assemblies.front().directory);
-    UnitigGraph graph = assembled.unitigs;
+    TailGraphs graphs{.graph = assembled.unitigs};
     if (together.size() > 1) {
-        graph = pool.front()->trimmed->of(assembled.unitigs, [&]() {
+        graphs = pool.front()->trimmed->of(assembled.unitigs, [&]() {
             return tails_left_off(assembled.unitigs, align, pool.front()->directory, how, options.hifi,
                                   "[vg call] assembly: pool of " + together.front().unit->name, report);
         });
     }
+    UnitigGraph graph = std::move(graphs.graph);
     // Grow a unit to where the assembly has what is called next to it, and return whether it did.
     auto grow = [&](Traced& one) {
         // The candidates' places are on the whole flanks.
@@ -4899,57 +4903,76 @@ void AssemblyProposer::trace_pool(const Parts& parts, const vector<StagedSite*>&
     };
     // A unit that has no paths is left out and the rest searched again, so that they are not charged for
     // what it leaves. One whose paths were not found may have some, so its reads still count.
-    bool looked = false;
-    while (together.size() > 1) {
-        PoolPaths found = search(together);
-        if (!looked) {
-            looked = true;
-            vector<Traced> grown = together;
-            bool any = false;
-            for (Traced& one : grown) {
-                any = grow(one) || any;
-            }
-            if (any) {
-                PoolPaths moved = search(grown);
-                const bool better = better_paths(moved, found);
-                report << "[vg call] assembly: pool of " << together.front().unit->name << ": the units are "
-                       << (better ? "grown" : "left as they are") << endl;
-                if (better) {
-                    together = std::move(grown);
-                    found = std::move(moved);
+    auto search_all = [&](vector<Traced> together, bool open) {
+        bool looked = false;
+        while (together.size() > 1) {
+            PoolPaths found = search(together);
+            if (!looked) {
+                looked = true;
+                vector<Traced> grown = together;
+                bool any = false;
+                for (Traced& one : grown) {
+                    any = grow(one) || any;
                 }
-            }
-        }
-        if (!found.declined.empty() || found.units.size() != together.size()) {
-            break;
-        }
-        vector<Traced> rest;
-        for (size_t u = 0; u < together.size(); ++u) {
-            if (found.units[u].declined != "nopath") {
-                rest.push_back(std::move(together[u]));
-            }
-        }
-        if (rest.size() == together.size()) {
-            for (size_t u = 0; u < rest.size(); ++u) {
-                UnitPaths& paths = found.units[u];
-                if (!paths.declined.empty()) {
-                    report << "[vg call] assembly unit " << rest[u].unit->name << ": its paths are found without"
-                           << " those of the units assembled with it, as together they are "
-                           << paths.declined << endl;
-                    continue;
-                }
-                for (int strand = 0; strand < 2; ++strand) {
-                    if (optional<ScaffoldedAllele>& allele = paths.alleles[strand]) {
-                        allele->start += rest[u].cut[strand];
-                        allele->end += rest[u].cut[strand];
+                if (any) {
+                    PoolPaths moved = search(grown);
+                    const bool better = better_paths(moved, found);
+                    report << "[vg call] assembly: pool of " << together.front().unit->name << ": the units are "
+                           << (better ? "grown" : "left as they are") << endl;
+                    if (better) {
+                        together = std::move(grown);
+                        found = std::move(moved);
                     }
                 }
-                rest[u].unit->pool_moves = rest[u].moves;
-                rest[u].unit->pool_paths = std::move(paths);
             }
-            break;
+            if (!found.declined.empty() || found.units.size() != together.size()) {
+                break;
+            }
+            vector<Traced> rest;
+            for (size_t u = 0; u < together.size(); ++u) {
+                if (found.units[u].declined != "nopath") {
+                    rest.push_back(std::move(together[u]));
+                }
+            }
+            if (rest.size() == together.size()) {
+                for (size_t u = 0; u < rest.size(); ++u) {
+                    UnitPaths& paths = found.units[u];
+                    if (!paths.declined.empty()) {
+                        report << "[vg call] assembly unit " << rest[u].unit->name << ": its paths are found without"
+                               << " those of the units assembled with it, as together they are "
+                               << paths.declined << endl;
+                        continue;
+                    }
+                    for (int strand = 0; strand < 2; ++strand) {
+                        if (optional<ScaffoldedAllele>& allele = paths.alleles[strand]) {
+                            allele->start += rest[u].cut[strand];
+                            allele->end += rest[u].cut[strand];
+                        }
+                    }
+                    if (open) {
+                        rest[u].unit->pool_open = FoundPaths{.paths = std::move(paths), .moves = rest[u].moves};
+                        continue;
+                    }
+                    rest[u].unit->pool_moves = rest[u].moves;
+                    rest[u].unit->pool_paths = std::move(paths);
+                }
+                break;
+            }
+            together = std::move(rest);
         }
-        together = std::move(rest);
+    };
+    search_all(together, false);
+    if (graphs.with_open) {
+        report << "[vg call] assembly: pool of " << pool.front()->name << ": its paths are also looked for with the "
+               << graphs.open << " joins of ends without tails that reads leave open" << endl;
+        graph = std::move(*graphs.with_open);
+        try {
+            search_all(together, true);
+        } catch (const std::exception& error) {
+            // The paths without them are still good.
+            report << "[vg call] assembly: pool of " << pool.front()->name << " with its open joins: "
+                   << reason_of(error) << endl;
+        }
     }
 }
 
@@ -4957,11 +4980,14 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
         const Parts& parts, const Selected& selected, const Unit& unit,
         const vector<ScaffoldContig>& contigs, const string& label, const vector<size_t>& members,
         const unordered_set<size_t>& crossed, const array<optional<Window>, 2>& windows,
-        AssemblyCounts& counts, ostream& report) const {
-    UnitPaths paths;
+        AssemblyCounts& counts, ostream& report, const RealignRunner& run_tasks) const {
+    FoundPaths chosen;
+    // The same with the joins that reads leave open, where there are any, and how many.
+    optional<FoundPaths> with_open;
+    UnitPaths& paths = chosen.paths;
     RunLengthCounts lengths;
     const bool with_pool = unit.pool_paths && unit.pool_windows == &windows;
-    array<optional<ScaffoldBoundPair>, 2> moves;
+    array<optional<ScaffoldBoundPair>, 2>& moves = chosen.moves;
     array<vector<BoundCandidate>, 2> candidates;
     size_t stopped = 0;
     if (windows[0] && windows[1]) {
@@ -4970,15 +4996,7 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
     if (with_pool) {
         paths = *unit.pool_paths;
         moves = unit.pool_moves;
-        if (paths.open_shared > 0) {
-            // Another unit could as well have a stretch of these alleles, so they do not say what
-            // is on one strand on both sides of it.
-            for (optional<ScaffoldedAllele>& allele : paths.alleles) {
-                if (allele) {
-                    allele->one_piece = false;
-                }
-            }
-        }
+        with_open = unit.pool_open;
     } else if (unit.assemblies.size() != 1 || unit.assemblies.front().strand) {
         paths.declined = "strands_apart";
     } else if (!windows[0] || !windows[1]) {
@@ -4991,36 +5009,65 @@ AssemblyProposer::Scaffolding AssemblyProposer::trace(
             named.emplace_back(contig.name, contig.bases);
         }
         const PathAligner align = minimap2_aligner(unit.directory, omp_get_max_threads());
-        try {
-            const UnitPathOptions how = path_options(options, unit.assemblies.front().directory);
-            const UnitigGraph& assembled = unit.assemblies.front().result.unitigs;
-            const UnitigGraph graph = unit.trimmed->of(assembled, [&]() {
-                return tails_left_off(assembled, align, unit.directory, how, options.hifi,
-                                      "[vg call] assembly unit " + unit.name, report);
-            });
-            paths = trace_unit(graph, named, guides, align, how);
+        const UnitPathOptions how = path_options(options, unit.assemblies.front().directory);
+        // The paths through a graph, of the unit as it stands or grown.
+        auto search = [&](const UnitigGraph& graph, const string& about) {
+            FoundPaths found{.paths = trace_unit(graph, named, guides, align, how)};
             try {
                 if (optional<GrownGuides> grown = grown_to_assembly(graph, named, guides, candidates, align)) {
                     UnitPaths moved = trace_unit(graph, named, grown->guides, align, how);
                     const bool better = better_paths(PoolPaths{.units = {moved}, .cost = moved.cost},
-                                                     PoolPaths{.units = {paths}, .cost = paths.cost});
-                    report << "[vg call] assembly unit " << unit.name << " site " << label
-                           << growth_text(grown->moves, guides, better, moved.cost, paths.cost) << endl;
+                                                     PoolPaths{.units = {found.paths}, .cost = found.paths.cost});
+                    report << about << " site " << label
+                           << growth_text(grown->moves, guides, better, moved.cost, found.paths.cost) << endl;
                     if (better) {
-                        moves = grown->moves;
-                        paths = std::move(moved);
+                        found = FoundPaths{.paths = std::move(moved), .moves = grown->moves};
                     }
                 }
             } catch (const std::exception& error) {
                 // The paths of the unit as it stands are still good.
-                report << "[vg call] assembly unit " << unit.name << ": not looked at grown: "
-                       << reason_of(error) << endl;
+                report << about << ": not looked at grown: " << reason_of(error) << endl;
             }
-            report << overlap_lines(paths.unlinked, "[vg call] assembly unit " + unit.name);
+            return found;
+        };
+        const string about = "[vg call] assembly unit " + unit.name;
+        try {
+            const UnitigGraph& assembled = unit.assemblies.front().result.unitigs;
+            const TailGraphs graphs = unit.trimmed->of(assembled, [&]() {
+                return tails_left_off(assembled, align, unit.directory, how, options.hifi, about, report);
+            });
+            chosen = search(graphs.graph, about);
+            report << overlap_lines(paths.unlinked, about);
+            if (graphs.with_open) {
+                try {
+                    with_open = search(*graphs.with_open, about + " with its open joins");
+                } catch (const std::exception& error) {
+                    report << about << " with its open joins: " << reason_of(error) << endl;
+                }
+            }
         } catch (const std::exception& error) {
             report << "[vg call] assembly unit " << unit.name << ": " << reason_of(error) << endl;
             paths.declined = "not_aligned";
         }
+    }
+    if (with_pool) {
+        for (FoundPaths* found : {&chosen, with_open ? &*with_open : nullptr}) {
+            if (found == nullptr || found->paths.open_shared == 0) {
+                continue;
+            }
+            // Another unit could as well have a stretch of these alleles, so they do not say what
+            // is on one strand on both sides of it.
+            for (optional<ScaffoldedAllele>& allele : found->paths.alleles) {
+                if (allele) {
+                    allele->one_piece = false;
+                }
+            }
+        }
+    }
+    if (with_open
+        && better_with_open(parts, selected, members, windows, chosen, *with_open, run_tasks,
+                            "[vg call] assembly unit " + unit.name + " site " + label, report)) {
+        chosen = std::move(*with_open);
     }
     const bool taken = paths.declined.empty();
     if (taken) {
@@ -5177,7 +5224,7 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
         }
         if (by_graph) {
             return trace(parts, selected, unit, contigs, label, members, crossed, windows, counts,
-                         report);
+                         report, run_tasks);
         }
         return scaffolded(contigs, label, members, crossed, windows);
     };
@@ -5408,6 +5455,97 @@ void AssemblyProposer::finish(const Parts& parts, const vector<StagedSite*>& sit
     }
 }
 
+/// Return what the reads of `region` say of a pair of alleles, by their alignments to each.
+static PairFit fit_of(const vector<ReadRecord>& region, const array<shared_ptr<const RealignedReads>, 2>& reads,
+                      const PathJoins* joins = nullptr) {
+    unordered_set<string_view> by_record;
+    for (const ReadRecord& read : region) {
+        if (read.mapping_quality >= UNEXPLAINED_MAPQ) {
+            by_record.insert(read.name);
+        }
+    }
+    return pair_fit({reads[0].get(), reads[1].get()}, [](const string&) { return true; }, joins,
+                    [&](const string& name) { return by_record.contains(name); });
+}
+
+bool AssemblyProposer::better_with_open(const Parts& parts, const Selected& selected, const vector<size_t>& members,
+                                        const array<optional<Window>, 2>& windows, const FoundPaths& without,
+                                        const FoundPaths& with, const RealignRunner& run_tasks, const string& about,
+                                        ostream& report) const {
+    report << about << ": with the joins that reads leave open ";
+    auto pair_of = [](const FoundPaths& found) {
+        return found.paths.declined.empty() && found.paths.alleles[0] && found.paths.alleles[1];
+    };
+    if (!pair_of(with)) {
+        report << "it has no paths, so they are left" << endl;
+        return false;
+    }
+    if (!pair_of(without)) {
+        report << "it has paths, and none without them, so they are taken" << endl;
+        return true;
+    }
+    // Both pairs are put in the same stretch of the strands, as their bounds can have moved apart.
+    array<array<ScaffoldedAllele, 2>, 2> alleles;
+    bool same = true;
+    for (int way = 0; way < 2; ++way) {
+        const FoundPaths& found = way == 0 ? without : with;
+        array<optional<ScaffoldedAllele>, 2> restated = found.paths.alleles;
+        restate_fills(parts, windows, restated, found.moves);
+        for (int strand = 0; strand < 2; ++strand) {
+            alleles[way][strand] = std::move(*restated[strand]);
+        }
+    }
+    vector<RealignTarget> targets(4);
+    for (int strand = 0; strand < 2; ++strand) {
+        const Window& window = *windows[strand];
+        const string strand_bases = window.guide_before + called_bases(window.steps) + window.guide_after;
+        const ScaffoldedAllele &one = alleles[0][strand], &other = alleles[1][strand];
+        const size_t start = std::min(one.start, other.start), end = std::max(one.end, other.end);
+        const size_t from = start - std::min(start, window.before.size());
+        const size_t to = std::min(strand_bases.size(), end + window.after.size());
+        for (int way = 0; way < 2; ++way) {
+            const ScaffoldedAllele& allele = alleles[way][strand];
+            const string bases = strand_bases.substr(start, allele.start - start) + allele.bases
+                                 + strand_bases.substr(allele.end, end - allele.end);
+            targets[2 * way + strand] = RealignTarget{
+                .bases = strand_bases.substr(from, start - from) + bases + strand_bases.substr(end, to - end),
+                .site_from = start - from, .site_to = start - from + bases.size()};
+        }
+        same = same && targets[strand].bases == targets[2 + strand].bases;
+    }
+    if (same) {
+        report << "it has the same alleles" << endl;
+        return false;
+    }
+    vector<const StagedSite*> scored;
+    for (const size_t member : members) {
+        scored.push_back(selected.top_level[member]);
+    }
+    const vector<ReadRecord> region = region_of(parts, scored, windows);
+    std::ostringstream failed;
+    const vector<shared_ptr<RealignedReads>> reads = reads_on(std::move(targets), region, run_tasks, about, failed);
+    if (reads.size() != 4) {
+        report << "the reads could not be aligned to its alleles, so they are left" << endl << failed.str();
+        return false;
+    }
+    array<PairFit, 2> fits;
+    for (int way = 0; way < 2; ++way) {
+        fits[way] = fit_of(region, {reads[2 * way], reads[2 * way + 1]});
+        for (int strand = 0; strand < 2; ++strand) {
+            fits[way].unspanned += alleles[way][strand].fill_bases;
+        }
+    }
+    const PairChoice choice = choose_pair(fits[1], fits[0]);
+    auto text = [&](const PairFit& fit) {
+        return std::to_string(fit.unexplained) + " places that neither allele has, " + std::to_string(fit.unspanned)
+               + " bases that no read runs through or filled in, " + std::to_string(fit.placed)
+               + " reads placed and score " + std::to_string(fit.score);
+    };
+    report << "the reads have " << text(fits[1]) << ", and without them " << text(fits[0]) << ", so they are "
+           << (choice.other ? "taken" : "left") << ", by " << choice.by << endl;
+    return choice.other;
+}
+
 vector<AlleleProposal> AssemblyProposer::propose_strands(
         const Parts& parts, const string& unit_name, const string& label, size_t record_key,
         const vector<const StagedSite*>& scored, const handle_t& start, const handle_t& end,
@@ -5531,17 +5669,6 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
         const string about = "[vg call] assembly unit " + unit_name + " site " + label;
         realign(parts, both, region, proposals, counts, run_tasks, about, report);
         if (!proposals.empty()) {
-            unordered_set<string_view> by_record;
-            for (const ReadRecord& read : region) {
-                if (read.mapping_quality >= UNEXPLAINED_MAPQ) {
-                    by_record.insert(read.name);
-                }
-            }
-            auto fit_of = [&](const array<shared_ptr<const RealignedReads>, 2>& reads,
-                              const PathJoins* joins = nullptr) {
-                return pair_fit({reads[0].get(), reads[1].get()}, [](const string&) { return true; }, joins,
-                                [&](const string& name) { return by_record.contains(name); });
-            };
             // A strand with no proposal has its called allele.
             array<shared_ptr<const RealignedReads>, 2> by_paths;
             for (const AlleleProposal& proposal : proposals) {
@@ -5587,7 +5714,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                         }
                     }
                 }
-                PairFit fit = fit_of(by_paths, are_paths ? &joins : nullptr);
+                PairFit fit = fit_of(region, by_paths, are_paths ? &joins : nullptr);
                 for (const optional<ScaffoldedAllele>& allele : scaffolded) {
                     fit.unspanned += allele ? allele->fill_bases : 0;
                 }
@@ -5614,7 +5741,7 @@ vector<AlleleProposal> AssemblyProposer::propose_strands(
                     const vector<shared_ptr<RealignedReads>> reads = realigned_to(both, region, alleles,
                                                                                   run_tasks, about, report);
                     if (reads.size() == 2) {
-                        PairFit other = fit_of({reads[0], reads[1]});
+                        PairFit other = fit_of(region, {reads[0], reads[1]});
                         other.assembled = std::ranges::any_of(others, [](const optional<ScaffoldedAllele>& allele) {
                             return allele && allele->contig_bases > 0;
                         });
@@ -5677,15 +5804,27 @@ vector<shared_ptr<RealignedReads>> AssemblyProposer::realigned_to(
         const array<optional<Window>, 2>& windows, const vector<ReadRecord>& region,
         const vector<pair<int, string>>& alleles, const RealignRunner& run_tasks,
         const string& about, ostream& report) const {
-    vector<string> targets;
-    vector<shared_ptr<RealignedReads>> realigned;
+    vector<RealignTarget> targets;
     for (const auto& [strand, allele] : alleles) {
         const Window& window = *windows[strand];
+        targets.push_back({.bases = window.before + allele + window.after,
+                           .site_from = window.before.size() - window.start_bound,
+                           .site_to = window.before.size() + allele.size() + window.end_bound});
+    }
+    return reads_on(std::move(targets), region, run_tasks, about, report);
+}
+
+vector<shared_ptr<RealignedReads>> AssemblyProposer::reads_on(vector<RealignTarget> on, const vector<ReadRecord>& region,
+                                                              const RealignRunner& run_tasks, const string& about,
+                                                              ostream& report) const {
+    vector<string> targets;
+    vector<shared_ptr<RealignedReads>> realigned;
+    for (RealignTarget& target : on) {
         auto reads = make_shared<RealignedReads>();
-        reads->site_from = window.before.size() - window.start_bound;
-        reads->site_to = window.before.size() + allele.size() + window.end_bound;
-        targets.push_back(window.before + allele + window.after);
-        reads->length = targets.back().size();
+        reads->site_from = target.site_from;
+        reads->site_to = target.site_to;
+        reads->length = target.bases.size();
+        targets.push_back(std::move(target.bases));
         reads->by_fit = options.fit_quality;
         realigned.push_back(std::move(reads));
     }

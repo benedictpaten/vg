@@ -179,15 +179,15 @@ void add_windows(const Joined& joined, vector<string>& windows) {
 
 }
 
-bool TailOverlap::taken() const {
+bool TailOverlap::borne_out() const {
     return clear() && across[0] >= TAIL_READS && across[1] >= TAIL_READS
-           && (rivals.empty() ? reads.vouched()
-                              : std::ranges::all_of(rivals, [](const Rival& rival) { return rival.join >= TAIL_READS; }));
+           && std::ranges::all_of(rivals, [](const Rival& rival) { return rival.join >= TAIL_READS; });
 }
 
 WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, const PathAligner& align_reads,
                            const UnitPathOptions& options) {
-    WithoutTails found{.graph = graph};
+    WithoutTails found;
+    found.graph = graph;
     if (!options.joining_reads || graph.lone.size() != graph.unitigs.size()) {
         return found;
     }
@@ -546,12 +546,12 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
     if (ways.empty()) {
         return found;
     }
-    // Each unitig's own reads are at either end of an overlap of two copies of a repeat. Where no link is there
-    // to compare it with, reads have to go across all of it, as for two ends that have no tails.
+    // Each unitig's own reads are at either end of an overlap of two copies of a repeat, and fit the first better
+    // than a link's unitig does. Only reads across all of it say that the one goes on to the other.
     vector<EndOverlap> asked;
     vector<size_t> asked_of;
     for (size_t i = 0; i < candidates.size(); ++i) {
-        if (found.overlaps[i].clear() && found.overlaps[i].rivals.empty()) {
+        if (found.overlaps[i].clear()) {
             asked.push_back({candidates[i].from, candidates[i].to, candidates[i].bases});
             asked_of.push_back(i);
         }
@@ -640,26 +640,35 @@ WithoutTails without_tails(const UnitigGraph& graph, const PathAligner& align, c
     }
 
     // Only the tails that keep a join out are left off, each once, however many joins it keeps out.
-    set<size_t> trimmed;
-    for (size_t i = 0; i < candidates.size(); ++i) {
-        if (!found.overlaps[i].taken()) {
-            continue;
-        }
-        const auto& [x, y, bases, differences, others] = candidates[i];
-        const bool to_tail = tail[flip(y)] > 0;
-        found.graph.tail_joins.push_back(
-            {.link = {.from = graph.unitigs[x / 2].first, .from_reverse = x % 2 == 1,
-                      .to = graph.unitigs[y / 2].first, .to_reverse = y % 2 == 1, .overlap = bases},
-             .differences = differences, .to_tail = to_tail});
-        for (const size_t end : {x, flip(y)}) {
-            if (tail[end] == 0 || !trimmed.insert(end).second) {
+    auto joined_by_reads = [&](bool open_too) {
+        UnitigGraph joined = graph;
+        set<size_t> trimmed;
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            if (!found.overlaps[i].taken() && !(open_too && found.overlaps[i].open())) {
                 continue;
             }
-            string& left = found.graph.unitigs[end / 2].second;
-            found.graph.cut.resize(graph.unitigs.size());
-            found.graph.cut[end / 2][end % 2 == 0 ? 1 : 0] = tail[end];
-            left = end % 2 == 0 ? left.substr(0, left.size() - tail[end]) : left.substr(tail[end]);
+            const auto& [x, y, bases, differences, others] = candidates[i];
+            const bool to_tail = tail[flip(y)] > 0;
+            joined.tail_joins.push_back(
+                {.link = {.from = graph.unitigs[x / 2].first, .from_reverse = x % 2 == 1,
+                          .to = graph.unitigs[y / 2].first, .to_reverse = y % 2 == 1, .overlap = bases},
+                 .differences = differences, .to_tail = to_tail});
+            for (const size_t end : {x, flip(y)}) {
+                if (tail[end] == 0 || !trimmed.insert(end).second) {
+                    continue;
+                }
+                string& left = joined.unitigs[end / 2].second;
+                joined.cut.resize(graph.unitigs.size());
+                joined.cut[end / 2][end % 2 == 0 ? 1 : 0] = tail[end];
+                left = end % 2 == 0 ? left.substr(0, left.size() - tail[end]) : left.substr(tail[end]);
+            }
         }
+        return joined;
+    };
+    found.graph = joined_by_reads(false);
+    found.open = std::ranges::count_if(found.overlaps, &TailOverlap::open);
+    if (found.open > 0) {
+        found.with_open = joined_by_reads(true);
     }
     return found;
 }
@@ -673,7 +682,7 @@ string tail_lines(const WithoutTails& found, const string& about) {
           << ", that may overlap another without it " << found.near
           << ", with a tail " << found.tails << ", overlapping nothing without it " << found.alone
           << ", overlaps " << found.overlaps.size() << ", taken "
-          << std::ranges::count_if(found.overlaps, &TailOverlap::taken)
+          << std::ranges::count_if(found.overlaps, &TailOverlap::taken) << ", open " << found.open
           << (found.stopped.empty() ? "" : "; stopped: " + found.stopped) << endl;
     for (const TailOverlap& overlap : found.overlaps) {
         lines << about << ": tail overlap " << overlap.from << ' ' << overlap.to << ' ' << overlap.bases
@@ -684,12 +693,12 @@ string tail_lines(const WithoutTails& found, const string& about) {
         for (const TailOverlap::Rival& rival : overlap.rivals) {
             lines << ' ' << rival.from << ' ' << rival.to << ' ' << rival.bases << ": " << rival.join << ' ' << rival.link << ',';
         }
-        if (overlap.clear() && overlap.rivals.empty()) {
-            lines << " none, reads across all of it " << overlap.reads.across << ", by another way "
+        if (overlap.clear()) {
+            lines << (overlap.rivals.empty() ? " none," : "") << " reads across all of it " << overlap.reads.across << ", by another way "
                   << overlap.reads.other_after << " after and " << overlap.reads.other_before << " before"
                   << (overlap.reads.tested ? "" : ", untested");
         }
-        lines << ": " << (overlap.taken() ? "taken" : !overlap.clear() ? "left, ambiguous" : "left") << endl;
+        lines << ": " << (overlap.taken() ? "taken" : overlap.open() ? "open" : !overlap.clear() ? "left, ambiguous" : "left") << endl;
     }
     return lines.str();
 }
