@@ -108,6 +108,9 @@ public:
      */
     void set_contigs(vector<ReferenceContig> declared, bool only_with_records = false);
 
+    /// Add one meta-information line (e.g. ##vg_call_consensus_method=...), without its
+    /// newline, to the header right after ##fileformat.
+    void add_meta_line(string line);
     /// Add one ##INFO line, without its newline, to the header. The added INFO lines follow the
     /// nesting lines, in the order they were added.
     void add_info_line(string line);
@@ -221,6 +224,8 @@ private:
     /// large snarl that only the reference and its own gref copy span.
     vector<unordered_map<string, Region>> suppressed_ref_info;
 
+    /// Extra ## meta lines added to the header (e.g. ##vg_call_*).
+    vector<string> meta_lines;
     /// The ##INFO lines added to the header.
     vector<string> info_lines;
     /// The ##FORMAT lines added to the header.

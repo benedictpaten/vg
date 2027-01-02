@@ -75,10 +75,12 @@ COPY artifacts /vg/artifacts
 
 # Build all the object files for vg, but don't link.
 # Also pass the arch here
-RUN CXXFLAGS="$(if [ -z "${TARGETARCH}" ] || [ "${TARGETARCH}" = "amd64" ] ; then echo " -march=nehalem "; fi) -Wno-cast-user-defined" make -j $((THREADS < $(nproc) ? THREADS : $(nproc))) objs
+# amd64 Docker builds target Nehalem (no AVX2, enforced by objdump in the test stage), so
+# plegma (built for x86-64-v3/AVX2) is disabled on amd64 and enabled on arm64.
+RUN CXXFLAGS="$(if [ -z "${TARGETARCH}" ] || [ "${TARGETARCH}" = "amd64" ] ; then echo " -march=nehalem "; fi) -Wno-cast-user-defined" make -j $((THREADS < $(nproc) ? THREADS : $(nproc))) $(if [ "${TARGETARCH}" = "arm64" ] ; then echo "plegma=on"; else echo "plegma=off"; fi) objs
 
 # Do the final build and link, knowing the version. Trim down the resulting binary but make sure to include enough debug info for profiling.
-RUN CXXFLAGS="$(if [ -z "${TARGETARCH}" ] || [ "${TARGETARCH}" = "amd64" ] ; then echo " -march=nehalem "; fi) -Wno-cast-user-defined" make -j $((THREADS < $(nproc) ? THREADS : $(nproc))) static && strip -d bin/vg
+RUN CXXFLAGS="$(if [ -z "${TARGETARCH}" ] || [ "${TARGETARCH}" = "amd64" ] ; then echo " -march=nehalem "; fi) -Wno-cast-user-defined" make -j $((THREADS < $(nproc) ? THREADS : $(nproc))) $(if [ "${TARGETARCH}" = "arm64" ] ; then echo "plegma=on"; else echo "plegma=off"; fi) static && strip -d bin/vg
 
 # Ship the scripts
 COPY scripts /vg/scripts
@@ -88,6 +90,7 @@ ENV PATH /vg/bin:$PATH
 ############################################################################################
 FROM build AS test
 ARG THREADS=8
+ARG TARGETARCH
 
 RUN echo test > /stage.txt
 
@@ -104,11 +107,12 @@ COPY README.md /vg/
 
 # Run tests in the middle so the final container that gets tagged is the run container.
 # Tests may not actually be run by smart builders like buildkit.
-RUN /bin/bash -e -c "export OMP_NUM_THREADS=$((THREADS < $(nproc) ? THREADS : $(nproc))); make test"
+RUN /bin/bash -e -c "export OMP_NUM_THREADS=$((THREADS < $(nproc) ? THREADS : $(nproc))); make $(if [ \"${TARGETARCH}\" = \"arm64\" ] ; then echo plegma=on; else echo plegma=off; fi) test"
 
 
 ############################################################################################
 FROM base AS run
+LABEL org.vgteam.plegma="arm64-only (amd64 image targets nehalem without AVX2)"
 
 RUN echo run > /stage.txt
 

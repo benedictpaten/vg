@@ -325,47 +325,142 @@ else
 endif
 
 # Control variable for plegma, which `vg call --consensus-method plegma` builds a consensus with.
-# On Linux x86_64, `plegma` defaults to `on` and auto-fetches the prebuilt static release into
-# deps/plegma-prebuilt. Pass `make plegma=off` to disable it, or `PLEGMA_DIR=/path/to/plegma`
-# to link a local build (with capi/plegma.h and build/libplegma.a from plegma's
-# `pixi run build-static`).
-plegma ?= $(if $(filter Linux-x86_64,$(shell uname -s)-$(shell uname -m)),on,off)
-PLEGMA_VERSION ?= v0.5.0-vg1
-PLEGMA_TARBALL ?= plegma-0.5.0-vg1-linux-x86_64-v3.tar.gz
-PLEGMA_SHA256 ?= a46a5b81762ad95323185290bb01ba7f08e3f45ddf07ec796e1ea942aaea01da
-PLEGMA_URL ?= https://github.com/kokyriakidis/plegma/releases/download/$(PLEGMA_VERSION)/$(PLEGMA_TARBALL)
-PLEGMA_AUTO_FETCH := 0
-ifeq ($(plegma),on)
-    ifeq ($(strip $(PLEGMA_DIR)),)
-        PLEGMA_DIR := $(CWD)/deps/plegma-prebuilt
-        PLEGMA_AUTO_FETCH := 1
+# Values:
+#   auto (default): use PLEGMA_DIR if set; else fetch the versioned prebuilt archive for this
+#                   platform inside the $(PLEGMA_LIB) recipe if one is published (so make -n,
+#                   lint, and clean never touch the network; pass plegma=off offline without a
+#                   cached archive); else build without plegma and print a message.
+#   on:             same resolution cascade, but fail if plegma cannot be provided.
+#   off:            build without plegma.
+# To build from the deps/plegma submodule, run `pixi run build-static` inside deps/plegma and
+# then pass `PLEGMA_DIR=deps/plegma` to make.
+plegma ?= auto
+ifneq ($(filter auto on off,$(plegma)),$(plegma))
+    unused := $(error "Error: plegma must be auto, on, or off, not $(plegma)")
+endif
+PLEGMA_VERSION ?= v0.5.0-vg6
+PLEGMA_COMMIT ?= e9d9827ac8907b2933d3ff671d68f00ead5083f9
+PLEGMA_SUBMODULE_COMMIT := $(shell git ls-files -s deps/plegma 2>/dev/null | awk '{print $$2}')
+ifneq ($(PLEGMA_SUBMODULE_COMMIT),)
+    ifneq ($(PLEGMA_SUBMODULE_COMMIT),$(PLEGMA_COMMIT))
+        unused := $(error "Error: deps/plegma commit ($(PLEGMA_SUBMODULE_COMMIT)) disagrees with PLEGMA_COMMIT ($(PLEGMA_COMMIT)) for $(PLEGMA_VERSION)")
     endif
-    CXXFLAGS += -DVG_PLEGMA
+endif
+PLEGMA_PLATFORM := $(shell uname -s)-$(shell uname -m)
+PLEGMA_PREBUILT_DIR := $(CWD)/deps/plegma-prebuilt/$(PLEGMA_VERSION)
+PLEGMA_PREBUILT_NEEDS_AVX2 := 0
+ifeq ($(PLEGMA_PLATFORM),Linux-x86_64)
+    PLEGMA_TARBALL ?= plegma-0.5.0-vg6-linux-x86_64-v3.tar.gz
+    PLEGMA_SHA256 ?= c7f47040fc53cbb78e577e5dc4b5b0ebfa216d73cd08ab302b96fe6cb7698cf3
+    PLEGMA_PREBUILT_NEEDS_AVX2 := 1
+else ifeq ($(PLEGMA_PLATFORM),Linux-aarch64)
+    PLEGMA_TARBALL ?= plegma-0.5.0-vg6-linux-aarch64.tar.gz
+    PLEGMA_SHA256 ?= 533a6257e0bb0cd81a35c17ff3c95ef10b52b78a83e04563abb3e8f6ae5fbc25
+else ifeq ($(PLEGMA_PLATFORM),Darwin-arm64)
+    PLEGMA_TARBALL ?= plegma-0.5.0-vg6-darwin-arm64.tar.gz
+    PLEGMA_SHA256 ?= 27f0ee1925474184dc301c9cc9719f3a768064153c30b7a0f9f184c6af7cfc3a
+endif
+PLEGMA_URL ?= https://github.com/kokyriakidis/plegma/releases/download/$(PLEGMA_VERSION)/$(PLEGMA_TARBALL)
+PLEGMA_MODE := none
+PLEGMA_NEEDS_AVX2 := 0
+PLEGMA_NEEDS_AVX512 := 0
+PLEGMA_ISA_FLAGS :=
+ifneq ($(plegma),off)
+    ifneq ($(strip $(PLEGMA_DIR)),)
+        PLEGMA_MODE := local
+        ifeq ($(shell uname -m),x86_64)
+            # Prefer build/libplegma.target recorded by build_static.sh so native AVX2/AVX-512
+            # local builds are guarded without requiring PLEGMA_TARGET_CPU to be repeated here.
+            PLEGMA_RECORDED_TARGET := $(strip $(shell cat "$(PLEGMA_DIR)/build/libplegma.target" 2>/dev/null))
+            PLEGMA_EFF_TARGET := $(if $(PLEGMA_RECORDED_TARGET),$(PLEGMA_RECORDED_TARGET),$(PLEGMA_TARGET_CPU))
+            ifeq ($(PLEGMA_EFF_TARGET),native)
+                # Guard native builds with the build host's SIMD features to avoid SIGILL on older CPUs.
+                PLEGMA_HOST_FEATURES := $(shell grep -m1 '^flags' /proc/cpuinfo 2>/dev/null || sysctl -n machdep.cpu.leaf7_features 2>/dev/null)
+                ifneq ($(shell printf '%s\n' "$(PLEGMA_HOST_FEATURES)" | grep -iqw 'avx2' && echo yes),)
+                    PLEGMA_NEEDS_AVX2 := 1
+                endif
+                ifneq ($(shell printf '%s\n' "$(PLEGMA_HOST_FEATURES)" | grep -iqw 'avx512f' && echo yes),)
+                    PLEGMA_NEEDS_AVX512 := 1
+                endif
+            else
+                ifneq ($(PLEGMA_EFF_TARGET),x86-64-v2)
+                    PLEGMA_NEEDS_AVX2 := 1
+                endif
+                ifeq ($(PLEGMA_EFF_TARGET),x86-64-v4)
+                    PLEGMA_NEEDS_AVX512 := 1
+                endif
+            endif
+        endif
+    else ifneq ($(strip $(PLEGMA_TARBALL)),)
+        PLEGMA_DIR := $(PLEGMA_PREBUILT_DIR)
+        PLEGMA_MODE := fetch
+        PLEGMA_NEEDS_AVX2 := $(PLEGMA_PREBUILT_NEEDS_AVX2)
+    else ifeq ($(plegma),on)
+        unused := $(error "Error: no prebuilt plegma archive for $(PLEGMA_PLATFORM); pass PLEGMA_DIR=/path/to/plegma or build with plegma=off")
+    else
+        $(info Building without plegma: no PLEGMA_DIR and no prebuilt archive for $(PLEGMA_PLATFORM))
+    endif
+endif
+PLEGMA_LIB :=
+ifneq ($(PLEGMA_MODE),none)
+    PLEGMA_ISA_FLAGS := -DVG_PLEGMA
+    ifeq ($(PLEGMA_NEEDS_AVX2),1)
+        PLEGMA_ISA_FLAGS += -DVG_PLEGMA_NEEDS_AVX2
+    endif
+    ifeq ($(PLEGMA_NEEDS_AVX512),1)
+        PLEGMA_ISA_FLAGS += -DVG_PLEGMA_NEEDS_AVX512
+    endif
+    CXXFLAGS += $(PLEGMA_ISA_FLAGS)
     INCLUDE_FLAGS += -I$(PLEGMA_DIR)/capi
-    LD_STATIC_LIB_DEPS += $(PLEGMA_DIR)/build/libplegma.a
-    $(ARTIFACTS_OBJ_DIR)/plegma_consensus.o $(ARTIFACTS_SHARED_OBJ_DIR)/plegma_consensus.o: | $(PLEGMA_DIR)/capi/plegma.h
-ifeq ($(PLEGMA_AUTO_FETCH),1)
-# One recipe makes both files, so the header depends on the library, whose recipe runs once. A
-# download, checksum or unpacking that fails stops it, and leaves neither file.
-$(PLEGMA_DIR)/capi/plegma.h: $(PLEGMA_DIR)/build/libplegma.a ;
-$(PLEGMA_DIR)/build/libplegma.a:
-	@if [ "$$(uname -s)" != "Linux" ] || [ "$$(uname -m)" != "x86_64" ]; then \
-		echo "Error: prebuilt plegma is Linux x86_64 only; pass PLEGMA_DIR=/path/to/plegma" >&2; \
+    PLEGMA_LIB := $(PLEGMA_DIR)/build/libplegma.a
+    LD_STATIC_LIB_DEPS += $(PLEGMA_LIB)
+    ifeq ($(PLEGMA_MODE),fetch)
+        PLEGMA_FETCH_MARKER := $(PLEGMA_DIR)/.plegma_fetch.sha256
+        PLEGMA_HAVE_CURRENT := $(shell [ -f "$(PLEGMA_LIB)" ] && [ -f "$(PLEGMA_DIR)/capi/plegma.h" ] && [ -f "$(PLEGMA_FETCH_MARKER)" ] && [ "$$(cat "$(PLEGMA_FETCH_MARKER)")" = "$(PLEGMA_SHA256)" ] && echo yes)
+        # Fetch in a recipe rather than at parse time so `make -n`, `make lint`, and `make clean`
+        # never touch the network. Stage in a temp dir so a failed re-download preserves an existing lib.
+        .PHONY: plegma-fetch
+        plegma-fetch:
+        ifneq ($(PLEGMA_HAVE_CURRENT),yes)
+$(PLEGMA_LIB): plegma-fetch
+        endif
+$(PLEGMA_LIB):
+	@if [ -f "$(PLEGMA_LIB)" ] && [ -f "$(PLEGMA_DIR)/capi/plegma.h" ] && [ -f "$(PLEGMA_FETCH_MARKER)" ] && [ "$$(cat "$(PLEGMA_FETCH_MARKER)")" = "$(PLEGMA_SHA256)" ]; then \
+		exit 0; \
+	fi; \
+	mkdir -p "$(PLEGMA_DIR)"; \
+	tmpd="$$(mktemp -d "$(PLEGMA_DIR)/.fetch.XXXXXX")"; \
+	trap 'rm -rf "$$tmpd"' EXIT; \
+	tmp="$$tmpd/$(PLEGMA_TARBALL)"; \
+	if command -v sha256sum >/dev/null 2>&1; then verify="sha256sum -c -"; else verify="shasum -a 256 -c -"; fi; \
+	echo "Fetching plegma $(PLEGMA_VERSION) from $(PLEGMA_URL)..."; \
+	if ! (curl -fsSL --connect-timeout 15 --max-time 120 -o "$$tmp" "$(PLEGMA_URL)" && echo "$(PLEGMA_SHA256)  $$tmp" | $$verify >/dev/null && mkdir -p "$$tmpd/unpack" && tar -xzf "$$tmp" -C "$$tmpd/unpack" && [ -f "$$tmpd/unpack/build/libplegma.a" ] && [ -f "$$tmpd/unpack/capi/plegma.h" ]); then \
+		echo "Error: could not fetch, verify, or unpack $(PLEGMA_URL) (pass plegma=off or PLEGMA_DIR=/path/to/plegma)" >&2; \
 		exit 1; \
-	fi
-	@mkdir -p $(PLEGMA_DIR)
-	@tmp="$(PLEGMA_DIR)/$(PLEGMA_TARBALL)"; \
-		echo "Fetching $(PLEGMA_URL)"; \
-		{ curl -fsSL -o "$$tmp" "$(PLEGMA_URL)" && \
-		echo "$(PLEGMA_SHA256)  $$tmp" | sha256sum -c - && \
-		tar -xzf "$$tmp" -C $(PLEGMA_DIR) && \
-		rm -f "$$tmp" && \
-		touch $(PLEGMA_DIR)/build/libplegma.a $(PLEGMA_DIR)/capi/plegma.h; } || { \
-			echo "Error: could not fetch, check or unpack $(PLEGMA_URL)" >&2; \
-			rm -f "$$tmp" $(PLEGMA_DIR)/build/libplegma.a $(PLEGMA_DIR)/capi/plegma.h; \
-			exit 1; }
+	fi; \
+	mkdir -p "$(PLEGMA_DIR)/build" "$(PLEGMA_DIR)/capi"; \
+	cp -f "$$tmpd/unpack/LICENSE" "$(PLEGMA_DIR)/LICENSE" 2>/dev/null || true; \
+	mv -f "$$tmpd/unpack/capi/plegma.h" "$(PLEGMA_DIR)/capi/plegma.h"; \
+	[ ! -f "$$tmpd/unpack/capi/plegma.hpp" ] || mv -f "$$tmpd/unpack/capi/plegma.hpp" "$(PLEGMA_DIR)/capi/plegma.hpp"; \
+	mv -f "$$tmpd/unpack/build/libplegma.a" "$(PLEGMA_LIB)"; \
+		[ ! -f "$$tmpd/unpack/build/libplegma.target" ] || mv -f "$$tmpd/unpack/build/libplegma.target" "$(PLEGMA_DIR)/build/libplegma.target"; \
+	printf "%s" "$(PLEGMA_SHA256)" > "$$tmpd/marker"; \
+	mv -f "$$tmpd/marker" "$(PLEGMA_FETCH_MARKER)"; \
+	touch "$(PLEGMA_LIB)" "$(PLEGMA_DIR)/capi/plegma.h"
+$(PLEGMA_DIR)/capi/plegma.h: $(PLEGMA_LIB)
+	@test -f "$@"
+    endif
+    $(ARTIFACTS_OBJ_DIR)/plegma_consensus.o $(ARTIFACTS_SHARED_OBJ_DIR)/plegma_consensus.o: | $(PLEGMA_DIR)/capi/plegma.h
 endif
-endif
+# Stamp file tracking plegma mode, path, version, and ISA flags so toggling plegma=on/off or
+# bumping PLEGMA_VERSION automatically recompiles affected objects and relinks the binary.
+PLEGMA_CONFIG_STAMP := $(OBJ_DIR)/.plegma_config.stamp
+PLEGMA_CONFIG_STR := $(PLEGMA_MODE)|$(PLEGMA_DIR)|$(PLEGMA_VERSION)|$(PLEGMA_SHA256)|$(PLEGMA_URL)|$(PLEGMA_ISA_FLAGS)
+$(shell mkdir -p "$(OBJ_DIR)"; \
+    if [ ! -f "$(PLEGMA_CONFIG_STAMP)" ] || [ "$$(cat "$(PLEGMA_CONFIG_STAMP)")" != "$(PLEGMA_CONFIG_STR)" ]; then \
+        printf "%s" "$(PLEGMA_CONFIG_STR)" > "$(PLEGMA_CONFIG_STAMP)"; \
+    fi)
+$(ARTIFACTS_OBJ_DIR)/plegma_consensus.o $(ARTIFACTS_SHARED_OBJ_DIR)/plegma_consensus.o $(SUBCOMMAND_OBJ_DIR)/call_options.o $(SUBCOMMAND_OBJ_DIR)/call_read_likelihood.o $(ARTIFACTS_UNITTEST_OBJ_DIR)/read_consensus.o: $(PLEGMA_CONFIG_STAMP)
 
 # Control variable for mimalloc allocator
 # On the command line, you can `make mimalloc=on` if you want mimalloc.
@@ -660,7 +755,7 @@ $(LIB_DIR)/libvg.a: $(LIBVG_DEPS)
 	rm -f $@
 	ar rs $@ $(OBJ) $(ARTIFACTS_OBJ) $(ALGORITHMS_OBJ) $(IO_OBJ) $(DEP_OBJ)
 	
-$(LIB_DIR)/libvg.$(SHARED_SUFFIX): $(LIBVG_SHARED_DEPS)
+$(LIB_DIR)/libvg.$(SHARED_SUFFIX): $(LIBVG_SHARED_DEPS) $(PLEGMA_LIB) $(PLEGMA_CONFIG_STAMP)
 	rm -f $@
 	$(CXX) -shared -o $@ $(SHARED_OBJ) $(ARTIFACTS_SHARED_OBJ) $(ALGORITHMS_SHARED_OBJ) $(IO_SHARED_OBJ) $(DEP_SHARED_OBJ) $(LD_LIB_DIR_FLAGS) $(LDFLAGS) $(LD_LIB_FLAGS) $(LD_STATIC_LIB_FLAGS) $(LD_STATIC_LIB_DEPS) 
 
@@ -671,12 +766,12 @@ $(ARTIFACTS_UNITTEST_EXE): $(ARTIFACTS_UNITTEST_BIN_DIR)/%: $(ARTIFACTS_UNITTEST
 	$(CXX) $(INCLUDE_FLAGS) $(CXXFLAGS) -o $@ $< $(UNITTEST_SUPPORT_OBJ) $(CONFIG_OBJ) $(LIB_DIR)/libvg.$(SHARED_SUFFIX) $(LD_LIB_DIR_FLAGS) $(LDFLAGS) $(LD_LIB_FLAGS) $(LD_STATIC_LIB_FLAGS) $(LD_STATIC_LIB_DEPS) $(LD_EXE_LIB_FLAGS)
 
 # For a normal dynamic build we remove the static build marker
-$(BIN_DIR)/$(EXE): $(LIB_DIR)/libvg.a $(EXE_DEPS)
+$(BIN_DIR)/$(EXE): $(LIB_DIR)/libvg.a $(EXE_DEPS) $(PLEGMA_LIB) $(PLEGMA_CONFIG_STAMP)
 	-rm -f $(LIB_DIR)/vg_is_static
 	$(CXX) $(INCLUDE_FLAGS) $(CXXFLAGS) -o $(BIN_DIR)/$(EXE) $(PRE_LINK_DEPS) $(OBJ_DIR)/main.o $(UNITTEST_OBJ) $(ARTIFACTS_UNITTEST_OBJ) $(UNITTEST_SUPPORT_OBJ_COMMON) $(SUBCOMMAND_OBJ) $(CONFIG_OBJ) $(LD_LIB_DIR_FLAGS) $(LDFLAGS) $(LIB_DIR)/libvg.a $(LD_LIB_FLAGS) $(START_STATIC) $(LD_STATIC_LIB_FLAGS) $(END_STATIC) $(LD_STATIC_LIB_DEPS) $(LD_EXE_LIB_FLAGS)
 # We keep a file that we touch on the last static build.
 # If the vg linkables are newer than the last static build, we do a build
-$(LIB_DIR)/vg_is_static: $(LIB_DIR)/libvg.a $(EXE_DEPS)
+$(LIB_DIR)/vg_is_static: $(LIB_DIR)/libvg.a $(EXE_DEPS) $(PLEGMA_LIB) $(PLEGMA_CONFIG_STAMP)
 	$(CXX) $(INCLUDE_FLAGS) $(CXXFLAGS) -o $(BIN_DIR)/$(EXE) $(PRE_LINK_DEPS) $(OBJ_DIR)/main.o $(UNITTEST_OBJ) $(ARTIFACTS_UNITTEST_OBJ) $(UNITTEST_SUPPORT_OBJ_COMMON) $(SUBCOMMAND_OBJ) $(CONFIG_OBJ) $(LD_LIB_DIR_FLAGS) $(LDFLAGS) $(STATIC_FLAGS) $(LIB_DIR)/libvg.a $(LD_LIB_FLAGS) $(LD_STATIC_LIB_FLAGS) $(LD_STATIC_LIB_DEPS) $(LD_EXE_LIB_FLAGS)
 	-touch $(LIB_DIR)/vg_is_static
 
@@ -758,7 +853,7 @@ else
 	ln -s `which shuf` $(BIN_DIR)/shuf
 endif
 
-test/build_graph: test/build_graph.o $(LIB_DIR)/libvg.a
+test/build_graph: test/build_graph.o $(LIB_DIR)/libvg.a $(PLEGMA_LIB) $(PLEGMA_CONFIG_STAMP)
 	$(CXX) $(INCLUDE_FLAGS) $(CXXFLAGS) -o test/build_graph $(PRE_LINK_DEPS) test/build_graph.o $(LD_LIB_DIR_FLAGS) $(LDFLAGS) $(LIB_DIR)/libvg.a $(LD_LIB_FLAGS) $(START_STATIC) $(LD_STATIC_LIB_FLAGS) $(END_STATIC) $(LD_STATIC_LIB_DEPS) $(LD_EXE_LIB_FLAGS)
 	# UCSC's HX Antimalware endpoint security thinks test/build_graph is Atomic
 	# macOS Stealer if the debug symbols are in it. It probably isn't. But we

@@ -26,16 +26,30 @@ constexpr int32_t PLEGMA_READ_STRAND_FORWARD = 0;
 constexpr int32_t PLEGMA_READ_STRAND_REVERSE = 1;
 constexpr int32_t PLEGMA_READ_STRAND_UNKNOWN = 2;
 
-/// Return whether this vg was built with plegma.
+/// Return whether this vg was built with plegma and this CPU supports its target ISA.
 bool have_plegma();
 
+/// Return a human-readable reason why `have_plegma()` is false, or empty string if available.
+const char* plegma_unavailable_reason();
+
+/// Return the plegma version string linked into this binary, or empty string if unavailable.
+const char* plegma_library_version();
+
 /**
- * Load a shasta2-format CSV homopolymer error model for plegma.
+ * Load a shasta2-format CSV homopolymer error model for plegma from a file path.
  *
- * @return A shared immutable model, or null if this vg was built without plegma or loading fails.
+ * @return A shared immutable model, or null if plegma is unavailable or loading fails.
  *         On failure, `error_out` receives the error message.
  */
 shared_ptr<const PlegmaModel> load_plegma_model(const string& path, string& error_out);
+
+/**
+ * Parse a shasta2-format CSV homopolymer error model for plegma from an in-memory buffer.
+ *
+ * @return A shared immutable model, or null if plegma is unavailable or parsing fails.
+ *         On failure, `error_out` receives the error message.
+ */
+shared_ptr<const PlegmaModel> parse_plegma_model(const string& text, string& error_out);
 
 /**
  * Return the consensus of `reads`, which all span one window from end to end in one orientation.
