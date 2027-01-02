@@ -75,6 +75,10 @@ public:
     /// The rule is `LinkageModel::site_freq_prior`, over the site's candidate alleles.
     double freq_prior(const CandidateAlleles& candidates) const;
 
+    /// Return whether every candidate allele has the same length and all differ at exactly one
+    /// base position (catches padded and unpadded SNVs, excludes MNPs and indels).
+    bool is_snv_site(const CandidateAlleles& candidates) const;
+
     /// Return the genotype the linkage model chose for a staged site, or else its direct-pass
     /// genotype.
     vector<int> chosen_genotype(const StagedSite& site) const;

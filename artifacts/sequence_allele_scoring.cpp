@@ -116,18 +116,22 @@ static StringAlignerParams sequence_aligner(const EditAlignmentScorer& scorer) {
 }
 
 GraphAlignedAlleleLikelihoodCalculator::SequenceAlleles::SequenceAlleles(
-    const HandleGraph& graph, const MaterializedSite& site) {
+    const HandleGraph& graph, const MaterializedSite& site, bool align_panel_indels) {
     const CandidateAlleles& alleles = site.alleles;
     bool found = false;
     for (size_t a = 0; a < alleles.walks.size(); ++a) {
         found = found || !alleles.spelled_by_walk(a);
     }
-    if (!found || site.bounds_inside_nodes(graph)) {
+    const bool panel_candidate = !found && align_panel_indels
+                                 && alleles.walks.size() >= 2 && alleles.walks.size() <= 16;
+    if ((!found && !panel_candidate) || site.bounds_inside_nodes(graph)) {
         return;
     }
     has_sequence = found;
-    for (size_t a = 0; a < alleles.walks.size(); ++a) {
-        is_sequence.push_back(!alleles.spelled_by_walk(a));
+    if (found) {
+        for (size_t a = 0; a < alleles.walks.size(); ++a) {
+            is_sequence.push_back(!alleles.spelled_by_walk(a));
+        }
     }
     set(graph, site);
     if (start == end) {
@@ -135,6 +139,8 @@ GraphAlignedAlleleLikelihoodCalculator::SequenceAlleles::SequenceAlleles(
     }
     const size_t before = graph.get_length(site.start);
     const size_t after = graph.get_length(site.end);
+    size_t min_len = numeric_limits<size_t>::max();
+    size_t max_len = 0;
     for (size_t a = 0; a < alleles.walks.size(); ++a) {
         const Traversal& walk = alleles.walks[a];
         const string spelled = alleles.sequence(graph, a);
@@ -143,7 +149,17 @@ GraphAlignedAlleleLikelihoodCalculator::SequenceAlleles::SequenceAlleles(
             interiors.clear();
             return;
         }
-        interiors.push_back(spelled.substr(before, spelled.size() - before - after));
+        string inner = spelled.substr(before, spelled.size() - before - after);
+        for (char& b : inner) {
+            b = (char)toupper((unsigned char)b);
+        }
+        min_len = std::min(min_len, inner.size());
+        max_len = std::max(max_len, inner.size());
+        interiors.push_back(std::move(inner));
+    }
+    if (panel_candidate && (min_len == max_len || max_len > 1500)) {
+        interiors.clear();
+        return;
     }
     aligned = true;
 }
@@ -169,6 +185,9 @@ bool GraphAlignedAlleleLikelihoodCalculator::SnarlBounds::spanned_by(
 
 void GraphAlignedAlleleLikelihoodCalculator::SequenceAlleles::fill_unaligned(
     vector<double>& row) const {
+    if (!has_sequence) {
+        return;
+    }
     double fill = -numeric_limits<double>::infinity();
     if (aligned) {
         for (size_t a = 0; a < row.size(); ++a) {
@@ -187,7 +206,7 @@ void GraphAlignedAlleleLikelihoodCalculator::SequenceAlleles::fill_unaligned(
 optional<GraphAlignedAlleleLikelihoodCalculator::SpannedBases>
 GraphAlignedAlleleLikelihoodCalculator::spanned_bases(
     const Alignment& aln, const vector<ReadStep>& read_steps,
-    const EditAlignmentScorer& read_scorer) const {
+    const EditAlignmentScorer& read_scorer, int read_strand) const {
     const ReadStep& first = read_steps.front();
     const ReadStep& last = read_steps.back();
     double nats = 0.0;
@@ -208,7 +227,7 @@ GraphAlignedAlleleLikelihoodCalculator::spanned_bases(
         return std::nullopt;
     }
     SpannedBases spanned{aln.sequence().substr(from, to - from),
-                         read_scorer.get_log_base() * (double)score + nats};
+                         read_scorer.get_log_base() * (double)score + nats, read_strand};
     for (char& b : spanned.bases) {
         b = (char)toupper(b);
     }
@@ -232,10 +251,14 @@ bool GraphAlignedAlleleLikelihoodCalculator::score_spanned(const SpannedBases& s
     vector<double> aligned(row.size());
     double best = -numeric_limits<double>::infinity();
     for (const size_t a : order) {
+        const bool use_hp = params.hp_model != nullptr;
         const optional<double> interior = sequence_nats(
             spanned.bases, sequences.interiors[a],
             std::isfinite(best) ? optional<double>(best - SEQUENCE_ALLELE_MARGIN - spanned.boundary)
-                                : std::nullopt);
+                                : std::nullopt,
+            use_hp ? &sequences.before_flank : nullptr,
+            use_hp ? &sequences.after_flank : nullptr,
+            spanned.read_strand);
         if (!interior) {
             return false;
         }
@@ -247,20 +270,35 @@ bool GraphAlignedAlleleLikelihoodCalculator::score_spanned(const SpannedBases& s
 }
 
 optional<double> GraphAlignedAlleleLikelihoodCalculator::sequence_nats(
-    const string& bases, const string& sequence, optional<double> at_least) const {
+    const string& bases, const string& sequence, optional<double> at_least,
+    const string* before_flank, const string* after_flank, int read_strand) const {
+    const bool use_hp = (params.hp_model != nullptr && before_flank != nullptr
+                         && after_flank != nullptr);
     StringAlignerParams aligner = sequence_aligner(plain_scorer);
+    if (bases == sequence) {
+        double nats =
+            plain_scorer.get_log_base() * (double)plain_scorer.match * (double)bases.size();
+        if (use_hp) {
+            nats += hp_alignment_nats_delta(sequence, bases, {}, *before_flank, *after_flank,
+                                            read_strand, *params.hp_model,
+                                            plain_scorer.get_log_base(), plain_scorer.match,
+                                            aligner, params.insertion_gap_nats);
+        }
+        return nats;
+    }
     // Each unit of cost takes this much from the score at least: an insertion gap gives back
     // `insertion_gap_nats`, and costs what a gap of one base does or more.
+    const size_t apart = bases.size() > sequence.size() ? bases.size() - sequence.size()
+                                                        : sequence.size() - bases.size();
+    const bool relax_prune = use_hp && apart <= 50;
     const double per_cost = 0.5 * plain_scorer.get_log_base()
                             - std::max(params.insertion_gap_nats, 0.0)
                                   / (double)aligner.gap_cost(1);
-    if (at_least && per_cost > 0.0) {
+    if (at_least && per_cost > 0.0 && !relax_prune) {
         const double matched = 0.5 * plain_scorer.get_log_base() * (double)plain_scorer.match
                                * (double)(sequence.size() + bases.size());
         aligner.max_cost = (int64_t)std::ceil(std::max(matched - *at_least, 0.0) / per_cost);
         // Every alignment has a gap of the bases one of the two has more than the other.
-        const size_t apart = bases.size() > sequence.size() ? bases.size() - sequence.size()
-                                                            : sequence.size() - bases.size();
         if (aligner.gap_cost(apart) > aligner.max_cost) {
             return -numeric_limits<double>::infinity();
         }
@@ -281,7 +319,15 @@ optional<double> GraphAlignedAlleleLikelihoodCalculator::sequence_nats(
     const double interior = 0.5 * ((double)plain_scorer.match
                                        * (double)(sequence.size() + bases.size())
                                    - (double)cost);
-    return plain_scorer.get_log_base() * interior + params.insertion_gap_nats * (double)gaps;
+    double nats =
+        plain_scorer.get_log_base() * interior + params.insertion_gap_nats * (double)gaps;
+    if (use_hp) {
+        nats += hp_alignment_nats_delta(sequence, bases, alignment->runs, *before_flank,
+                                        *after_flank, read_strand, *params.hp_model,
+                                        plain_scorer.get_log_base(), plain_scorer.match, aligner,
+                                        params.insertion_gap_nats);
+    }
+    return nats;
 }
 
 }

@@ -62,15 +62,16 @@ struct ReadConsensusOptions {
                            : std::numeric_limits<size_t>::max();
     }
 
-    /// Return the fewest reads that can gain `min_gain` nats, where one read's say is `clamp`.
+    /// Return the fewest reads that can build a consensus and gain `min_gain` nats, where one
+    /// read's say is `clamp`.
     size_t reads_needed(double clamp) const {
-        return reads_needed_for(min_gain, clamp);
+        return std::max(consensus.min_reads, reads_needed_for(min_gain, clamp));
     }
 
-    /// Return the fewest reads that can gain `effective_run_min_gain()` nats, where one read's
-    /// say is `clamp`.
+    /// Return the fewest reads that can build a consensus and gain `effective_run_min_gain()`
+    /// nats, where one read's say is `clamp`.
     size_t run_reads_needed(double clamp) const {
-        return reads_needed_for(effective_run_min_gain(), clamp);
+        return std::max(consensus.min_reads, reads_needed_for(effective_run_min_gain(), clamp));
     }
 
     /// The most bases that lie between two neighbouring sites of a run, in their bound nodes

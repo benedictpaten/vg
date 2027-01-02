@@ -12,7 +12,7 @@ PATH=../bin:$PATH # for vg
 
 # Never index a FORMAT sub-field by position; find it by name in column 9 first.
 
-plan tests 400
+plan tests 414
 
 ## Read-level genotyping (--read-likelihood)
 # Uses the same HGSVC fixture: the GAM is already present, so no new test data.
@@ -535,8 +535,12 @@ rm -f rl_ra.vcf
 # Only an explicit --optimal-pairing selects optimal pairing. Both pairings are tested in
 # artifacts/unittest/allele_likelihood_scoring.cpp, since this fixture cannot tell them apart. Here we
 # check that the --preset help, which lists every setting a preset applies, does not list it.
-is $(vg call --help 2>&1 | grep -A4 -- "--preset NAME" | grep -c -- "--hp-prior 20") "1" \
+is $(vg call --help 2>&1 | grep -A5 -- "--preset NAME" | grep -c -- "--hp-prior 8") "1" \
    "the --preset help lists the settings a preset applies"
+is $(vg call --help 2>&1 | grep -A5 -- "--preset NAME" | tr -s ' \n' ' ' | grep -c -- "--hp-prior-run 15") "1" \
+   "the --preset help lists --hp-prior-run 15 under ont with --hp-model"
+is $(vg call --help 2>&1 | grep -A6 -- "--preset NAME" | tr -s ' \n' ' ' | grep -c -- "--hp-model ont") "1" \
+   "the --preset help lists --hp-model ont under ont"
 is $(vg call --help 2>&1 | grep -A4 -- "--preset NAME" | grep -c -- "--optimal-pairing") "0" \
    "and --optimal-pairing is not among them"
 
@@ -1657,8 +1661,8 @@ vg call x.gbz --read-likelihood --gam sim.gam --preset ont --read-consensus -t 1
     | grep -v "^#" > rl_rc_long.vcf
 diff rl_rc_pre.vcf rl_rc_long.vcf > /dev/null
 is "$?" "0" "--preset ont calls what --preset ont --read-consensus calls"
-is $(vg call --help 2>&1 | grep -A12 -- "--preset NAME" | tr -s ' \n' ' ' \
-     | grep -c -- "ont: --read-phasing --regenotype --gap-open 1 --gap-extend 1 --mismap-min 0.05 --read-min-mapq 5 --insertion-nats 0.9 --hp-prior 20 --off-panel-indels 7,0.25,5 --read-consensus hifi:") "1" \
+is $(vg call --help 2>&1 | grep -A14 -- "--preset NAME" | tr -s ' \n' ' ' \
+     | grep -c -- "ont: --read-phasing --regenotype --gap-open 1 --gap-extend 1 --mismap-min 0.05 --read-min-mapq 5 --insertion-nats 0 --hp-prior 8 --hp-prior-run 15 --linkage-snv-min-gqn -0.5 --align-panel-indels --off-panel-indels 7,0.25,5 --hp-model ont --read-consensus hifi:") "1" \
    "the --preset help lists the ont settings"
 rm -f rl_rc_nph.err rl_rc_pre.vcf rl_rc_long.vcf
 
@@ -1675,7 +1679,7 @@ vg call x.gbz --read-likelihood --phased --gam sim.gam --read-phasing --regenoty
     | grep -v "^#" > rl_hifi_long.vcf
 diff rl_hifi_pre.vcf rl_hifi_long.vcf > /dev/null
 is "$?" "0" "--preset hifi calls what its settings call when given one by one"
-is $(vg call --help 2>&1 | grep -A12 -- "--preset NAME" | tr -s ' \n' ' ' \
+is $(vg call --help 2>&1 | grep -A14 -- "--preset NAME" | tr -s ' \n' ' ' \
      | grep -c -- "hifi: --read-phasing --regenotype --gap-open 1 --gap-extend 1 --mismap-min 0.05 --read-min-mapq 5 --insertion-nats -1.8 --hp-prior 0 --linkage-weight 1 --off-panel-indels 7,0.25,5") "1" \
    "the --preset help lists the hifi settings"
 rm -f rl_hifi_pre.err rl_hifi_pre.vcf rl_hifi_long.vcf
@@ -2631,17 +2635,17 @@ vg call rcn.gbz --read-likelihood --gam rcn.gam -t 1 -s samp --phased --read-con
 is "$(grep -c -- '--consensus-method must be vote or plegma' rcn.refuse.txt)" "1" \
    "--consensus-method is refused with a name it does not know"
 RCN_DEF_METHOD=vote
-if ! vg call rcn.gbz --read-likelihood --gam rcn.gam -t 1 -s samp --phased --read-consensus --consensus-method plegma --consensus-hp-model nonexistent.csv 2>&1 >/dev/null | grep -qE 'built with plegma|without plegma'; then
+if ! vg call rcn.gbz --read-likelihood --gam rcn.gam -t 1 -s samp --phased --read-consensus --consensus-method plegma --hp-model nonexistent.csv 2>&1 >/dev/null | grep -qE 'built with plegma|without plegma'; then
     RCN_DEF_METHOD=plegma
 fi
 is "$($RCN_CALL --read-consensus --consensus-method "$RCN_DEF_METHOD" 2>/dev/null | grep -v '^#' | md5sum)" "$($RCN_CALL --read-consensus 2>/dev/null | grep -v '^#' | md5sum)" \
    "--consensus-method defaults to $RCN_DEF_METHOD for this build"
-vg call rcn.gbz --read-likelihood --gam rcn.gam -t 1 -s samp --phased --read-consensus --consensus-method vote --consensus-hp-model nonexistent.csv >/dev/null 2>rcn.refuse.txt
-is "$(grep -c -- '--consensus-hp-model needs --consensus-method plegma' rcn.refuse.txt)" "1" \
-   "--consensus-hp-model is refused without --consensus-method plegma"
-vg call rcn.gbz --read-likelihood --gam rcn.gam -t 1 -s samp --phased --read-consensus --consensus-method plegma --consensus-hp-model nonexistent.csv >/dev/null 2>rcn.refuse.txt
+vg call rcn.gbz --read-likelihood --gam rcn.gam -t 1 -s samp --phased --read-consensus --consensus-method vote --hp-model nonexistent.csv >/dev/null 2>rcn.refuse.txt
+is "$(grep -cE 'failed to open homopolymer model' rcn.refuse.txt)" "1" \
+   "--hp-model fails cleanly on a missing file with --consensus-method vote"
+vg call rcn.gbz --read-likelihood --gam rcn.gam -t 1 -s samp --phased --read-consensus --consensus-method plegma --hp-model nonexistent.csv >/dev/null 2>rcn.refuse.txt
 is "$(grep -cE 'failed|nonexistent|built with plegma|without plegma' rcn.refuse.txt)" "1" \
-   "--consensus-hp-model fails cleanly on a missing file"
+   "--hp-model fails cleanly on a missing file with --consensus-method plegma"
 vg call rcn.gbz --read-likelihood --gam rcn.gam -t 1 -s samp --phased --read-consensus --consensus-hp-min-run -1 >/dev/null 2>rcn.refuse.txt
 is "$(grep -c -- '--consensus-hp-min-run must be 0 or more' rcn.refuse.txt)" "1" \
    "--consensus-hp-min-run is refused when negative"
@@ -2872,3 +2876,102 @@ vg call acp.gbz --read-likelihood --assemble-chain-predecessors many > /dev/null
 is "$?/$(grep -c 'could not parse .* from argument "many"' acp.err)" "1/1" \
    "--assemble-chain-predecessors with a value that is not a number is an error, not a crash"
 rm -f acp.err
+
+# --hp-model loads built-in names, CSV/CSV.gz files, or 'none', and scores actual reads.
+printf 'H\tVN:Z:1.0\nS\t1\tGCGTACGT\nS\t2\tAAAA\nS\t3\tAAAAA\nS\t4\tTCGATGCA\nL\t1\t+\t2\t+\t0M\nL\t1\t+\t3\t+\t0M\nL\t2\t+\t4\t+\t0M\nL\t3\t+\t4\t+\t0M\nP\tref\t1+,2+,4+\t*\nW\th1\t0\tchr1\t0\t20\t>1>2>4\nW\th2\t0\tchr1\t0\t21\t>1>3>4\n' > hpm.gfa
+vg convert -g hpm.gfa -p > hpm.vg
+vg gbwt -G hpm.gfa --gbz-format -g hpm.gbz 2>/dev/null
+vg snarls -A integrated hpm.vg > hpm.snarls
+python3 -c '
+import json
+for i in range(6):
+    rec = {
+        "name": f"r{i}",
+        "sequence": "GCGTACGTAAAAATCGATGCA",
+        "mapping_quality": 60,
+        "path": {
+            "mapping": [
+                {"position": {"node_id": 1, "offset": 0}, "edit": [{"from_length": 8, "to_length": 8}]},
+                {"position": {"node_id": 3, "offset": 0}, "edit": [{"from_length": 5, "to_length": 5}]},
+                {"position": {"node_id": 4, "offset": 0}, "edit": [{"from_length": 8, "to_length": 8}]}
+            ]
+        }
+    }
+    print(json.dumps(rec))
+' > hpm.json
+vg view -JaG hpm.json > hpm.gam
+vg pack -x hpm.vg -g hpm.gam -o hpm.pack
+python3 -c '
+import json
+for i in range(6):
+    rec = {
+        "name": f"r4_{i}",
+        "sequence": "GCGTACGTAAAATCGATGCA",
+        "mapping_quality": 60,
+        "path": {
+            "mapping": [
+                {"position": {"node_id": 1, "offset": 0}, "edit": [{"from_length": 8, "to_length": 8}]},
+                {"position": {"node_id": 2, "offset": 0}, "edit": [{"from_length": 4, "to_length": 4}]},
+                {"position": {"node_id": 4, "offset": 0}, "edit": [{"from_length": 8, "to_length": 8}]}
+            ]
+        }
+    }
+    print(json.dumps(rec))
+' > hpm4.json
+vg view -JaG hpm4.json > hpm4.gam
+is "$(vg call hpm.gbz --read-likelihood --hp-model no_such_model.csv --gam hpm.gam -s S 2>&1 >/dev/null | grep -c 'failed to open homopolymer model')" 1 "call: --hp-model fails cleanly when file is missing"
+vg call hpm.gbz --read-likelihood --linkage-weight 0 --hp-model ont --gam hpm.gam -s S > hpm_ont.vcf 2>/dev/null
+is "$?/$(grep -v '^#' hpm_ont.vcf | awk -F'\t' '{split($10,a,":"); if (a[1]=="1|1" || a[1]=="1/1") n++} END {print n+0}')" "0/1" \
+   "call: --hp-model ont scores non-empty reads and calls the 5-A allele"
+vg call hpm.gbz --read-likelihood --linkage-weight 0 --hp-model ont --insertion-nats 0 --gam hpm4.gam -s S -a > hpm_ont4.vcf 2>/dev/null
+is "$?/$(grep -v '^#' hpm_ont4.vcf | awk -F'\t' '{split($10,a,":"); if (a[1]=="0|0" || a[1]=="0/0") n++} END {print n+0}')" "0/1" \
+   "call: --hp-model ont control calls 0/0 on 4-A reads"
+vg call hpm.gbz --read-likelihood --linkage-weight 0 --hp-model none --insertion-nats 0 --gam hpm4.gam -s S -a > hpm_none4.vcf 2>/dev/null
+is "$(if cmp -s <(grep -v '^#' hpm_ont4.vcf) <(grep -v '^#' hpm_none4.vcf); then echo same; else echo diff; fi)" "diff" \
+   "call: --hp-model ont 4-A control GLs differ from --hp-model none --insertion-nats 0"
+is "$(grep -c '^##vg_call_hp_model=ont$' hpm_ont.vcf)" 1 \
+   "call: --hp-model ont records ##vg_call_hp_model=ont in VCF header"
+vg call hpm.gbz --read-likelihood --linkage-weight 0 --preset ont --hp-model none --align-panel-indels --insertion-nats 0 --hp-prior 8 --hp-prior-run 15 --linkage-snv-min-gqn -0.5 --gam hpm.gam -s S > hpm_none_hdr.vcf 2>/dev/null
+grep -v '^#' hpm_none_hdr.vcf > hpm_none.vcf
+is "$(grep -c '^##vg_call_hp_model=none$' hpm_none_hdr.vcf)" 1 \
+   "call: --hp-model none records ##vg_call_hp_model=none in VCF header"
+vg call hpm.gbz --read-likelihood --linkage-weight 0 --preset ont --gam hpm.gam -s S 2>/dev/null | grep -v '^#' > hpm_preset_ont.vcf
+vg call hpm.gbz --read-likelihood --linkage-weight 0 --preset ont --hp-model ont --gam hpm.gam -s S 2>/dev/null | grep -v '^#' > hpm_preset_ont_explicit.vcf
+is "$(if cmp -s hpm_none.vcf hpm_preset_ont.vcf; then echo same; else echo diff; fi)" "diff" \
+   "call: --preset ont differs from --preset ont --hp-model none (with matched tuning flags)"
+is "$(if cmp -s hpm_preset_ont.vcf hpm_preset_ont_explicit.vcf; then echo same; else echo diff; fi)" "same" \
+   "call: --preset ont matches --preset ont --hp-model ont on non-empty HP reads"
+python3 -c '
+import gzip
+lines = ["base,strand,left,right,n,m,count,probability,logProbabilityDb"]
+for b in "ACGT":
+    for s in (0, 1):
+        for n in range(2, 6):
+            for m in range(0, 7):
+                p, db = (0.9, -0.45757) if m == n else (0.0166, -17.79)
+                lines.append(f"{b},{s},*,*,{n},{m},100,{p},{db}")
+payload = "\n".join(lines) + "\n"
+with open("hpm.csv", "w") as f:
+    f.write(payload)
+with gzip.open("hpm.csv.gz", "wt") as f:
+    f.write(payload)
+with open("hpm.csv.gz", "rb") as f:
+    gzbytes = f.read()
+with open("hpm_trunc.csv.gz", "wb") as f:
+    f.write(gzbytes[:max(1, len(gzbytes) // 2)])
+with open("hpm_bad.csv", "w") as f:
+    f.write("base,strand,left,right,n,m,count,probability,logProbabilityDb\nA,0,*,*,2,2,not_an_int,0.9,-0.45\n")
+'
+vg call hpm.gbz --read-likelihood --preset ont --hp-model hpm.csv --phased --read-consensus --gam hpm.gam -s S > hpm_csv.vcf 2>/dev/null
+is "$?/$(grep -v '^#' hpm_csv.vcf | awk -F'\t' '$5=="TA" {split($10,a,":"); if ((a[1]=="0|1" || a[1]=="1|1") && a[5]=="0,6") n++} END {print n+0}')" "0/1" \
+   "call: --hp-model accepts a valid shasta2 CSV with --read-consensus and emits TA with AD=0,6"
+vg call hpm.gbz --read-likelihood --preset ont --hp-model hpm.csv.gz --phased --read-consensus --gam hpm.gam -s S > hpm_gz.vcf 2>/dev/null
+is "$?/$(if cmp -s <(grep -v '^#' hpm_csv.vcf) <(grep -v '^#' hpm_gz.vcf); then echo same; else echo diff; fi)" "0/same" \
+   "call: --hp-model accepts a .csv.gz file matching the plain CSV calls"
+vg call hpm.gbz --read-likelihood --hp-model hpm_trunc.csv.gz --gam hpm.gam -s S >/dev/null 2> hpm_trunc.err
+is "$?/$(grep -ciE 'truncated|I/O error|malformed|unexpected' hpm_trunc.err | awk '{print ($1>0)?1:0}')" "1/1" \
+   "call: --hp-model rejects a truncated .csv.gz file"
+vg call hpm.gbz --read-likelihood --hp-model hpm_bad.csv --gam hpm.gam -s S >/dev/null 2> hpm_bad.err
+is "$?/$(grep -ci 'invalid count' hpm_bad.err | awk '{print ($1>0)?1:0}')" "1/1" \
+   "call: --hp-model rejects a damaged CSV file"
+rm -f hpm.gfa hpm.vg hpm.gbz hpm.snarls hpm.json hpm.gam hpm4.json hpm4.gam hpm.pack hpm.csv hpm.csv.gz hpm_trunc.csv.gz hpm_bad.csv hpm_trunc.err hpm_bad.err hpm_ont.vcf hpm_ont4.vcf hpm_none4.vcf hpm_none_hdr.vcf hpm_none.vcf hpm_preset_ont.vcf hpm_preset_ont_explicit.vcf hpm_csv.vcf hpm_gz.vcf

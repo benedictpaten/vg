@@ -24,15 +24,49 @@ struct PlegmaModel {
 };
 
 bool have_plegma() {
+#if defined(__x86_64__) && defined(VG_PLEGMA_NEEDS_AVX512)
+    static const bool supported = __builtin_cpu_supports("avx512f")
+                                  && __builtin_cpu_supports("avx512bw")
+                                  && __builtin_cpu_supports("avx512vl");
+    return supported;
+#elif defined(__x86_64__) && defined(VG_PLEGMA_NEEDS_AVX2)
+    static const bool supported = __builtin_cpu_supports("avx2");
+    return supported;
+#else
     return true;
+#endif
 }
 
-shared_ptr<const PlegmaModel> load_plegma_model(const string& path, string& error_out) {
+const char* plegma_unavailable_reason() {
+    if (have_plegma()) {
+        return "";
+    }
+#if defined(__x86_64__) && defined(VG_PLEGMA_NEEDS_AVX512)
+    return "plegma requires AVX-512 (F/BW/VL) support on this CPU";
+#elif defined(__x86_64__) && defined(VG_PLEGMA_NEEDS_AVX2)
+    return "plegma requires AVX2 support on this CPU";
+#else
+    return "vg was built without plegma";
+#endif
+}
+
+const char* plegma_library_version() {
+    if (!have_plegma()) {
+        return "";
+    }
+    return ::plegma_build_id();
+}
+
+shared_ptr<const PlegmaModel> parse_plegma_model(const string& text, string& error_out) {
+    if (!have_plegma()) {
+        error_out = plegma_unavailable_reason();
+        return nullptr;
+    }
     char error_buf[512] = {};
-    plegma_model* loaded = plegma_model_load(path.c_str(), error_buf, sizeof(error_buf));
+    plegma_model* loaded = plegma_model_parse(text.data(), text.size(), error_buf, sizeof(error_buf));
     if (loaded == nullptr) {
         error_out = error_buf[0] != '\0' ? string(error_buf)
-                                             : "failed to load plegma homopolymer model: " + path;
+                                             : "failed to parse plegma homopolymer model";
         return nullptr;
     }
     error_out.clear();
@@ -42,6 +76,9 @@ shared_ptr<const PlegmaModel> load_plegma_model(const string& path, string& erro
 optional<string> plegma_consensus(const vector<const string*>& reads,
                                   const vector<int32_t>* strands,
                                   const PlegmaModel* model) {
+    if (!have_plegma()) {
+        return std::nullopt;
+    }
     // plegma's buffers are kept from one call to the next, one set to a thread.
     struct ScratchFree {
         void operator()(plegma_scratch* scratch) const { plegma_scratch_free(scratch); }
@@ -87,8 +124,16 @@ bool have_plegma() {
     return false;
 }
 
-shared_ptr<const PlegmaModel> load_plegma_model(const string& /*path*/, string& error_out) {
-    error_out = "vg was built without plegma (make plegma=on)";
+const char* plegma_unavailable_reason() {
+    return "vg was built without plegma (make plegma=on)";
+}
+
+const char* plegma_library_version() {
+    return "";
+}
+
+shared_ptr<const PlegmaModel> parse_plegma_model(const string& /*text*/, string& error_out) {
+    error_out = plegma_unavailable_reason();
     return nullptr;
 }
 
