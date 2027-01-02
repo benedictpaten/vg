@@ -146,6 +146,9 @@ struct PairFit {
     /// side. Whoever has the alleles adds those that were filled in as called: reads run through them
     /// and say no more than they did of the call.
     size_t unspanned = 0;
+    /// Those alone that no read runs through, and all the bases of the alleles.
+    size_t unread = 0;
+    size_t bases = 0;
     /// The reads placed on either allele, by the mapping quality of their fit. A read of a strand whose
     /// allele the pair lacks is on neither where the strands are far apart. Like one of another locus, it
     /// then says nothing at any place. None are counted where the
@@ -201,6 +204,8 @@ struct PairChoice {
 /// other is taken where it has half as many unexplained places or fewer. What it has filled in as called
 /// counts among those bases, which would keep the pair for that alone. One that is all filled in is the
 /// call as it was, which is not taken for this: that it has more reads is no reason to drop an assembly.
+/// Nor is one of which no read runs through more than half the bases, `MOST_UNREAD`: what reads it has more
+/// do not bear it out, as where contigs of elsewhere are in it.
 PairChoice choose_pair(const PairFit& other, const PairFit& pair);
 
 /// Return whether the reads fit `other` better than `pair` in any way and worse in none: in the places that neither
@@ -284,6 +289,10 @@ constexpr double FIT_MARGIN = 0.1;
 /// that have one parent's allele twice lack 7 to 40% where the parents are far apart, and 0 to 5% where
 /// they are near, which `unexplained` shows.
 constexpr double PLACED_MARGIN = 0.05;
+/// The most of a pair's bases that no read may run through where it is taken for the reads that the other
+/// leaves over. Three pairs that were nearer to HG002 than the other had 0, 0.002 and 0.23, and one that
+/// was further from it, with 421 kb that the sample does not have, 0.57.
+constexpr double MOST_UNREAD = 0.5;
 /// The least reads that link one place to another, as one may be chimeric.
 constexpr size_t LINKING_READS = 2;
 constexpr size_t UNEXPLAINED_READS = 4;

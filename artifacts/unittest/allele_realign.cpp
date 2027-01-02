@@ -502,6 +502,8 @@ TEST_CASE("Reads speak against a pair of alleles that lacks one strand's", "[all
     REQUIRE(fit(strands, 2'000, 26'000, "").unspanned == 0);
     REQUIRE(fit(strands, 2'000, 27'000, "").unspanned == 2 * 1'000);
     REQUIRE(fit(strands, 2'000, 40'000, "").unspanned == 2 * 12'000);
+    REQUIRE(fit(strands, 2'000, 40'000, "").unread == 2 * 12'000);
+    REQUIRE(fit(strands, 2'000, 40'000, "").bases == 2 * 38'000);
     // A read of no mapping quality runs through bases, where no other does, as well as one of any.
     for (const bool low : {false, true}) {
         array<RealignedReads, 2> reads;
@@ -808,6 +810,19 @@ TEST_CASE("A pair that leaves reads over is not kept for the bases of another th
     REQUIRE(by(called, twice) == "pair: bases");
     called.score = 2'000;
     REQUIRE(by(called, twice) == "other: score");
+    // Nor where no read runs through most of it: the sizes are of a unit at the end of a chromosome, whose other
+    // pair had contigs of elsewhere in it. What is filled in as called is not counted among these.
+    PairFit elsewhere = pair(39, 822'090, 7'599'270, 185);
+    elsewhere.unread = 760'321;
+    elsewhere.bases = 1'334'828;
+    const PairFit paths = pair(242, 0, 7'410'375, 175);
+    REQUIRE(by(elsewhere, paths) == "pair: bases");
+    elsewhere.unread = elsewhere.bases / 2;
+    REQUIRE(by(elsewhere, paths) == "other: fewer-reads");
+    PairFit filled = pair(1, 302'377, 1'304'624, 68);
+    filled.unread = 79'005;
+    filled.bases = 336'674;
+    REQUIRE(by(filled, pair(16, 0, 1'236'415, 62)) == "other: fewer-reads");
     // Not for a few reads, nor where the other has more than half as many places.
     REQUIRE(by(pair(150, 100'000, 1'000, 920), twice) == "pair: bases");
     REQUIRE(by(pair(300, 100'000, 1'000, 1'000), twice) == "pair: bases+not-half");

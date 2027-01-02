@@ -416,7 +416,8 @@ PairChoice choose_pair(const PairFit& other, const PairFit& pair) {
         return {true, "score"};
     }
     const bool half_places = pair.unexplained > MOST_UNEXPLAINED && 2 * other.unexplained <= pair.unexplained;
-    if (other.assembled && (double)pair.placed < (1.0 - PLACED_MARGIN) * (double)other.placed && half_places) {
+    const bool borne_out = (double)other.unread <= MOST_UNREAD * (double)other.bases;
+    if (other.assembled && borne_out && (double)pair.placed < (1.0 - PLACED_MARGIN) * (double)other.placed && half_places) {
         return {true, "fewer-reads"};
     }
     PairChoice choice;
@@ -755,9 +756,10 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
                 return !start && !end;
             });
         }
+        fit.bases += own.site_to - own.site_from;
         for (size_t at = std::max(own.site_from, THROUGH_MARGIN);
              at < own.site_to && at + THROUGH_MARGIN < own.length; ++at) {
-            fit.unspanned += through[at] == 0;
+            fit.unread += through[at] == 0;
         }
         vector<size_t> places;
         for (const auto& [place, reads] : unlike) {
@@ -785,6 +787,7 @@ PairFit pair_fit(const array<const RealignedReads*, 2>& by_allele,
     fit.breaks = join_breaks(unlinked, std::move(alike), {by_allele[0]->length, by_allele[1]->length},
                              known);
     fit.placed = placed_reads.size();
+    fit.unspanned = fit.unread;
     return fit;
 }
 
