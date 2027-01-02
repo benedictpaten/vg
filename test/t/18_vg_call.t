@@ -1893,12 +1893,12 @@ EOF
     vg call div.gbz --read-likelihood --phased --gam div.gam --preset hifi --read-consensus --assemble-alleles --progress \
         -s samp -t 4 "$@"
   }
-  div_call --assemble-divergent-share 0.15 > div.vcf 2> div.err
+  div_call > div.vcf 2> div.err
   is "$(grep -c 'assembly: divergent unit' div.err) $(grep -c '(divergent unit) result=taken' div.err) $(grep -v '^#' div.vcf | cut -f 3 | grep -c '^op')" "1 1 0" \
-     "call: --assemble-divergent-share assembles a stretch where many reads differ from the graph, and proposes its alleles for changes of one base"
-  div_call > div.off.vcf 2> div.off.err
+     "call: --assemble-alleles assembles a stretch where many reads differ from the graph, and proposes its alleles for changes of one base"
+  div_call --assemble-divergent-share 0 > div.off.vcf 2> div.off.err
   is "$(grep -c 'divergent unit' div.off.err) $(( $(grep -v '^#' div.off.vcf | cut -f 3 | grep -c '^op') > 100 ))" "0 1" \
-     "and without it calls what the reads of the other sequence have"
+     "and with --assemble-divergent-share 0 calls what the reads of the other sequence have"
   rm -f div.gfa div.reads.fq div.gbz div.dist div.longread.withzip.min div.longread.zipcodes div.gam \
       div.vcf div.err div.off.vcf div.off.err
 else

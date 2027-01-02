@@ -671,6 +671,13 @@ static const vector<ReadLikelihoodOption>& read_likelihood_options() {
          "assemble two units together where each has reads\n"
          "with secondary alignments on the other, at least F\n"
          "times as many as the smaller unit has reads [{}]"},
+        {"assemble-divergent-share F", Tier::advanced, ALLELE_ASSEMBLY, &ASSEMBLY,
+         number(FIELD(assembly.divergent_units.share)),
+         "assemble as one site a stretch where at least this\n"
+         "fraction of the read bases are of reads that differ\n"
+         "from the graph by more than their errors, as where\n"
+         "the graph lacks the sample's sequence; 0 looks\n"
+         "for none [{}]"},
         {"assemble-pool-distance=N", Tier::advanced, ALLELE_ASSEMBLY, &ASSEMBLY,
          number(FIELD(assembly.pool_distance)),
          "with --assemble-pool-near, assemble units together\n"
@@ -734,12 +741,6 @@ static const vector<ReadLikelihoodOption>& read_likelihood_options() {
          "paths leave out only by the share of the unitig's\n"
          "reads that reach the unit, as units assembled\n"
          "together are (for comparison)"},
-        {"assemble-divergent-share F", Tier::debug, ALLELE_ASSEMBLY, &ASSEMBLY,
-         number(FIELD(assembly.divergent_units.share)),
-         "assemble as one site a stretch where at least this\n"
-         "fraction of the read bases are of reads that differ\n"
-         "from the graph by more than their errors; 0 looks\n"
-         "for none [{}]"},
         // Read scoring.
         {"mismap-max P", Tier::calling, READ_SCORING, &READ_LIKELIHOOD,
          number(FIELD(likelihood.max_mismap_prob)),

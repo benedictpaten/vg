@@ -58,9 +58,8 @@ TEST_CASE("A read is divergent by what its own qualities do not explain", "[asse
 
 TEST_CASE("A divergent unit goes to the first block either way whose reads are the place's own",
           "[assembly_proposer][divergent_units]") {
-    REQUIRE(divergent_units(blocks_of({0, 1, 0}), DivergentUnitOptions()).empty());
     DivergentUnitOptions options;
-    options.share = 0.15;
+    REQUIRE(options.share == 0.15);
     SECTION("With no share there are none") {
         REQUIRE(divergent_units(blocks_of({0, 0.1, 0.14, 0.1, 0}), options).empty());
         REQUIRE(divergent_units({}, options).empty());

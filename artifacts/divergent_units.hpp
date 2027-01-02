@@ -30,8 +30,8 @@ using namespace std;
 /// The settings of `divergent_units`.
 struct DivergentUnitOptions {
     /// The least share of a block's judged read bases that are of divergent reads, for the block to be in
-    /// a unit. 0, the default, looks for none: 0.15 is what it was tried with, and is not proved.
-    double share = 0.0;
+    /// a unit. 0 looks for none.
+    double share = 0.15;
     /// A read is divergent on a block where its substitutions, for each of its bases aligned there, are
     /// more than the errors its base qualities expect by over this.
     double excess = 0.01;

@@ -333,7 +333,9 @@ read consensus.
 1. **Selection.** A site is selected where read consensus cannot take it, and enough of one strand's
    reads have a large indel, or an unaligned end, within a short stretch of the strand's walk. A
    stretch of sites across copies of a repeat that the reads cannot tell apart is selected whole, as
-   one site.
+   one site. So is a stretch where many of the read bases, 15% or more, are of reads that differ
+   from the graph by more than their errors, as where the graph lacks the sample's sequence.
+   `--assemble-divergent-share` sets that fraction, and 0 selects no such stretch.
 2. **Assembly.** Selected sites that lie close together are assembled as one **unit**, and so are
    those whose reads also align to each other, as in a repeat with several copies. The unit's reads
    are those on its sites and beside them. They include reads below `--read-min-mapq`, although no
@@ -996,7 +998,7 @@ mentions. The path cannot be combined with `--bottom-up`, `--top-down`, `--star-
 | [Candidate alleles](#candidate-alleles) | `--enumerate-support`, `--pack`, `--gbwt`, `--gbz`, `--max-snarl-edges`, `--min-length`, `--max-length` |
 | [Off-panel detection](#off-panel-detection) | `--off-panel`, `--no-off-panel`, `--off-panel-bar`, `--off-panel-indels` |
 | [Read consensus](#read-consensus---read-consensus) | `--read-consensus`, `--consensus-method`, `--consensus-hp-model`, `--consensus-hp-min-run`, `--consensus-min-gain`, `--consensus-run-min-gain`, `--consensus-max-reads`, `--consensus-flank`, `--consensus-no-backbone` |
-| [Allele assembly](#allele-assembly---assemble-alleles) | `--assemble-alleles`, `--assemble-keep`, `--assemble-chain-predecessors`, `--assemble-builder`, `--assemble-telomere`, `--assemble-pool-link-fraction`, `--assemble-pool-distance` |
+| [Allele assembly](#allele-assembly---assemble-alleles) | `--assemble-alleles`, `--assemble-keep`, `--assemble-chain-predecessors`, `--assemble-builder`, `--assemble-telomere`, `--assemble-divergent-share`, `--assemble-pool-link-fraction`, `--assemble-pool-distance` |
 | Coverage, for off-panel detection and allele assembly | `--base-coverage` |
 | [Read scoring](read-likelihood-direct-genotyping.md#relative-likelihood) | `--gap-open`, `--gap-extend`, `--insertion-nats`, `--optimal-pairing`, `--mismap-min`, `--mismap-max`, `--depth-term` |
 | [Linkage model](read-likelihood-linkage-model.md) | `--linkage-weight`, `--linkage-scale`, `--linkage-prior`, `--linkage-mutation`, `--linkage-haps`, `--hp-prior`, `--hp-prior-run`, `--sv-prior` |
@@ -1017,5 +1019,4 @@ Some options exist to compare the method with a part of it left out, or to debug
 `--depth-quality`; `--no-mosaic-nested`; `--check-output`; `--gaf-base-progress-dir` and
 `--gaf-base-query-log`; and `--assemble-per-strand`, `--assemble-no-realign`,
 `--assemble-walk-reads`, `--assemble-no-partition`, `--assemble-pool`, `--assemble-no-auto-pool`,
-`--assemble-pool-near`, `--assemble-charge-own`, `--assemble-divergent-share`,
-`--assemble-no-read-joins` and `--assemble-no-fit-quality`.
+`--assemble-pool-near`, `--assemble-charge-own`, `--assemble-no-read-joins` and `--assemble-no-fit-quality`.
