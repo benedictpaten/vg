@@ -15,6 +15,7 @@
 
 #include "subcommand.hpp"
 #include "call_options.hpp"
+#include "../../artifacts/plegma_consensus.hpp"
 #include "call_read_likelihood.hpp"
 #include "../config/allocator_config.hpp"
 #include "../path.hpp"
@@ -1600,6 +1601,18 @@ int main_call(int argc, char** argv) {
                 "child records the precise one, so they disagree by design.\">");
         }
         if (rl.caller != nullptr) {
+            if (opts.read_consensus.enabled) {
+                const bool used_plegma =
+                    opts.read_consensus.consensus.method == ConsensusMethod::plegma;
+                vcf_out->add_meta_line(string("##vg_call_consensus_method=")
+                                       + (used_plegma ? "plegma" : "vote"));
+                if (used_plegma && plegma_library_version()[0] != '\0') {
+                    vcf_out->add_meta_line(string("##vg_call_plegma_version=") + plegma_library_version());
+                }
+            }
+            if (!opts.hp_model.empty()) {
+                vcf_out->add_meta_line(string("##vg_call_hp_model=") + opts.hp_model);
+            }
             rl.genotyper->add_header_lines(*vcf_out);
         } else {
             snarl_caller->add_header_lines(*vcf_out);

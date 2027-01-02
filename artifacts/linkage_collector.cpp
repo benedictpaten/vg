@@ -3,6 +3,7 @@
 #include "../src/log.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <array>
 #include <cassert>
 #include <cstdint>
@@ -141,6 +142,8 @@ void LinkageCollector::record(const SiteLocus& locus,
     e.chain_key = ctx.chain_key;
     e.level = (uint8_t)(ctx.level > 255 ? 255 : ctx.level);
     e.freq_prior = (float)ctx.freq_prior;
+    e.is_snv = ctx.is_snv;
+    e.read_depth = (uint16_t)std::min<size_t>(ctx.read_depth, 65535);
     entries.add(e, cs, haplotype_traversal, ctx.parent_crossing);
 }
 
@@ -593,6 +596,26 @@ void LinkageCollector::choose_genotypes(const vector<size_t>& indices, size_t le
                 best = g;
             }
         }
+        const size_t called = e.called_genotype();
+        if (best != called && e.is_snv && params.snv_min_override_gqn > -1.0
+            && e.read_depth >= 5 && e.achievable_gap > 0.0f) {
+            const double ll_best = entries.likelihood_at(e, best);
+            double ll_other = -numeric_limits<double>::infinity();
+            for (size_t g = 0; g < post.size(); ++g) {
+                if (g != best) {
+                    ll_other = max(ll_other, (double)entries.likelihood_at(e, g));
+                }
+            }
+            if (std::isfinite(ll_best) && std::isfinite(ll_other)) {
+                double gqn_new = (ll_best - ll_other) / (double)e.achievable_gap
+                                 * (double)e.explained_share;
+                gqn_new = max(-1.0, min(1.0, gqn_new));
+                if (gqn_new < params.snv_min_override_gqn) {
+                    best = called;
+                    ++model.counters().snv_overrides_blocked;
+                }
+            }
+        }
         d.final_genotype[t] = best;
         d.best[t] = best;
         d.best_posterior[t] = post[best];
@@ -837,8 +860,15 @@ unordered_set<size_t> LinkageCollector::parent_keys_of(const vector<uint32_t>& t
 }
 
 void LinkageCollector::report_level(size_t level, size_t grouped_sites,
-                                    size_t grouped_groups) const {
+                                    size_t grouped_groups, size_t snv_blocked_delta) const {
     const LinkageCounters& c = model.counters();
+    if (snv_blocked_delta > 0) {
+#pragma omp critical (cerr)
+        std::cerr << "[vg call] linkage level " << level
+                  << ": snv_overrides_blocked=" << snv_blocked_delta
+                  << " (min GQN " << params.snv_min_override_gqn << ")" << std::endl;
+    }
+
     if (level > 0 && (c.pin_applied.load() + c.pin_declined.load()) > 0) {
 #pragma omp critical (cerr)
         std::cerr << "[vg call] linkage level " << level << ": pins -- "
@@ -885,6 +915,7 @@ size_t LinkageCollector::resolve_level(size_t level, bool last, vector<PhaseCall
         return 0;
     }
 
+    const size_t snv_blocked_before = model.counters().snv_overrides_blocked.load();
     // This level's entries, in append order.
     const vector<uint32_t>& this_level = entries.at_level(level);
 
@@ -953,7 +984,9 @@ size_t LinkageCollector::resolve_level(size_t level, bool last, vector<PhaseCall
 #pragma omp critical (cerr)
         std::cerr << chain_lines << std::flush;
     }
-    report_level(level, grouped_sites, grouped_groups);
+    const size_t snv_blocked_delta =
+        model.counters().snv_overrides_blocked.load() - snv_blocked_before;
+    report_level(level, grouped_sites, grouped_groups, snv_blocked_delta);
 
     if (phasing_out != nullptr && last) {
         // Sort `phasing_out` into reference order for the mosaic writer, since nested sites were

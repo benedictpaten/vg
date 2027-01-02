@@ -23,6 +23,10 @@ bool SortedVCFWriter::BufferedRecordKey::operator<(const BufferedRecordKey& othe
            < std::tie(other.contig, other.position, other.id, other.block);
 }
 
+void SortedVCFWriter::add_meta_line(string line) {
+    meta_lines.push_back(std::move(line));
+}
+
 void SortedVCFWriter::add_info_line(string line) {
     info_lines.push_back(std::move(line));
 }
@@ -70,6 +74,9 @@ void SortedVCFWriter::set_contigs(vector<ReferenceContig> declared, bool only_wi
 string SortedVCFWriter::vcf_header(const unordered_set<string>* keep_contigs) const {
     stringstream ss;
     ss << "##fileformat=VCFv4.2" << endl;
+    for (const string& line : meta_lines) {
+        ss << line << endl;
+    }
     for (const ReferenceContig& contig : contigs) {
         if (keep_contigs != nullptr && !keep_contigs->contains(contig.name)) {
             // A reference contig that has no record is not worth declaring: with a gref cover

@@ -36,7 +36,8 @@ using namespace std;
 /// `off` with length `len` moves to `to - off - len` in the flipped stretch and to
 /// `total - off - len` in the flipped read. The two differ by the constant `total - to`, and so do
 /// the two flipped sequences, so each step still indexes the same bases.
-Alignment site_span_of(const SiteRead& read, const unordered_set<nid_t>& site_nodes);
+Alignment site_span_of(const SiteRead& read, const unordered_set<nid_t>& site_nodes,
+                       const unordered_set<nid_t>* extra_span_nodes = nullptr);
 
 /// Return a visit, a node ID and an orientation, packed into one integer.
 ///
@@ -104,16 +105,23 @@ struct GraphAlignedAlleleLikelihoodCalculator::WalkChanges {
     bool window_scored = false;
     /// The bases of each allele in the window, in a window-scored site.
     vector<string> window;
+    /// Optional empirical homopolymer model and detected pure homopolymer site.
+    const HomopolymerModel* hp_model = nullptr;
+    PureHomopolymerSite hp_site;
+    int64_t hp_run_lo = -1;
+    int64_t hp_run_hi = -1;
 
     /// Compare the alleles of `site` to their walk.
     WalkChanges(const HandleGraph& graph, const MaterializedSite& site, const Params& params);
 
     /// Return whether reads at the site need their rows changed by `adjust_row`.
-    bool changes_reads() const { return !indel_alleles.empty() || window_scored; }
+    bool changes_reads() const {
+        return hp_site.active() || !indel_alleles.empty() || window_scored;
+    }
 
     /// Return whether allele `allele` is scored as the walk, rather than as its step sequences.
     bool scored_as_walk(size_t allele) const {
-        return window_scored || is_indel_allele[allele];
+        return hp_site.active() || window_scored || is_indel_allele[allele];
     }
 
     /// Return a function that gives each base of the walk spelling, by offset.
@@ -145,7 +153,7 @@ struct GraphAlignedAlleleLikelihoodCalculator::WalkChanges {
     void adjust_row(const vector<ReadStep>& read_steps, const string& sequence,
                     const EditAlignmentScorer& read_scorer,
                     const EditAlignmentScorer& plain_scorer, double insertion_gap_nats,
-                    vector<double>& row) const;
+                    int strand, vector<double>& row) const;
 
 private:
     /// Widen the changed bases to every place an aligner could put the length change of an
@@ -277,7 +285,22 @@ struct GraphAlignedAlleleLikelihoodCalculator::SequenceAlleles : SnarlBounds {
     bool aligned = false;
     /// The bases of each allele between the bounds, where `aligned`.
     vector<string> interiors;
-    SequenceAlleles(const HandleGraph& graph, const MaterializedSite& site);
+    /// Number of tail bases of `site.start` included at the front of each `interiors[a]`.
+    size_t start_flank = 0;
+    /// Number of head bases of `site.end` included at the back of each `interiors[a]`.
+    size_t end_flank = 0;
+    /// Length of `site.start` and `site.end` nodes.
+    size_t start_len = 0;
+    size_t end_len = 0;
+    /// Linear flanking bases before `site.start` and after `site.end` (populated when `hp_model` is set).
+    string before_flank;
+    string after_flank;
+    SequenceAlleles(const HandleGraph& graph, const MaterializedSite& site,
+                    const EditAlignmentScorer& scorer, bool align_panel_indels = false);
+    /// Extend each `interiors[a]` inward by `new_start_flank` tail bases of `site.start` and
+    /// `new_end_flank` head bases of `site.end`.
+    void widen_flanks(const HandleGraph& graph, const MaterializedSite& site,
+                      size_t new_start_flank, size_t new_end_flank);
 
     /// Return whether the site has a sequence allele.
     bool any() const { return has_sequence; }
@@ -332,6 +355,63 @@ struct GraphAlignedAlleleLikelihoodCalculator::EndPieces {
     }
 };
 
-}
+
+void build_effective_flanks(const string& before_flank, const string& after_flank,
+                            const string& ref_interior, size_t start_trim, size_t end_trim,
+                            string& eff_before, string& eff_after);
+size_t required_flank_support(const vector<size_t>& counts, size_t min_support);
+string boundary_indel_seq(const Edit& edit, const string& rseq, const string& node_seq,
+                          size_t npos, size_t rpos, size_t fl, size_t tl);
+vector<string> pure_allele_indel_diffs(const vector<string>& interiors);
+bool edge_has_long_repeat(const HandleGraph& graph, handle_t handle, const string& indel_seq,
+                          bool on_start, size_t limit, size_t initial_matched = 0);
+bool boundary_indel_matches_site(const string& indel_seq, const string& intervening,
+                                 bool on_start, const vector<string>& allele_diffs);
+
+/// Shared detector for edge-adjacent repeat-shifted indels on snarl boundary nodes.
+/// Used by both `compute()` and `spanning_reads()` so flank-widening invariants stay in one place.
+struct BoundaryReadStep {
+    const Mapping* mapping = nullptr;
+    size_t read_offset = 0;
+    size_t read_length = 0;
+};
+
+struct BoundaryFlankScanner {
+    static constexpr size_t MAX_EDGE_DIST = 4;
+    static constexpr size_t BOUNDARY_FLANK_PAD = 1;
+
+    const HandleGraph* graph = nullptr;
+    handle_t start;
+    handle_t end;
+    string start_seq;
+    string end_seq;
+    size_t start_len = 0;
+    size_t end_len = 0;
+    vector<string> allele_diffs;
+    const vector<string>* interiors = nullptr;
+    vector<size_t> start_req_counts;
+    vector<size_t> end_req_counts;
+    bool require_site_allele_match = true;
+    bool require_outer_anchor = false;
+    bool count_inward_repeat = false;
+    bool enabled = false;
+
+    void init(const HandleGraph& g, handle_t s, handle_t e, const vector<string>& allele_interiors,
+              bool match_site_alleles, bool require_anchor, bool check_inward_repeat);
+    bool active() const { return enabled; }
+    void observe_read(const Alignment& aln, const BoundaryReadStep& first, const BoundaryReadStep& last);
+    size_t needed_start_flank(size_t min_support) const;
+    size_t needed_end_flank(size_t min_support) const;
+};
+
+/// Compute read coordinates [out_from, out_to) across a spanning read, including
+/// `need_start_flank` bases from the tail of `site.start` and `need_end_flank` bases from the
+/// head of `site.end`. Returns false if the read cannot be sliced cleanly at the requested flanks.
+bool slice_read_with_flanks(const Alignment& aln, const BoundaryReadStep& first,
+                            const BoundaryReadStep& last,
+                            size_t start_len, size_t need_start_flank, size_t need_end_flank,
+                            size_t& out_from, size_t& out_to);
+
+}  // namespace vg
 
 #endif

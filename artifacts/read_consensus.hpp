@@ -51,8 +51,6 @@ struct ReadConsensusParams {
     /// The fewest bases a run of one base has in the backbone for the consensus to keep its
     /// length. A shorter run takes the length the reads give it.
     size_t homopolymer_min_run = 9;
-    /// Path to a shasta2-format CSV homopolymer error model for plegma consensus, or empty.
-    string hp_model_path;
     /// Immutable loaded homopolymer error model shared across threads, or null.
     shared_ptr<const PlegmaModel> hp_model;
     /// Minimum flanking bases from `before`/`after` passed to plegma to anchor boundary alignment,
@@ -60,6 +58,19 @@ struct ReadConsensusParams {
     size_t plegma_flank = 24;
     /// Whether plegma includes the called backbone as an extra sequence beside the reads.
     bool plegma_include_backbone = true;
+    /// Whether linear-chain repeat-bound widening and noisy/junction run seeding are enabled.
+    bool repeat_consensus_ext = false;
+    /// Whether to scan and slice boundary flanks around snarls before consensus.
+    bool boundary_flanks = false;
+    /// Whether to keep consecutive snarls inside the same noisy repeat interval (or with
+    /// boundary gaps) in one run instead of splitting at long junctions.
+    bool keep_repeat_interval_runs = false;
+    /// Whether to pin phased homopolymer genotypes that already exist in the panel.
+    bool pin_phased_consensus = false;
+    /// Effective repeat-consensus extension mode (controlled solely by `repeat_consensus_ext`).
+    bool use_repeat_consensus_ext() const {
+        return repeat_consensus_ext;
+    }
     /// The costs and limits of each alignment of a read to a backbone.
     StringAlignerParams aligner{.wavefront = true};
 };
@@ -137,6 +148,18 @@ optional<string> keep_homopolymer_lengths(const string& sequence, const string& 
                                           const StringAlignerParams& aligner =
                                               StringAlignerParams(),
                                           size_t min_run = 1);
+
+/**
+ * Like `keep_homopolymer_lengths`, measuring homopolymer runs through the window's ends with up
+ * to `params.homopolymer_min_run` flanking bases from `before` and `after` (falling back to the
+ * window alone if alignment leaves a gap inside a flank). Returns `sequence` unchanged when
+ * `!params.keep_homopolymer_lengths` or `params.homopolymer_min_run == 0`.
+ */
+optional<string> keep_homopolymer_lengths_with_flanks(const string& sequence,
+                                                      const string& backbone,
+                                                      const ReadConsensusParams& params,
+                                                      const string& before,
+                                                      const string& after);
 
 /// Return the least number of single-base substitutions, insertions and deletions that turn
 /// `first` into `second`, or nothing if it is not found.

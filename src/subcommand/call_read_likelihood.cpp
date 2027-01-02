@@ -17,6 +17,8 @@
 #include "../../artifacts/open_read_source.hpp"
 #include "../../artifacts/output_file.hpp"
 #include "../../artifacts/panel_lookup.hpp"
+#include "../../artifacts/hp_likelihood.hpp"
+#include "../../artifacts/hp_models_data.hpp"
 #include "../../artifacts/plegma_consensus.hpp"
 #include "../../artifacts/tabix_gaf_read_source.hpp"
 
@@ -116,6 +118,7 @@ static void turn_off_nested_calling(CallOptions& opts, const string& needs, cons
  */
 static void resolve_phasing_settings(CallOptions& opts, const gbwt::GBWT* gbwt_index,
                                      multipass::MultiPassCaller::Settings& settings,
+                                     shared_ptr<const HomopolymerModel>& hp_model_out,
                                      const Logger& logger) {
     // The linkage model compares genotypes with the haplotypes (-z or -g), and uses the
     // read-likelihood genotyper's likelihoods. If either is missing, the default weight is set
@@ -181,19 +184,29 @@ static void resolve_phasing_settings(CallOptions& opts, const gbwt::GBWT* gbwt_i
             || opts.read_consensus.run_min_gain <= 0.0)) {
         logger.error() << "--consensus-run-min-gain must be more than 0" << endl;
     }
-    if (opts.read_consensus.consensus.method == ConsensusMethod::plegma && !have_plegma()) {
-        logger.error() << "--consensus-method plegma needs a vg built with plegma "
-                       << "(make plegma=on)" << endl;
+    if (opts.read_consensus.enabled
+        && opts.read_consensus.consensus.method == ConsensusMethod::plegma && !have_plegma()) {
+        logger.error() << "--consensus-method plegma is unavailable: "
+                       << plegma_unavailable_reason() << endl;
     }
-    if (!opts.read_consensus.consensus.hp_model_path.empty()) {
-        if (opts.read_consensus.consensus.method != ConsensusMethod::plegma) {
-            logger.error() << "--consensus-hp-model needs --consensus-method plegma" << endl;
-        }
+    hp_model_out.reset();
+    if (!opts.hp_model.empty() && opts.hp_model != "none") {
         string model_error;
-        opts.read_consensus.consensus.hp_model =
-            load_plegma_model(opts.read_consensus.consensus.hp_model_path, model_error);
-        if (!opts.read_consensus.consensus.hp_model) {
+        if (find_builtin_hp_model(opts.hp_model) != nullptr) {
+            hp_model_out = HomopolymerModel::builtin(opts.hp_model, model_error);
+        } else {
+            hp_model_out = HomopolymerModel::load(opts.hp_model, model_error);
+        }
+        if (!hp_model_out) {
             logger.error() << model_error << endl;
+        }
+        if (opts.read_consensus.enabled
+            && opts.read_consensus.consensus.method == ConsensusMethod::plegma) {
+            const string csv_text = hp_model_out->to_shasta2_csv();
+            opts.read_consensus.consensus.hp_model = parse_plegma_model(csv_text, model_error);
+            if (!opts.read_consensus.consensus.hp_model) {
+                logger.error() << model_error << endl;
+            }
         }
     }
     if (opts.read_consensus.enabled && !opts.phased_output) {
@@ -297,7 +310,7 @@ void resolve_read_likelihood_settings(ReadLikelihoodCaller& rl, CallOptions& opt
     // Only a run with --read-likelihood has a MultiPassCaller.
     resolve_call_settings(opts, opts.read_likelihood ? &rl.settings : nullptr);
     if (!opts.gaf_output) {
-        resolve_phasing_settings(opts, gbwt_index, rl.settings, logger);
+        resolve_phasing_settings(opts, gbwt_index, rl.settings, rl.hp_model, logger);
         set_up_linkage(rl, opts, gbwt_index, graph_filename, logger);
     }
     // Reported once it is settled, since a preset's read consensus is dropped without the phase.
@@ -347,6 +360,9 @@ void build_read_likelihood_genotyper(ReadLikelihoodCaller& rl, CallOptions& opts
     // The likelihood calculator and the anchor writer count into the same counters.
     likelihood_params.anchor_counters = &rl.anchor_counters;
     opts.anchor_params.counters = &rl.anchor_counters;
+    if (rl.hp_model != nullptr) {
+        likelihood_params.hp_model = rl.hp_model;
+    }
     likelihood_params.collect_read_phasing = opts.read_phasing;
     if (opts.read_consensus.enabled || opts.assembly.enabled) {
         // Dispatch gives the assembly proposer the sites too few reads span, as these
