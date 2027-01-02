@@ -19,6 +19,7 @@
 #include "../sorted_vcf_writer.hpp"
 
 namespace vg {
+class HomopolymerModel;
 namespace subcommand {
 
 /// The read-likelihood caller, and what it reads from. Each part holds references to the ones
@@ -37,6 +38,8 @@ struct ReadLikelihoodCaller {
     vector<size_t> sequence_to_haplotype;
     /// Where the reads of each site come from.
     unique_ptr<SiteReadSource> read_source;
+    /// The loaded homopolymer error model, shared between likelihood scoring and plegma.
+    shared_ptr<const HomopolymerModel> hp_model;
     /// The scorers of reads with base qualities, and of reads without.
     unique_ptr<EditAlignmentScorer> qual_scorer;
     unique_ptr<EditAlignmentScorer> plain_scorer;

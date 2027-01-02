@@ -67,7 +67,8 @@ bool edits_between(const HandleGraph& graph, const PhaseTable& phases,
 /// crosses every member. Clear `crosses` where it does not.
 void spell_called(const ProposalParts& parts, const AlleleSplicer& splicer,
                   const vector<StagedSite*>& sites, const SiteRun& run, string (&called)[2],
-                  bool (&crosses)[2]);
+                  bool (&crosses)[2],
+                  const unordered_map<nid_t, vector<const StagedSite*>>* edits_on = nullptr);
 
 }
 

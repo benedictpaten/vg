@@ -22,7 +22,7 @@ namespace vg::multipass {
 struct ProposalParts {
     const PathPositionHandleGraph* graph = nullptr;
     /// The overlay of sites that the staged sites' net handles are in.
-    const EditSnarlDecompositionOverlay* sites = nullptr;
+    EditSnarlDecompositionOverlay* sites = nullptr;
     /// The genotyper that called the sites, whose calculator fetches their reads.
     ReadLikelihoodSnarlCaller* genotyper = nullptr;
     /// Genotypes a site again with its added alleles.

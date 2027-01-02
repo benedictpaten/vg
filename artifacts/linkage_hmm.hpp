@@ -60,6 +60,10 @@ struct LinkageCounters {
     /// Phased strands whose panel haplotype carries an allele other than the strand's own, which
     /// the model explains as a mutation (`Params::mutation`).
     std::atomic<size_t> mutated_strands{0};
+
+    /// Direct SNV calls kept because the linkage model's override fell below
+    /// `Params::snv_min_override_gqn`.
+    std::atomic<size_t> snv_overrides_blocked{0};
 };
 
 /// A Li-Stephens hidden Markov model over the haplotype panel, which decodes one chain of sites at
@@ -121,6 +125,11 @@ public:
         /// Exponent used instead of `freq_prior`, and instead of `hp_prior`, at a site whose
         /// candidate alleles make it an SV site (see `sv_site`), or 0 for none.
         double sv_prior = 0.0;
+
+        /// Minimum normalized direct-likelihood delta (`GQN`-scaled, in `[-1, 1]`) required for
+        /// the linkage model to override a direct SNV call with at least 5 reads, or `<= -1.0` to
+        /// disable.
+        double snv_min_override_gqn = -1.0;
 
         /// Sites per window of exact inference.
         ///

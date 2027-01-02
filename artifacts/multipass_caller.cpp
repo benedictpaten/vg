@@ -147,7 +147,11 @@ void MultiPassCaller::call(GraphCaller::RecurseType recurse_type,
         fill_anchors.place(sites);
         fill_anchors.resolve_reads(*settings.read_source);
     }
-    release_reads();
+    const bool keeps_reads_for_proposal =
+        (read_consensus.enabled() || assembly.enabled()) && linker.enabled();
+    if (!keeps_reads_for_proposal) {
+        release_reads();
+    }
 
     // Round 1's linkage pass, then read phasing and any further rounds, then the render.
     run_linkage_pass();

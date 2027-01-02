@@ -5,6 +5,7 @@
  * The step of the read-likelihood caller that puts the alleles a proposer builds into the calls.
  */
 
+#include <cstdint>
 #include <functional>
 #include <iostream>
 #include <optional>
@@ -26,6 +27,10 @@ struct CommitCounts {
     size_t runs_treated = 0;
     /// Those that became one site.
     size_t runs_merged = 0;
+    /// Multi-site merges refused because the merged site lost too many spanning reads.
+    size_t runs_refused_low_span = 0;
+    /// Multi-site merges refused because a called edit between members would be lost.
+    size_t runs_refused_edit_loss = 0;
     /// Snarls that gained an allele, and sites made of a run.
     size_t sites_changed = 0;
     /// Those whose chosen genotype has a proposed allele, after the last linkage pass.
@@ -114,6 +119,41 @@ public:
     /// them, and nothing else reads them then. They are kept unless this says otherwise.
     void set_keep_realigned(bool keep) { keep_realigned = keep; }
 
+    /// Set the genotype of `site` to `genotype`, one allele per strand, and pin its score to it
+    /// (`ReadLikelihoodCallInfo::pinned`): the score keeps that genotype alone, at the likelihood
+    /// the reads gave it, so that the linkage model chooses it. Leave the site as it is where it
+    /// has no read-likelihood score or `genotype` is not of its ploidy.
+    static void pin_genotype(StagedSite& site, vector<int> genotype);
+
+    /// Return whether a merged multi-site run loses more than `max_loss_fraction` of its spanning
+    /// reads relative to the minimum spanning read count of its member sites. Returns false when the run has fewer than two
+    /// members, `merged` or any member lacks a read-likelihood score, or the minimum member
+    /// spanning read count is below `min_member_reads`.
+    static bool loses_spanning_reads(const vector<StagedSite*>& sites, const SiteRun& run,
+                                     const StagedSite& merged, uint32_t min_member_reads = 10,
+                                     double max_loss_fraction = 0.40);
+
+    /// Return whether `build_site` should still construct and re-genotype a site when no new
+    /// traversal was added to `across`. Widened runs are always built; a multi-site HiFi run
+    /// (`hifi_hp_model`) is also built when a proposal matches an existing allele (such as REF)
+    /// that differs from what a strand was called as.
+    static bool should_build_without_new_walk(bool assembled, const SiteRun& run,
+                                              bool proposal_changes_called, bool hifi_hp_model);
+
+    /// Expand `absorbed_parents` through `staged_sites.children_of()` into `absorbed` using each
+    /// child's current `record_key`, so children replaced in place during the same commit pass
+    /// are removed instead of orphaned with a dangling `parent_record_key`.
+    static void expand_absorbed_parents(StagedSiteTable& staged_sites,
+                                        const unordered_set<size_t>& absorbed_parents,
+                                        unordered_set<size_t>& absorbed);
+
+    /// Return whether `edit` should be absorbed by `merged`: true when `edit` is uncalled,
+    /// or when every called alt allele's post-edit node sequence is spelled verbatim by the
+    /// matching called allele(s) of `merged` (requiring both strands when `edit` is homozygous
+    /// alt).
+    static bool edit_covered_by_merged(const HandleGraph& graph, const PhaseTable& phases,
+                                       const StagedSite& edit, const StagedSite& merged);
+
 private:
     /// Make the one site that `proposed.run`, of `sites`, becomes, with what each strand is
     /// called as across the run and each proposal as its alleles, and genotype it, into
@@ -121,9 +161,11 @@ private:
     /// proposal is a new allele, or the site could not be genotyped. With `pin`, an assembled
     /// site's genotype is then set, each strand taking its proposal, or what it is called as
     /// where it has none, and its score is pinned to it (`ReadLikelihoodCallInfo::pinned`).
-    static void build_site(const Parts& parts, const AlleleSplicer& splicer,
-                           const vector<StagedSite*>& sites, const StringAlignerParams& aligner,
-                           SiteProposals& proposed, bool pin = false);
+    static void build_site(
+        const Parts& parts, const AlleleSplicer& splicer, const vector<StagedSite*>& sites,
+        const StringAlignerParams& aligner, SiteProposals& proposed, bool pin = false,
+        const unordered_map<size_t, StagedSite*>* staged_by_key = nullptr,
+        const unordered_map<nid_t, vector<const StagedSite*>>* edit_sites_on = nullptr);
 
     /**
      * File the site of each of `proposed` in place of its run's first member, in the order of

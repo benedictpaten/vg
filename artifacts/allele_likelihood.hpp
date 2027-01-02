@@ -30,6 +30,7 @@
 #include "site_read_source.hpp"
 #include "site_values.hpp"
 #include "anchor_pins.hpp"
+#include "hp_likelihood.hpp"
 #include "read_phasing.hpp"
 #include "../src/alignment_scorer.hpp"
 #include "../src/handle.hpp"
@@ -54,6 +55,14 @@ struct AlleleLikelihoodParams {
      * is applied after the integer alignment score is converted to nats, so it can be fractional.
      */
     double insertion_gap_nats = 0.0;
+
+    /// Optional empirical shasta2 homopolymer error model for exact run-length log-likelihoods
+    /// on pure homopolymer snarls and HP-bearing indel alleles.
+    shared_ptr<const HomopolymerModel> hp_model;
+
+    /// Align spanning reads directly against allele sequences on short pure-panel indel snarls
+    /// (length-differing alleles up to 1500 bp, <= 16 walks, non-HP sites).
+    bool align_panel_indels = false;
 
     /**
      * The rate at which a read shows an insertion that the sequence it was read from lacks, per
@@ -257,6 +266,18 @@ public:
         return {};
     }
 
+    virtual vector<SpanningRead> spanning_reads(const MaterializedSite& site,
+                                                size_t* start_flank_out,
+                                                size_t* end_flank_out) const {
+        if (start_flank_out != nullptr) {
+            *start_flank_out = 0;
+        }
+        if (end_flank_out != nullptr) {
+            *end_flank_out = 0;
+        }
+        return spanning_reads(site);
+    }
+
     /**
      * Set whether `compute` fetches a site's reads with `SiteReadSource::for_each_read`, as it
      * does at first, or with `for_each_read_uncounted`, which adds nothing to the source's
@@ -307,13 +328,19 @@ public:
      * the score is known to be below `at_least`.
      */
     virtual optional<double> sequence_nats(const string& /*bases*/, const string& /*sequence*/,
-                                           optional<double> /*at_least*/ = std::nullopt) const {
+                                           optional<double> /*at_least*/ = std::nullopt,
+                                           const string* /*before_flank*/ = nullptr,
+                                           const string* /*after_flank*/ = nullptr,
+                                           int /*read_strand*/ = HP_STRAND_UNKNOWN) const {
         return std::nullopt;
     }
 
     /// Return the most nats by which one read can favour one allele over another: the least
     /// chance that a read is mismapped bounds its say. The default is 0.
     virtual double read_clamp() const { return 0.0; }
+
+    /// Return the empirical homopolymer error model, or null if none is configured.
+    virtual const HomopolymerModel* hp_model() const { return nullptr; }
 };
 
 /**
@@ -383,13 +410,21 @@ public:
                                   int region_ploidy) override;
 
     vector<SpanningRead> spanning_reads(const MaterializedSite& site) const override;
+    vector<SpanningRead> spanning_reads(const MaterializedSite& site,
+                                        size_t* start_flank_out,
+                                        size_t* end_flank_out) const override;
 
     void set_counted_fetches(bool counted) override { counted_fetches = counted; }
 
     void hold_first_fetch(bool on) const override;
 
     optional<double> sequence_nats(const string& bases, const string& sequence,
-                                   optional<double> at_least = std::nullopt) const override;
+                                   optional<double> at_least = std::nullopt,
+                                   const string* before_flank = nullptr,
+                                   const string* after_flank = nullptr,
+                                   int read_strand = HP_STRAND_UNKNOWN) const override;
+
+    const HomopolymerModel* hp_model() const override { return params.hp_model.get(); }
 
     double read_clamp() const override { return -std::log(params.min_mismap_prob); }
 
@@ -515,7 +550,8 @@ protected:
                                  const unordered_set<nid_t>& boundary_nodes,
                                  const SiteAlleles& alleles, vector<ReadStep>& read_steps,
                                  Alignment& flipped,
-                                 vector<ReadStep>* own_steps = nullptr) const;
+                                 vector<ReadStep>* own_steps = nullptr,
+                                 const unordered_set<nid_t>* extra_span_nodes = nullptr) const;
 
     /**
      * Score the read's own edits on a node the read and the allele share.
@@ -673,12 +709,21 @@ protected:
         string bases;
         /// The read's score on the two boundary nodes, in nats.
         double boundary = 0.0;
+        /// Strand of the oriented read relative to the snarl (for `HomopolymerModel`).
+        int read_strand = HP_STRAND_UNKNOWN;
+        /// Number of leading bases of each widened allele interior not covered by this read.
+        size_t start_trim = 0;
+        /// Number of trailing bases of each widened allele interior not covered by this read.
+        size_t end_trim = 0;
     };
 
     /// Return what a read that spans a snarl with a sequence allele has between the bounds, or
     /// nothing if it has more bases there than `sequence_allele_max_bases`.
     optional<SpannedBases> spanned_bases(const Alignment& aln, const vector<ReadStep>& read_steps,
-                                         const EditAlignmentScorer& read_scorer) const;
+                                         const EditAlignmentScorer& read_scorer,
+                                         int read_strand = HP_STRAND_UNKNOWN,
+                                         size_t start_len = 0, size_t start_flank = 0,
+                                         size_t end_flank = 0) const;
 
     /**
      * Fill `row` with the ln-likelihood under each allele of a read that spans a snarl with a

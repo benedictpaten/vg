@@ -340,8 +340,35 @@ TEST_CASE("plegma builds the consensus of the reads where vg has it", "[read_con
 
     // Loading a missing homopolymer model fails cleanly with a message.
     string error;
-    REQUIRE(!load_plegma_model("/nonexistent/plegma_hp_model.csv", error));
+    REQUIRE(!parse_plegma_model("not,a,valid,csv\n", error));
     REQUIRE(!error.empty());
+
+    // Parsing a homopolymer model from memory validates cleanly when plegma is available,
+    // and fails cleanly with a descriptive error otherwise or on invalid text.
+    const string invalid_csv = "not a shasta2 csv\n";
+    REQUIRE(!parse_plegma_model(invalid_csv, error));
+    REQUIRE(!error.empty());
+    string minimal_csv = "base,strand,left,right,n,m,count,probability,logProbabilityDb\n";
+    for (char b : string("ACGT")) {
+        for (int s = 0; s < 2; ++s) {
+            for (int n = 2; n <= 3; ++n) {
+                for (int m = 0; m <= 4; ++m) {
+                    const char* prob = (m == n) ? "0.9" : "0.025";
+                    const char* db = (m == n) ? "-0.45757" : "-16.0206";
+                    minimal_csv += string(1, b) + "," + std::to_string(s) + ",*,*,"
+                                   + std::to_string(n) + "," + std::to_string(m) + ",100,"
+                                   + prob + "," + db + "\n";
+                }
+            }
+        }
+    }
+    if (have_plegma()) {
+        REQUIRE(parse_plegma_model(minimal_csv, error) != nullptr);
+        REQUIRE(error.empty());
+    } else {
+        REQUIRE(parse_plegma_model(minimal_csv, error) == nullptr);
+        REQUIRE(!error.empty());
+    }
 
     // homopolymer_min_run = 0 disables keeping the backbone's run length.
     const vector<string> shorter(6, string("GCTAT") + string(9, 'A') + "TCGAG");
@@ -374,6 +401,18 @@ TEST_CASE("plegma builds the consensus of the reads where vg has it", "[read_con
         REQUIRE(read_consensus(hp_edge_reads, "TTTTCAG", flanked, flank_l + "GAT", flank_r)
                 == "TTTCAG");
     }
+}
+
+
+TEST_CASE("homopolymer_min_run 0 does not enable repeat_consensus_ext",
+          "[read_consensus]") {
+    ReadConsensusParams params;
+    REQUIRE(!params.use_repeat_consensus_ext());
+    params.homopolymer_min_run = 0;
+    params.keep_homopolymer_lengths = false;
+    REQUIRE(!params.use_repeat_consensus_ext());
+    params.repeat_consensus_ext = true;
+    REQUIRE(params.use_repeat_consensus_ext());
 }
 
 }

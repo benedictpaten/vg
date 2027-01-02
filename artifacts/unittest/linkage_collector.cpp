@@ -1021,5 +1021,58 @@ TEST_CASE("A het whose other allele is a mutation on either of two like haplotyp
     REQUIRE(c.mutated_strands() == 1);
 }
 
+TEST_CASE("Linkage SNV guard blocks weak SNV overrides from pass 1 and leaves MNPs/low-depth open",
+          "[linkage_collector]") {
+    auto run_case = [](double min_gqn, bool is_snv, size_t read_depth, size_t* blocked_out) {
+        LinkageModel::Params p;
+        p.freq_prior = 5.0;
+        p.weight = 2.0;
+        p.snv_min_override_gqn = min_gqn;
+        LinkageCollector c(p, 4);
+        // Panel favors 0/0 strongly, while reads favor 0/1 by 6 nats out of achievable_gap 6.
+        const map<vector<int>, double> gls{{{0, 0}, -6.0}, {{0, 1}, 0.0}, {{1, 1}, -30.0}};
+        record_dense(c, "chr1", 1000, 2, {0.0, -20.0, -20.0}, {0, 0, 0, 0}, 0, 0, 1, 1.0);
+        c.record(SiteLocus{"chr1", 1100}, gls, {0, 0, 0, 0},
+                 LinkageCollector::DirectCall{
+                     .called_i = 0,
+                     .called_j = 1,
+                     .ploidy = 2,
+                     .quality = LinkageCollector::DirectQuality{
+                         .explained_share = 1.0,
+                         .gq_factor = 1.0,
+                         .achievable_gap = 6.0,
+                     },
+                 },
+                 2,
+                 LinkageCollector::SiteContext{
+                     .is_snv = is_snv,
+                     .read_depth = read_depth,
+                 });
+        record_dense(c, "chr1", 1200, 2, {0.0, -20.0, -20.0}, {0, 0, 0, 0}, 0, 0, 3, 1.0);
+        c.resolve_level(0, true);
+        if (blocked_out != nullptr) {
+            *blocked_out = c.snv_overrides_blocked();
+        }
+        int a = -1, b = -1;
+        size_t ploidy = 0;
+        REQUIRE(c.chosen_traversals(2, &a, &b, &ploidy));
+        return pair<int, int>{a, b};
+    };
+
+    size_t blocked = 0;
+    // Enabled guard blocks the weak override of a depth>=5 SNV from pass 1.
+    REQUIRE(run_case(-0.5, true, 20, &blocked) == pair<int, int>{0, 1});
+    REQUIRE(blocked == 1);
+    // Disabled guard allows linkage to override to 0/0.
+    REQUIRE(run_case(-1.0, true, 20, &blocked) == pair<int, int>{0, 0});
+    REQUIRE(blocked == 0);
+    // MNP (is_snv=false) is not blocked.
+    REQUIRE(run_case(-0.5, false, 20, &blocked) == pair<int, int>{0, 0});
+    REQUIRE(blocked == 0);
+    // Low-depth site (< 5 reads) is not blocked.
+    REQUIRE(run_case(-0.5, true, 4, &blocked) == pair<int, int>{0, 0});
+    REQUIRE(blocked == 0);
+}
+
 }
 }

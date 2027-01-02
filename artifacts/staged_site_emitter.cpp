@@ -36,6 +36,11 @@ static const char* const FB_HEADER_LINE =
     "strands that carry the ALT; 0 where none are, and . where the ALT's bases cannot be placed "
     "on the rebuilt allele. The exact stretches are in the --marks-out file\">";
 
+/// The header line of INFO/PINNED.
+static const char* const PINNED_HEADER_LINE =
+    "##INFO=<ID=PINNED,Number=0,Type=Flag,Description=\"Genotype pinned by read consensus or "
+    "assembly rather than per-allele likelihoods; GQ, GQN, GP, and AD are missing (.)\">";
+
 /// The header line of INFO/CR.
 static const char* const CR_HEADER_LINE =
     "##INFO=<ID=CR,Number=0,Type=Flag,Description=\"Read consensus (--read-consensus): the "
@@ -81,6 +86,9 @@ void StagedSiteEmitter::add_header_lines(bool off_panel) {
     }
     if (options.consensus_alleles) {
         output.add_info_line(CR_HEADER_LINE);
+    }
+    if (options.consensus_alleles || options.assembled_alleles) {
+        output.add_info_line(PINNED_HEADER_LINE);
     }
     if (options.assembled_alleles) {
         output.add_info_line(AS_HEADER_LINE);
@@ -153,6 +161,9 @@ RecordRenderer::WrittenAlleles StagedSiteEmitter::write_site(StagedSite& site,
             }
             if (assembled_called) {
                 record.infoFlags["AS"] = true;
+            }
+            if (site.score->pinned) {
+                record.infoFlags["PINNED"] = true;
             }
         });
     site.spliced.reset();

@@ -19,6 +19,8 @@
 #include "../../src/sorted_vcf_writer.hpp"
 #include "../../src/utility.hpp"
 #include "support/decomposition_pair.hpp"
+#include "support/nested_graph.hpp"
+#include "../plegma_consensus.hpp"
 
 #include <bdsg/hash_graph.hpp>
 #include <bdsg/overlays/path_position_overlays.hpp>
@@ -1176,6 +1178,641 @@ TEST_CASE("Two snarls the reads assemble to insertions are a unit proposed acros
         REQUIRE(counts[3] == "0");
         REQUIRE(called.committed.assembled_filed == 0);
         REQUIRE(record_of(called.records, ">1>10").empty());
+    }
+}
+
+
+TEST_CASE("ReadConsensusStep::propose falls back to members, retries refused widened single snarls, and resolves conflicts",
+          "[read_consensus_step]") {
+    using namespace vg::multipass;
+    auto add_phase = [](PhaseTable& phases, size_t key, int t0, int t1) {
+        PhaseCall call;
+        call.record_key = key;
+        call.contig = "ref";
+        call.trav_first = t0;
+        call.trav_second = t1;
+        call.ploidy = 2;
+        phases.calls().push_back(call);
+    };
+
+    SECTION("multi-site run refused for edit-loss or low-span falls back to member snarls") {
+        bdsg::HashGraph raw;
+        const handle_t h1 = raw.create_handle("CCGGAATTCCGG", 1);
+        const handle_t h2 = raw.create_handle("G", 2);
+        const handle_t h3 = raw.create_handle("A", 3);
+        const handle_t h4 = raw.create_handle("TTGGCCAATTGG", 4);
+        const handle_t h5 = raw.create_handle("G", 5);
+        const handle_t h6 = raw.create_handle("A", 6);
+        const handle_t h7 = raw.create_handle("AACCTTGGCCAA", 7);
+        raw.create_edge(h1, h2); raw.create_edge(h1, h3);
+        raw.create_edge(h2, h4); raw.create_edge(h3, h4);
+        raw.create_edge(h4, h5); raw.create_edge(h4, h6);
+        raw.create_edge(h5, h7); raw.create_edge(h6, h7);
+        path_handle_t refp = raw.create_path_handle("ref");
+        for (handle_t h : {h1, h2, h4, h5, h7}) {
+            raw.append_step(refp, h);
+        }
+        bdsg::PositionOverlay graph(&raw);
+        IntegratedSnarlFinder finder(raw);
+        DecompositionPair pair(raw, finder);
+        EditSnarlDecompositionOverlay overlay(pair.distance_index, raw);
+
+        InMemorySiteReadSource source;
+        ReadStrandTable read_strands;
+        const string ins0 = "ACGTACGTACGT";
+        const string ins1 = "TGCATGCATGCA";
+        for (int i = 0; i < 12; ++i) {
+            source.add(read_with(raw, "r_" + std::to_string(i), {1, 2, 4, 5, 7},
+                                 {{2, ins0}, {5, ins1}}));
+        }
+        QualAdjAlignmentScorer qual_scorer;
+        MatrixAlignmentScorer plain_scorer;
+        AlleleLikelihoodParams scoring;
+        GraphAlignedAlleleLikelihoodCalculator calc(graph, source, qual_scorer, plain_scorer, scoring);
+        ReadLikelihoodSnarlCaller genotyper(calc);
+
+        PhaseTable phases;
+        add_phase(phases, 1, 0, 0);
+        add_phase(phases, 2, 0, 0);
+        phases.freeze_for_render(true);
+        AlleleSplicer splicer(graph, overlay, phases);
+
+        StagedSiteTable staged;
+        staged.start(1);
+        auto make_site = [&](size_t key, nid_t s, nid_t e, handle_t a0, handle_t a1) {
+            StagedSite st;
+            st.record_key = key;
+            st.net = find_snarl(overlay, raw, s, e);
+            st.alleles.ref_allele = 0;
+            st.alleles.walks = {{raw.get_handle(s), a0, raw.get_handle(e)},
+                                {raw.get_handle(s), a1, raw.get_handle(e)}};
+            st.genotype = {0, 0};
+            st.ploidy = 2;
+            st.reference.path_name = "ref";
+            st.score = std::make_unique<SiteScore>();
+            st.score->n_reads = 12;
+            return st;
+        };
+        staged.add_top_level(make_site(1, 1, 4, h2, h3));
+        staged.add_top_level(make_site(2, 4, 7, h5, h6));
+        const auto by_key = staged.by_key();
+        vector<StagedSite*> snarls{by_key.at(1), by_key.at(2)};
+
+        ProposalParts parts;
+        parts.graph = &graph;
+        parts.sites = &overlay;
+        parts.genotyper = &genotyper;
+        parts.phase_table = &phases;
+        parts.read_strands = &read_strands;
+        parts.staged_sites = &staged;
+        parts.read_source = &source;
+
+        ReadConsensusStep::Selection sel;
+        sel.alone.resize(2);
+        sel.alone[0].measured = sel.alone[0].can_disagree = true;
+        sel.alone[1].measured = sel.alone[1].can_disagree = true;
+        sel.tested = {ReadConsensusStep::Run{{0, 1}, {{h4}}}};
+        sel.work = {ReadConsensusStep::Work{1, false, 0}};
+
+        for (const bool use_edit_loss : {true, false}) {
+            ReadConsensusOptions opts;
+            opts.enabled = true;
+            opts.consensus.method = ConsensusMethod::vote;
+            ReadConsensusStep step;
+            step.set_options(opts);
+            size_t run_refusals = 0;
+            size_t member_builds = 0;
+            auto build = [&](SiteProposals& p) {
+                if (p.run.members.size() > 1) {
+                    if (use_edit_loss) {
+                        p.refused_edit_loss = true;
+                    } else {
+                        p.refused_low_span = true;
+                    }
+                    ++run_refusals;
+                } else {
+                    ++member_builds;
+                }
+            };
+            vector<SiteProposals> out = step.propose(parts, splicer, snarls, sel, build);
+            REQUIRE(run_refusals == 1);
+            REQUIRE(member_builds == 2);
+            bool saw_refused_run = false;
+            size_t accepted_singles = 0;
+            for (const SiteProposals& p : out) {
+                if (p.run.members.size() > 1) {
+                    saw_refused_run = use_edit_loss ? p.refused_edit_loss : p.refused_low_span;
+                } else if (!p.refused_edit_loss && !p.refused_low_span) {
+                    ++accepted_singles;
+                }
+            }
+            REQUIRE(saw_refused_run);
+            REQUIRE(accepted_singles == 2);
+        }
+    }
+
+    SECTION("refused widened single snarl retries narrow and preserves wide-window long-read counts") {
+        if (!have_plegma()) {
+            return;
+        }
+        bdsg::HashGraph raw;
+        const handle_t h1 = raw.create_handle("CCGGAATTCCGG", 1);
+        const handle_t h2 = raw.create_handle("ATATATATATAT", 2);
+        const handle_t h3 = raw.create_handle("ATATATATATAT", 3);
+        const handle_t h4 = raw.create_handle("G", 4);
+        const handle_t h5 = raw.create_handle("A", 5);
+        const handle_t h6 = raw.create_handle("TTGGCCAATTGG", 6);
+        raw.create_edge(h1, h2); raw.create_edge(h2, h3);
+        raw.create_edge(h3, h4); raw.create_edge(h3, h5);
+        raw.create_edge(h4, h6); raw.create_edge(h5, h6);
+        path_handle_t refp = raw.create_path_handle("ref");
+        for (handle_t h : {h1, h2, h3, h4, h6}) {
+            raw.append_step(refp, h);
+        }
+        bdsg::PositionOverlay graph(&raw);
+        IntegratedSnarlFinder finder(raw);
+        DecompositionPair pair(raw, finder);
+        EditSnarlDecompositionOverlay overlay(pair.distance_index, raw);
+
+        InMemorySiteReadSource source;
+        ReadStrandTable read_strands;
+        const string ins = "CGTACGTACGTA";
+        for (int i = 0; i < 12; ++i) {
+            source.add(read_with(raw, "w_" + std::to_string(i), {1, 2, 3, 4, 6}, {{4, ins}}));
+        }
+        source.add(read_with(raw, "w_long", {1, 2, 3, 4, 6}, {{2, string(80, 'C')}}));
+
+        QualAdjAlignmentScorer qual_scorer;
+        MatrixAlignmentScorer plain_scorer;
+        AlleleLikelihoodParams scoring;
+        scoring.sequence_allele_max_bases = 60;
+        GraphAlignedAlleleLikelihoodCalculator calc(graph, source, qual_scorer, plain_scorer, scoring);
+        ReadLikelihoodSnarlCaller genotyper(calc);
+
+        PhaseTable phases;
+        add_phase(phases, 1, 0, 0);
+        phases.freeze_for_render(true);
+        AlleleSplicer splicer(graph, overlay, phases);
+
+        StagedSiteTable staged;
+        staged.start(1);
+        StagedSite st;
+        st.record_key = 1;
+        st.net = find_snarl(overlay, raw, 3, 6);
+        st.alleles.ref_allele = 0;
+        st.alleles.walks = {{h3, h4, h6}, {h3, h5, h6}};
+        st.genotype = {0, 0};
+        st.ploidy = 2;
+        st.reference.path_name = "ref";
+        st.score = std::make_unique<SiteScore>();
+        st.score->n_reads = 13;
+        staged.add_top_level(std::move(st));
+        const auto by_key = staged.by_key();
+        vector<StagedSite*> snarls{by_key.at(1)};
+
+        ProposalParts parts;
+        parts.graph = &graph;
+        parts.sites = &overlay;
+        parts.genotyper = &genotyper;
+        parts.phase_table = &phases;
+        parts.read_strands = &read_strands;
+        parts.staged_sites = &staged;
+        parts.read_source = &source;
+
+        ReadConsensusStep::Selection sel;
+        sel.alone.resize(1);
+        sel.alone[0].measured = sel.alone[0].can_disagree = true;
+        sel.work = {ReadConsensusStep::Work{3, true, 0}};
+
+        ReadConsensusOptions opts;
+        opts.enabled = true;
+        opts.consensus.method = ConsensusMethod::plegma;
+        opts.consensus.repeat_consensus_ext = true;
+        ReadConsensusStep step;
+        step.set_options(opts);
+
+        size_t widened_refusals = 0;
+        size_t narrow_accepts = 0;
+        auto build = [&](SiteProposals& p) {
+            if (p.run.extended()) {
+                p.refused_edit_loss = true;
+                ++widened_refusals;
+            } else {
+                ++narrow_accepts;
+            }
+        };
+        vector<SiteProposals> out = step.propose(parts, splicer, snarls, sel, build);
+        REQUIRE(widened_refusals == 1);
+        REQUIRE(narrow_accepts == 1);
+        REQUIRE(out.size() == 1);
+        REQUIRE_FALSE(out[0].run.extended());
+        REQUIRE_FALSE(out[0].refused_edit_loss);
+        REQUIRE(step.counts().long_reads.times >= 1);
+    }
+
+    SECTION("conflicting widened proposals retry narrow and preserve refusal counts") {
+        if (!have_plegma()) {
+            return;
+        }
+        bdsg::HashGraph raw;
+        const handle_t h1 = raw.create_handle("CCGGAATTCCGG", 1);
+        const handle_t h2 = raw.create_handle("G", 2);
+        const handle_t h3 = raw.create_handle("A", 3);
+        const handle_t h4 = raw.create_handle("ATATATATATAT", 4);
+        const handle_t h5 = raw.create_handle("ATATATATATAT", 5);
+        const handle_t h6 = raw.create_handle("ATATATATATAT", 6);
+        const handle_t h7 = raw.create_handle("G", 7);
+        const handle_t h8 = raw.create_handle("A", 8);
+        const handle_t h9 = raw.create_handle("TTGGCCAATTGG", 9);
+        raw.create_edge(h1, h2); raw.create_edge(h1, h3);
+        raw.create_edge(h2, h4); raw.create_edge(h3, h4);
+        raw.create_edge(h4, h5); raw.create_edge(h5, h6);
+        raw.create_edge(h6, h7); raw.create_edge(h6, h8);
+        raw.create_edge(h7, h9); raw.create_edge(h8, h9);
+        path_handle_t refp = raw.create_path_handle("ref");
+        for (handle_t h : {h1, h2, h4, h5, h6, h7, h9}) {
+            raw.append_step(refp, h);
+        }
+        bdsg::PositionOverlay graph(&raw);
+        IntegratedSnarlFinder finder(raw);
+        DecompositionPair pair(raw, finder);
+        EditSnarlDecompositionOverlay overlay(pair.distance_index, raw);
+
+        InMemorySiteReadSource source;
+        ReadStrandTable read_strands;
+        for (int i = 0; i < 12; ++i) {
+            source.add(read_with(raw, "c_" + std::to_string(i), {1, 2, 4, 5, 6, 7, 9},
+                                 {{2, "ACGTACGTACGT"}, {7, "TGCATGCATGCA"}}));
+        }
+        QualAdjAlignmentScorer qual_scorer;
+        MatrixAlignmentScorer plain_scorer;
+        AlleleLikelihoodParams scoring;
+        GraphAlignedAlleleLikelihoodCalculator calc(graph, source, qual_scorer, plain_scorer, scoring);
+        ReadLikelihoodSnarlCaller genotyper(calc);
+
+        PhaseTable phases;
+        add_phase(phases, 1, 0, 0);
+        add_phase(phases, 2, 0, 0);
+        phases.freeze_for_render(true);
+        AlleleSplicer splicer(graph, overlay, phases);
+
+        StagedSiteTable staged;
+        staged.start(1);
+        auto make_site = [&](size_t key, nid_t s, nid_t e, handle_t a0, handle_t a1) {
+            StagedSite st;
+            st.record_key = key;
+            st.net = find_snarl(overlay, raw, s, e);
+            st.alleles.ref_allele = 0;
+            st.alleles.walks = {{raw.get_handle(s), a0, raw.get_handle(e)},
+                                {raw.get_handle(s), a1, raw.get_handle(e)}};
+            st.genotype = {0, 0};
+            st.ploidy = 2;
+            st.reference.path_name = "ref";
+            st.score = std::make_unique<SiteScore>();
+            st.score->n_reads = 12;
+            return st;
+        };
+        staged.add_top_level(make_site(1, 1, 4, h2, h3));
+        staged.add_top_level(make_site(2, 6, 9, h7, h8));
+        const auto by_key = staged.by_key();
+        vector<StagedSite*> snarls{by_key.at(1), by_key.at(2)};
+
+        ProposalParts parts;
+        parts.graph = &graph;
+        parts.sites = &overlay;
+        parts.genotyper = &genotyper;
+        parts.phase_table = &phases;
+        parts.read_strands = &read_strands;
+        parts.staged_sites = &staged;
+        parts.read_source = &source;
+
+        ReadConsensusStep::Selection sel;
+        sel.alone.resize(2);
+        sel.alone[0].measured = sel.alone[0].can_disagree = true;
+        sel.alone[1].measured = sel.alone[1].can_disagree = true;
+        sel.work = {ReadConsensusStep::Work{1, true, 0}, ReadConsensusStep::Work{6, true, 1}};
+
+        for (const bool refuse_retry : {false, true}) {
+            ReadConsensusOptions opts;
+            opts.enabled = true;
+            opts.consensus.method = ConsensusMethod::plegma;
+            opts.consensus.repeat_consensus_ext = true;
+            ReadConsensusStep step;
+            step.set_options(opts);
+            size_t widened_seen = 0;
+            size_t narrow_retries = 0;
+            auto build = [&](SiteProposals& p) {
+                if (p.run.extended()) {
+                    ++widened_seen;
+                } else {
+                    ++narrow_retries;
+                    if (refuse_retry) {
+                        p.refused_low_span = true;
+                    }
+                }
+            };
+            vector<SiteProposals> out = step.propose(parts, splicer, snarls, sel, build);
+            REQUIRE(widened_seen >= 2);
+            REQUIRE(narrow_retries >= 1);
+            if (!refuse_retry) {
+                REQUIRE(out.size() == 2);
+                REQUIRE(out[0].run.extended());
+                REQUIRE_FALSE(out[1].run.extended());
+                REQUIRE_FALSE(out[1].refused_low_span);
+            } else {
+                bool saw_refused_retry = false;
+                for (const SiteProposals& p : out) {
+                    if (!p.run.extended() && p.refused_low_span) {
+                        saw_refused_retry = true;
+                    }
+                }
+                REQUIRE(saw_refused_retry);
+            }
+        }
+    }
+
+    SECTION("narrow retry replaces refused wide finding when narrow window confirms alleles") {
+        if (!have_plegma()) {
+            return;
+        }
+        bdsg::HashGraph raw;
+        const handle_t h1 = raw.create_handle("CCGGAATTCCGG", 1);
+        const handle_t h2 = raw.create_handle("ATATATATATAT", 2);
+        const handle_t h3 = raw.create_handle("G", 3);
+        const handle_t h4 = raw.create_handle("A", 4);
+        const handle_t h5 = raw.create_handle("ATATATATATAT", 5);
+        const handle_t h6 = raw.create_handle("TTGGCCAATTGG", 6);
+        raw.create_edge(h1, h2); raw.create_edge(h2, h3); raw.create_edge(h2, h4);
+        raw.create_edge(h3, h5); raw.create_edge(h4, h5); raw.create_edge(h5, h6);
+        path_handle_t refp = raw.create_path_handle("ref");
+        for (handle_t h : {h1, h2, h3, h5, h6}) {
+            raw.append_step(refp, h);
+        }
+        bdsg::PositionOverlay graph(&raw);
+        IntegratedSnarlFinder finder(raw);
+        DecompositionPair pair(raw, finder);
+        EditSnarlDecompositionOverlay overlay(pair.distance_index, raw);
+
+        InMemorySiteReadSource source;
+        ReadStrandTable read_strands;
+        for (int i = 0; i < 12; ++i) {
+            // Reads carry the called allele inside the narrow snarl (3), plus a difference
+            // only in the widened outer flank (1), so wide triggers a proposal while narrow confirms.
+            source.add(read_with(raw, "nr_" + std::to_string(i), {1, 2, 3, 5, 6},
+                                 {{1, "ACGTACGT"}}));
+        }
+        QualAdjAlignmentScorer qual_scorer;
+        MatrixAlignmentScorer plain_scorer;
+        AlleleLikelihoodParams scoring;
+        GraphAlignedAlleleLikelihoodCalculator calc(graph, source, qual_scorer, plain_scorer, scoring);
+        ReadLikelihoodSnarlCaller genotyper(calc);
+
+        PhaseTable phases;
+        add_phase(phases, 1, 0, 0);
+        phases.freeze_for_render(true);
+        AlleleSplicer splicer(graph, overlay, phases);
+
+        StagedSiteTable staged;
+        staged.start(1);
+        StagedSite st;
+        st.record_key = 1;
+        st.net = find_snarl(overlay, raw, 2, 5);
+        st.alleles.ref_allele = 0;
+        st.alleles.walks = {{h2, h3, h5}, {h2, h4, h5}};
+        st.genotype = {0, 0};
+        st.ploidy = 2;
+        st.reference.path_name = "ref";
+        st.score = std::make_unique<SiteScore>();
+        st.score->n_reads = 12;
+        staged.add_top_level(std::move(st));
+        const auto by_key = staged.by_key();
+        vector<StagedSite*> snarls{by_key.at(1)};
+
+        ProposalParts parts;
+        parts.graph = &graph;
+        parts.sites = &overlay;
+        parts.genotyper = &genotyper;
+        parts.phase_table = &phases;
+        parts.read_strands = &read_strands;
+        parts.staged_sites = &staged;
+        parts.read_source = &source;
+
+        ReadConsensusStep::Selection sel;
+        sel.alone.resize(1);
+        sel.alone[0].measured = sel.alone[0].can_disagree = true;
+        sel.work = {ReadConsensusStep::Work{2, true, 0}};
+
+        ReadConsensusOptions opts;
+        opts.enabled = true;
+        opts.consensus.method = ConsensusMethod::plegma;
+        opts.consensus.repeat_consensus_ext = true;
+        ReadConsensusStep step;
+        step.set_options(opts);
+
+        size_t widened_refusals = 0;
+        auto build = [&](SiteProposals& p) {
+            if (p.run.extended()) {
+                p.refused_low_span = true;
+                ++widened_refusals;
+            }
+        };
+        vector<SiteProposals> out = step.propose(parts, splicer, snarls, sel, build);
+        REQUIRE(widened_refusals == 1);
+        // Narrow retry confirmed the existing alleles (!treats()) and replaced the refused wide
+        // finding so no refused proposal remains.
+        REQUIRE(out.empty());
+    }
+
+    SECTION("examine_run spells called edits on junction nodes without spurious consensus gain") {
+        if (!have_plegma()) {
+            return;
+        }
+        bdsg::HashGraph raw;
+        const handle_t h1 = raw.create_handle("CCGGAATTCCGG", 1);
+        const handle_t h2 = raw.create_handle("G", 2);
+        const handle_t h3 = raw.create_handle("A", 3);
+        const handle_t h4 = raw.create_handle("CCAATTGG", 4);
+        const handle_t h5 = raw.create_handle("TTGCAACCGGTT", 5);
+        const handle_t h6 = raw.create_handle("GGTTCCAA", 6);
+        const handle_t h7 = raw.create_handle("G", 7);
+        const handle_t h8 = raw.create_handle("A", 8);
+        const handle_t h9 = raw.create_handle("GGTTCCAATTGG", 9);
+        raw.create_edge(h1, h2); raw.create_edge(h1, h3);
+        raw.create_edge(h2, h4); raw.create_edge(h3, h4);
+        raw.create_edge(h4, h5); raw.create_edge(h5, h6);
+        raw.create_edge(h6, h7); raw.create_edge(h6, h8);
+        raw.create_edge(h7, h9); raw.create_edge(h8, h9);
+        path_handle_t refp = raw.create_path_handle("ref");
+        for (handle_t h : {h1, h2, h4, h5, h6, h7, h9}) {
+            raw.append_step(refp, h);
+        }
+        bdsg::PositionOverlay graph(&raw);
+        IntegratedSnarlFinder finder(raw);
+        DecompositionPair pair(raw, finder);
+        EditSnarlDecompositionOverlay overlay(pair.distance_index, raw);
+
+        // Reads carry a 12 bp insertion strictly inside junction node 5 between snarls (1,4) and (6,9).
+        const string j_ins = "ACGTACGTACGT";
+        InMemorySiteReadSource source;
+        ReadStrandTable read_strands;
+        for (int i = 0; i < 12; ++i) {
+            source.add(read_with(raw, "j_" + std::to_string(i), {1, 2, 4, 5, 6, 7, 9},
+                                 {{5, j_ins}}));
+        }
+        QualAdjAlignmentScorer qual_scorer;
+        MatrixAlignmentScorer plain_scorer;
+        AlleleLikelihoodParams scoring;
+        GraphAlignedAlleleLikelihoodCalculator calc(graph, source, qual_scorer, plain_scorer, scoring);
+        ReadLikelihoodSnarlCaller genotyper(calc);
+
+        auto run_with_edit = [&](bool call_junction_edit) -> vector<SiteProposals> {
+            PhaseTable phases;
+            add_phase(phases, 1, 0, 0);
+            add_phase(phases, 2, 0, 0);
+            if (call_junction_edit) {
+                add_phase(phases, 3, 1, 1);
+            }
+            phases.freeze_for_render(true);
+            AlleleSplicer splicer(graph, overlay, phases);
+
+            StagedSiteTable staged;
+            staged.start(1);
+            auto make_site = [&](size_t key, nid_t s, nid_t e, handle_t a0, handle_t a1) {
+                StagedSite st;
+                st.record_key = key;
+                st.net = find_snarl(overlay, raw, s, e);
+                st.alleles.ref_allele = 0;
+                st.alleles.walks = {{raw.get_handle(s), a0, raw.get_handle(e)},
+                                    {raw.get_handle(s), a1, raw.get_handle(e)}};
+                st.genotype = {0, 0};
+                st.ploidy = 2;
+                st.reference.path_name = "ref";
+                st.score = std::make_unique<SiteScore>();
+                st.score->n_reads = 12;
+                return st;
+            };
+            staged.add_top_level(make_site(1, 1, 4, h2, h3));
+            staged.add_top_level(make_site(2, 6, 9, h7, h8));
+            if (call_junction_edit) {
+                StagedSite ed;
+                ed.record_key = 3;
+                ed.net = overlay.add_edit(h5, 12, h5, 12);
+                ed.alleles.ref_allele = 0;
+                ed.alleles.walks = {{h5}, {h5}};
+                ed.alleles.edits.resize(2);
+                ed.alleles.edits[1].push_back(AlleleEdit{.step = 0, .at = 12, .removed = 0, .added = j_ins});
+                ed.genotype = {1, 1};
+                ed.ploidy = 2;
+                ed.score = std::make_unique<SiteScore>();
+                ed.score->n_reads = 12;
+                staged.add_top_level(std::move(ed));
+            }
+            const auto by_key = staged.by_key();
+            vector<StagedSite*> snarls{by_key.at(1), by_key.at(2)};
+
+            ProposalParts parts;
+            parts.graph = &graph;
+            parts.sites = &overlay;
+            parts.genotyper = &genotyper;
+            parts.phase_table = &phases;
+            parts.read_strands = &read_strands;
+            parts.staged_sites = &staged;
+            parts.read_source = &source;
+
+            ReadConsensusStep::Selection sel;
+            sel.alone.resize(2);
+            sel.alone[0].measured = sel.alone[0].can_disagree = true;
+            sel.alone[1].measured = sel.alone[1].can_disagree = true;
+            sel.tested.push_back(SiteRun{.members = {0, 1}, .junctions = {{h4, h5, h6}}});
+            sel.work = {ReadConsensusStep::Work{1, false, 0}};
+
+            ReadConsensusOptions opts;
+            opts.enabled = true;
+            opts.consensus.method = ConsensusMethod::plegma;
+            opts.consensus.repeat_consensus_ext = true;
+            ReadConsensusStep step;
+            step.set_options(opts);
+            auto build = [&](SiteProposals&) {};
+            return step.propose(parts, splicer, snarls, sel, build);
+        };
+
+        // Without the junction edit called, reads carrying j_ins trigger a consensus proposal.
+        REQUIRE(run_with_edit(false).size() == 1);
+        // With the junction edit called, spell_called splices j_ins per strand, so zero gain.
+        REQUIRE(run_with_edit(true).empty());
+    }
+
+    SECTION("chain-sequence noisy seeding does not depend on reference path") {
+        bdsg::HashGraph raw;
+        const handle_t h1 = raw.create_handle("CCGGAATTCCGGAATT", 1);
+        const handle_t h2 = raw.create_handle("AT", 2);
+        const handle_t h3 = raw.create_handle("AC", 3);
+        const handle_t h4 = raw.create_handle("ATATATATATAT", 4);
+        const handle_t h5 = raw.create_handle("AT", 5);
+        const handle_t h6 = raw.create_handle("AC", 6);
+        const handle_t h7 = raw.create_handle("TTGGCCAATTGGCCAA", 7);
+        raw.create_edge(h1, h2); raw.create_edge(h1, h3);
+        raw.create_edge(h2, h4); raw.create_edge(h3, h4);
+        raw.create_edge(h4, h5); raw.create_edge(h4, h6);
+        raw.create_edge(h5, h7); raw.create_edge(h6, h7);
+        bdsg::PositionOverlay graph(&raw);
+        IntegratedSnarlFinder finder(raw);
+        DecompositionPair pair(raw, finder);
+        EditSnarlDecompositionOverlay overlay(pair.distance_index, raw);
+        InMemorySiteReadSource source;
+        QualAdjAlignmentScorer qual_scorer;
+        MatrixAlignmentScorer plain_scorer;
+        AlleleLikelihoodParams scoring;
+        GraphAlignedAlleleLikelihoodCalculator calc(graph, source, qual_scorer, plain_scorer, scoring);
+        ReadLikelihoodSnarlCaller genotyper(calc);
+        PhaseTable phases;
+        add_phase(phases, 1, 0, 0);
+        add_phase(phases, 2, 0, 0);
+        phases.freeze_for_render(true);
+        AlleleSplicer splicer(graph, overlay, phases);
+
+        auto select_with_ref = [&](bool with_ref) -> size_t {
+            StagedSiteTable staged;
+            staged.start(1);
+            auto make_site = [&](size_t key, nid_t s, nid_t e, handle_t a0, handle_t a1) {
+                StagedSite st;
+                st.record_key = key;
+                st.net = find_snarl(overlay, raw, s, e);
+                st.alleles.ref_allele = 0;
+                st.alleles.walks = {{raw.get_handle(s), a0, raw.get_handle(e)},
+                                    {raw.get_handle(s), a1, raw.get_handle(e)}};
+                st.genotype = {0, 0};
+                st.ploidy = 2;
+                if (with_ref) {
+                    st.reference.path_name = "nonexistent_ref";
+                } else {
+                    st.reference.no_reference = true;
+                }
+                st.score = std::make_unique<SiteScore>();
+                st.score->spans.reads = 12;
+                return st;
+            };
+            staged.add_top_level(make_site(1, 1, 4, h2, h3));
+            staged.add_top_level(make_site(2, 4, 7, h5, h6));
+            const auto by_key = staged.by_key();
+            vector<StagedSite*> snarls{by_key.at(1), by_key.at(2)};
+            ProposalParts parts;
+            parts.graph = &graph;
+            parts.sites = &overlay;
+            parts.genotyper = &genotyper;
+            parts.phase_table = &phases;
+            parts.staged_sites = &staged;
+            parts.read_source = &source;
+            ReadConsensusOptions opts;
+            opts.enabled = true;
+            opts.consensus.method = ConsensusMethod::plegma;
+            opts.consensus.repeat_consensus_ext = true;
+            ReadConsensusStep step;
+            step.set_options(opts);
+            const auto sel = step.select(parts, splicer, snarls);
+            return sel.tested.size();
+        };
+        REQUIRE(select_with_ref(true) == select_with_ref(false));
     }
 }
 

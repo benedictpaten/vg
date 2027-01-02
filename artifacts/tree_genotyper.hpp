@@ -145,7 +145,9 @@ public:
      * decomposition is left as it was.
      */
     optional<StagedSite> merged_site(const StagedSite& first, const StagedSite& last,
-                                     CandidateAlleles alleles, size_t first_added) const;
+                                     CandidateAlleles alleles, size_t first_added,
+                                     optional<handle_t> start_override = std::nullopt,
+                                     optional<handle_t> end_override = std::nullopt) const;
 
     /// Count the nodes whose free edit sites `genotype_top_level_edits` genotyped.
     size_t edit_nodes_after_pass() const { return placer.nodes_after_pass(); }
