@@ -664,9 +664,9 @@ void AssemblyProposer::finish_pool(const Parts& parts, const vector<StagedSite*>
             }
             report << ",";
         }
-        report << " failed: " << assembly.result.error << "\nIts files are "
-               << (options.keep_directory.empty() ? keep_failed_run(assembly.directory)
-                                                  : "kept in " + options.keep_directory + "/" + first.name)
+        report << " failed: " << assembly.result.error
+               << (options.keep_directory.empty() ? keep_failed_run(assembly.directory, options.keep_failed)
+                                                  : "\nIts files are kept in " + options.keep_directory + "/" + first.name)
                << endl;
     }
     auto charge = [](Unit& unit) {
@@ -2788,7 +2788,8 @@ vector<shared_ptr<RealignedReads>> AssemblyProposer::reads_on(vector<RealignTarg
                          .run_tasks = run_tasks.run,
                          .max_chain_predecessors = options.chain_predecessors,
                          .preset = options.hifi ? "hifi" : "r10",
-                         .by_fit = options.fit_quality};
+                         .by_fit = options.fit_quality,
+                         .keep_failed = options.keep_failed};
     Realigned aligned = realign_reads(targets, region, params);
     if (!aligned.error.empty()) {
         report << about << ": its reads could not be aligned to its alleles: " << aligned.error << endl;

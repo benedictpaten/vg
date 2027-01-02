@@ -60,14 +60,17 @@ struct RealignParams {
     string preset = "r10";
     /// Whether an alignment has the mapping quality of its fit (`fit_quality`), not its record's.
     bool by_fit = true;
+    /// Where the files of an allele that a program failed on are kept, or empty to remove them
+    /// (`keep_failed_run`).
+    string keep_failed;
 };
 
 /// The reads of a region aligned to each of several alleles.
 struct Realigned {
     /// For each allele, in the order given, the alignment of each read to it, by read name.
     vector<map<string, PackedAlignment>> by_allele;
-    /// Empty where every program ran, and otherwise what went wrong and where the files of the
-    /// allele it went wrong with are kept (`keep_failed_run`).
+    /// Empty where every program ran, and otherwise what went wrong and, with `keep_failed`, where
+    /// the files of the allele it went wrong with are.
     string error;
 };
 

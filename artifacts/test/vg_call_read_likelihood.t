@@ -12,7 +12,7 @@ PATH=../bin:$PATH # for vg
 
 # Never index a FORMAT sub-field by position; find it by name in column 9 first.
 
-plan tests 404
+plan tests 405
 
 ## Read-level genotyping (--read-likelihood)
 # Uses the same HGSVC fixture: the GAM is already present, so no new test data.
@@ -2821,9 +2821,12 @@ is "$?/$(grep -c '^    no memory left$' asm.err)/$(grep -vc '^#' asm.vcf)" "3/1/
    "an assembler that fails is reported in its own words, and the run writes its calls and fails"
 is "$(tail -n 1 asm.err | grep -c 'the output is complete, but 1 assembly runs failed')" "1" \
    "and the last line says that the output is complete, and how many runs failed"
+is "$(grep -c '^Its command was: hifiasm .* asm .*reads\.fa$' asm.err)/$(grep -c '^Its files are' asm.err)/$(ls asm_tmp | wc -l | tr -d ' ')" "1/0/0" \
+   "and its command is reported, and its files are removed"
+asm_call --assemble-keep-failed asm_tmp/failed > /dev/null 2> asm.err
 ASM_KEPT=$(sed -n 's/^Its files are kept in //p' asm.err)
 is "$(cat "$ASM_KEPT/hifiasm.log")/$(grep -c '^>' "$ASM_KEPT/reads.fa")" "no memory left/6" \
-   "and its log and reads are kept where the report says"
+   "or with --assemble-keep-failed are kept where the report says"
 vg gamsort -i asm.sorted.gam.gai asm.gam > asm.sorted.gam 2>/dev/null
 TMPDIR=$PWD/asm_tmp PATH=$PWD/asm_bin:$PATH vg call asm.gbz --gam asm.sorted.gam \
     --gam-index asm.sorted.gam.gai -t 1 -s samp --phased --read-phasing --preset ont \

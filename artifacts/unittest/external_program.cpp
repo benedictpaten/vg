@@ -123,7 +123,7 @@ TEST_CASE("A failing or missing program gives an error that names it", "[externa
         ExternalProgram program{.arguments = {"sh", "-c", "exit 3"}, .directory = directory};
         const ExternalProgramResult result = run_program(program);
         REQUIRE(!result.ok());
-        REQUIRE(result.error.find("sh: exited with status 3") == 0);
+        REQUIRE(result.error.find("sh: exited with status 3\nIts command was: sh -c exit 3") == 0);
     }
     SECTION("The end of what a failing program wrote to its standard error") {
         ExternalProgram program{.arguments = {"sh", "-c", "seq 1 30 >&2; echo out of memory >&2; exit 3"},
@@ -150,7 +150,7 @@ TEST_CASE("A failing or missing program gives an error that names it", "[externa
         ExternalProgram program{.arguments = {"sh", "-c", "kill -9 $$"}, .directory = directory};
         const ExternalProgramResult result = run_program(program);
         REQUIRE(!result.ok());
-        REQUIRE(result.error == "sh: killed by signal 9");
+        REQUIRE(result.error == "sh: killed by signal 9\nIts command was: sh -c kill -9 $$");
     }
     temp_file::remove(directory);
 }

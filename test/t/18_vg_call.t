@@ -9,7 +9,7 @@ PATH=../bin:$PATH # for vg
 # FORMAT field shifts every later one, which broke four assertions here that were not
 # testing field order at all -- one of them silently compared BL against a GQ threshold.
 
-plan tests 291
+plan tests 292
 
 # Toy example of hand-made pileup (and hand inspected truth) to make sure some
 # obvious (and only obvious) SNPs are detected by vg call
@@ -1721,8 +1721,11 @@ EOF
   printf '#!/bin/sh\nexit 7\n' > pool.bin/hifiasm
   mkdir pool.tmp
   TMPDIR=$PWD/pool.tmp PATH=$PWD/pool.bin:$PATH pool_call 2> pool.err > pool.near.vcf
-  is "$? $(grep -c ', assembled together with .*, failed: hifiasm' pool.err) $(tail -n 1 pool.err | grep -c 'but 1 assembly runs failed') $(ls -d pool.tmp/vg-failed-* | wc -l | tr -d ' ')" "3 1 1 1" \
-     "and an assembly of a pool that fails is reported, counted and kept once"
+  is "$? $(grep -c ', assembled together with .*, failed: hifiasm' pool.err) $(tail -n 1 pool.err | grep -c 'but 1 assembly runs failed') $(ls pool.tmp | wc -l | tr -d ' ')" "3 1 1 0" \
+     "and an assembly of a pool that fails is reported and counted once, and leaves no files"
+  TMPDIR=$PWD/pool.tmp PATH=$PWD/pool.bin:$PATH pool_call --assemble-keep-failed pool.tmp/failed 2> pool.err > /dev/null
+  is "$? $(ls pool.tmp/failed | wc -l | tr -d ' ') $(grep -c '^Its files are kept in pool.tmp/failed/' pool.err)" "3 1 1" \
+     "or with --assemble-keep-failed is kept once"
   pool_call -p GRCh#0#chr1 2>&1 > /dev/null | grep -c 'partner outside this call: ' > pool.out
   is "$(cat pool.out)" "1" "and a call of one of the chromosomes says that a unit has a partner outside it"
   rm -f pool.gfa pool.reads.fa pool.gbz pool.dist pool.longread.withzip.min pool.longread.zipcodes pool.gaf \
@@ -1902,7 +1905,7 @@ EOF
   rm -f div.gfa div.reads.fq div.gbz div.dist div.longread.withzip.min div.longread.zipcodes div.gam \
       div.vcf div.err div.off.vcf div.off.err
 else
-  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19; do
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
     TODO="hifiasm or minimap2 is not on PATH" is "not run" "run" "call: --assemble-alleles"
   done
 fi

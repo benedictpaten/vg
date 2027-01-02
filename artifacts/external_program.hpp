@@ -39,7 +39,7 @@ struct ExternalProgram {
 /// How a run of another program ended.
 struct ExternalProgramResult {
     /// Empty where the program exited with status 0, and otherwise what went wrong, naming the
-    /// program. Where it ran and failed, the last lines of its standard error are in it.
+    /// program. Where it ran and failed, its command and the last lines of its standard error are in it.
     string error;
     /// Whether the program was ended because its stop flag became true.
     bool stopped = false;
@@ -58,10 +58,10 @@ optional<string> own_executable();
 /// Run `program` and wait for it to end.
 ExternalProgramResult run_program(const ExternalProgram& program);
 
-/// Copy `directory`, the temporary directory of a program that failed, to a new directory beside
-/// this process's temporary files, which is not removed when the process ends. Return what became
-/// of it, to follow "its files are" in a message: the directory it is kept in, or why it is not.
-string keep_failed_run(const string& directory);
+/// Copy `directory`, the temporary directory of a program that failed, to a new directory in `into`,
+/// which is made where there is none. Return a line to end the program's error with, which says where
+/// its files are or why they are not kept, or nothing, with nothing copied, where `into` is empty.
+string keep_failed_run(const string& directory, const string& into);
 
 }
 

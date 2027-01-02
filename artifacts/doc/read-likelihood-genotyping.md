@@ -368,10 +368,12 @@ neighbours on either side.
 If hifiasm or giraffe fails, or a unit's reads cannot be written, its sites keep the calls they had,
 or are left to read consensus. If minimap2 fails, the paths it was run for are not found, and the
 scaffolder builds the alleles. All other units are assembled. vg writes its whole output and reports
-each failure, for hifiasm and giraffe with where their files are. The last line on standard error then
-says that the output is complete and how many runs failed, and vg exits with status 3. Any other error
-has status 1. A program that ends well and finds nothing has not failed. `--assemble-keep DIR` keeps the
-files of every unit: its reads, its contigs, and the alleles built from them.
+each failure, for hifiasm and giraffe with the command and the end of its standard error. The last
+line on standard error then says that the output is complete and how many runs failed, and vg exits
+with status 3. Any other error has status 1. A program that ends well and finds nothing has not
+failed. The files of a failed run are removed, or with `--assemble-keep-failed DIR` kept in DIR.
+`--assemble-keep DIR` keeps the files of every unit: its reads, its contigs, and the alleles built
+from them.
 
 ## Settling genotypes
 
@@ -998,7 +1000,7 @@ mentions. The path cannot be combined with `--bottom-up`, `--top-down`, `--star-
 | [Candidate alleles](#candidate-alleles) | `--enumerate-support`, `--pack`, `--gbwt`, `--gbz`, `--max-snarl-edges`, `--min-length`, `--max-length` |
 | [Off-panel detection](#off-panel-detection) | `--off-panel`, `--no-off-panel`, `--off-panel-bar`, `--off-panel-indels` |
 | [Read consensus](#read-consensus---read-consensus) | `--read-consensus`, `--consensus-method`, `--consensus-hp-model`, `--consensus-hp-min-run`, `--consensus-min-gain`, `--consensus-run-min-gain`, `--consensus-max-reads`, `--consensus-flank`, `--consensus-no-backbone` |
-| [Allele assembly](#allele-assembly---assemble-alleles) | `--assemble-alleles`, `--assemble-keep`, `--assemble-chain-predecessors`, `--assemble-builder`, `--assemble-telomere`, `--assemble-divergent-share`, `--assemble-pool-link-fraction`, `--assemble-pool-distance` |
+| [Allele assembly](#allele-assembly---assemble-alleles) | `--assemble-alleles`, `--assemble-keep`, `--assemble-keep-failed`, `--assemble-chain-predecessors`, `--assemble-builder`, `--assemble-telomere`, `--assemble-divergent-share`, `--assemble-pool-link-fraction`, `--assemble-pool-distance` |
 | Coverage, for off-panel detection and allele assembly | `--base-coverage` |
 | [Read scoring](read-likelihood-direct-genotyping.md#relative-likelihood) | `--gap-open`, `--gap-extend`, `--insertion-nats`, `--optimal-pairing`, `--mismap-min`, `--mismap-max`, `--depth-term` |
 | [Linkage model](read-likelihood-linkage-model.md) | `--linkage-weight`, `--linkage-scale`, `--linkage-prior`, `--linkage-mutation`, `--linkage-haps`, `--hp-prior`, `--hp-prior-run`, `--sv-prior` |

@@ -646,6 +646,11 @@ static const vector<ReadLikelihoodOption>& read_likelihood_options() {
          "in DIR/UNIT, with its site strands' bases, their\n"
          "alleles and its reads' strands, instead of\n"
          "removing it"},
+        {"assemble-keep-failed DIR", Tier::advanced, ALLELE_ASSEMBLY, &ASSEMBLY,
+         text(FIELD(assembly.keep_failed)),
+         "debug: keep the files of each run of hifiasm or\n"
+         "giraffe that fails in a new directory in DIR,\n"
+         "instead of removing them"},
         {"assemble-chain-predecessors", Tier::advanced, ALLELE_ASSEMBLY, &ASSEMBLY,
          number(FIELD(assembly.chain_predecessors)),
          "N: pass --max-chain-predecessors N to the giraffe\n"

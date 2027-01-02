@@ -70,6 +70,8 @@ struct AssemblyOptions {
     /// Where each unit's assembler directory is kept, with its site strands' bases and its reads'
     /// strands, instead of being removed; empty to remove it.
     string keep_directory;
+    /// Where the files of each run of hifiasm or giraffe that fails are kept, or empty to remove them.
+    string keep_failed;
     /// Whether each strand's reads are assembled apart, instead of all of a unit's reads
     /// together.
     bool per_strand = false;

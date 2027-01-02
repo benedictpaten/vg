@@ -380,7 +380,7 @@ Realigned realign_reads(const vector<string>& alleles, const vector<ReadRecord>&
         }
     }
     if (failed != nullptr) {
-        out.error += "\nIts files are " + keep_failed_run(failed->directory->path);
+        out.error += keep_failed_run(failed->directory->path, params.keep_failed);
         return out;
     }
     out.by_allele.resize(alleles.size());

@@ -139,15 +139,11 @@ static string last_lines(const string& path) {
     return text;
 }
 
-/// Return what went wrong with the program `name`, which ended with wait status `status` and wrote
-/// its standard error to `stderr_file`, or nothing where it exited with status 0.
-static string status_error(const string& name, int status, const string& stderr_file) {
+/// Return what went wrong with the program `name`, which ended with wait status `status`, or
+/// nothing where it exited with status 0.
+static string status_error(const string& name, int status) {
     if (WIFEXITED(status)) {
-        if (WEXITSTATUS(status) == 0) {
-            return "";
-        }
-        return name + ": exited with status " + to_string(WEXITSTATUS(status))
-               + " (its standard error is in " + stderr_file + ")";
+        return WEXITSTATUS(status) == 0 ? "" : name + ": exited with status " + to_string(WEXITSTATUS(status));
     }
     if (WIFSIGNALED(status)) {
         return name + ": killed by signal " + to_string(WTERMSIG(status));
@@ -242,22 +238,31 @@ ExternalProgramResult run_program(const ExternalProgram& program) {
         result.error = name + ": could not wait for it to end: " + strerror(wait_error);
         return result;
     }
-    result.error = status_error(name, status, program.stderr_file);
+    result.error = status_error(name, status);
     if (!result.ok()) {
+        result.error += "\nIts command was:";
+        for (const string& argument : program.arguments) {
+            result.error += " " + argument;
+        }
         // An absolute `stderr_file` replaces the directory.
         result.error += last_lines(std::filesystem::path(program.directory) / program.stderr_file);
     }
     return result;
 }
 
-string keep_failed_run(const string& directory) {
-    string kept = temp_file::get_dir() + "/vg-failed-XXXXXX";
-    if (mkdtemp(kept.data()) == nullptr) {
-        return string("not kept: ") + strerror(errno);
+string keep_failed_run(const string& directory, const string& into) {
+    if (into.empty()) {
+        return "";
     }
     std::error_code error;
+    std::filesystem::create_directories(into, error);
+    string kept = into + "/vg-failed-XXXXXX";
+    if (mkdtemp(kept.data()) == nullptr) {
+        return "\nIts files are not kept in " + into + ": " + strerror(errno);
+    }
     std::filesystem::copy(directory, kept, std::filesystem::copy_options::recursive, error);
-    return error ? "not all kept in " + kept + ": " + error.message() : "kept in " + kept;
+    return error ? "\nIts files are not all kept in " + kept + ": " + error.message()
+                 : "\nIts files are kept in " + kept;
 }
 
 }
